@@ -68,11 +68,12 @@ STRJOIN a, b -> d            ; concatenate two arena strings
 STRSLICE s, lo, hi -> d      ; substring, bounds already checked by gsc
 ```
 
-`gsc` images use the mutable arena for strings.  Bytes 0..3 are a
-little-endian bump top, literals follow from offset 4, and `STRJOIN` /
-`STRSLICE` append a NUL-terminated result at the top until `dsize` is
-reached.  Exhaustion panics with code 8; nothing is reclaimed, and the image
-is reloaded from its initial bytes for each `rvm` rep.
+`gsc` images use the mutable arena for strings.  Offset 0 is the empty
+string, literals follow, and the last four arena bytes hold a little-endian
+bump top.  `STRJOIN`/`STRSLICE` append a NUL-terminated result at the top
+until the four-byte header is reached.  Exhaustion panics with code 8;
+nothing is reclaimed, and the image is reloaded from its initial bytes for
+each `rvm` rep.
 
 ## Roots and collection
 

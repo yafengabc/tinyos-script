@@ -44,5 +44,15 @@ func main() {
 	println(u)
 	println(len(u))
 
+	var z string
+	println(z)
+	println(len(z))
+	println(z == "")
+	println(z + "q")
+	println("q" + z)
+	z += "z"
+	println(z)
+	println(len(z))
+
 	defer note(a + "-done")
 }

@@ -1227,13 +1227,15 @@ static void emit_string_helpers(void)
     {
         int fail = new_label();
         e_la(X_T0, data_arena);
-        e_lw(X_T1, 0, X_T0);              /* bump top */
+        e_li(X_T3, dsize - 4);            /* dynamic limit */
+        e_add(X_T0, X_T0, X_T3);          /* address of the bump top */
+        e_lw(X_T1, 0, X_T0);
         e_add(X_T2, X_T1, X_A0);          /* new top */
         e_branch_to(6, X_T2, X_T1, fail); /* overflow */
-        e_li(X_T3, dsize);
-        e_branch_to(6, X_T3, X_T2, fail); /* dsize < new top */
+        e_branch_to(6, X_T3, X_T2, fail); /* limit < new top */
         e_sw(X_T2, 0, X_T0);
-        e_add(X_A0, X_T0, X_T1);
+        e_la(X_T4, data_arena);
+        e_add(X_A0, X_T4, X_T1);
         e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
         bind_label(fail);
         e_li(X_A0, 8);

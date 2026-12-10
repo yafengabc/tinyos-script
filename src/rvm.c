@@ -169,29 +169,35 @@ static int arena_cat(int dst, int src, int cap)
     return dl + sl;
 }
 
-/* RIR3 dynamic strings: the first four arena bytes are a little-endian bump
- * top, and STRJOIN/STRSLICE append NUL-terminated bytes after the literals. */
+/* RIR3 dynamic strings: the last four arena bytes are a little-endian bump
+ * top, and STRJOIN/STRSLICE append NUL-terminated bytes after the literals
+ * (offset 0 is the empty string). */
 static int arena_top(void)
 {
-    if (arena_size < 4)
+    int b = arena_size - 4;
+
+    if (b < 1)
         return arena_size;
-    return (int)((uint32_t)arena[0] | ((uint32_t)arena[1] << 8) |
-                 ((uint32_t)arena[2] << 16) | ((uint32_t)arena[3] << 24));
+    return (int)((uint32_t)arena[b] | ((uint32_t)arena[b + 1] << 8) |
+                 ((uint32_t)arena[b + 2] << 16) | ((uint32_t)arena[b + 3] << 24));
 }
 
 static void arena_set_top(int t)
 {
-    arena[0] = (uint8_t)t;
-    arena[1] = (uint8_t)(t >> 8);
-    arena[2] = (uint8_t)(t >> 16);
-    arena[3] = (uint8_t)(t >> 24);
+    int b = arena_size - 4;
+
+    arena[b] = (uint8_t)t;
+    arena[b + 1] = (uint8_t)(t >> 8);
+    arena[b + 2] = (uint8_t)(t >> 16);
+    arena[b + 3] = (uint8_t)(t >> 24);
 }
 
 static int arena_alloc(int n)
 {
     int t = arena_top();
+    int limit = arena_size - 4;
 
-    if (n < 0 || t < 4 || t > arena_size || n > arena_size - t)
+    if (limit < 1 || n < 0 || t < 1 || t > limit || n > limit - t)
         return -1;
     arena_set_top(t + n);
     return t;

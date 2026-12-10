@@ -33,11 +33,13 @@ source.go --gsc--> RIR3 --rvm--> run
 - Slice expressions `s[lo:hi]`, `s[lo:]`, `s[:hi]` and `s[lo:hi:max]` on
   slices and arrays, with runtime bounds checks.  `len`/`cap` and `range`
   cover arrays, slices and maps; `cap(a[:])` is the array length.
-- `map[string]T` for any supported value type: `make`, literals, indexing,
+- `map[K]T` for any supported value type: `make`, literals, indexing,
   two-result lookup (`v, ok := m[k]`), assignment (including compound
-  assignment), `delete`, `len`, and `range` over keys and values.  The table
-  has a fixed eight-slot capacity per map; inserting into a full map panics
-  with code 7.
+  assignment), `delete`, `len`, and `range` over keys and values.  `K` must
+  be a single-word basic type (string, integer, bool) or a pointer; string
+  keys compare by contents, all other keys by word equality.  The table has
+  a fixed eight-slot capacity per map; inserting into a full map panics with
+  code 7.
 - Package-level `var`s, `init()` functions, multiple return values, struct
   parameters/returns, value-receiver methods, struct field writes through
   slice elements.
@@ -55,7 +57,7 @@ rules as `fmt.Print`/`fmt.Println`.
 
 ## Not supported yet
 
-Maps with non-string keys, interfaces/error, function values/closures,
+Maps with struct/array keys, interfaces/error, function values/closures,
 goroutines, channels, `panic`/`recover`, type switches, floats, `int64` and
 imports other than `fmt` are not supported.  Pointer arithmetic is not
 available; pointers only address variables, fields, slice elements and `new`
@@ -67,11 +69,12 @@ very large bodies must be split into helper functions.
 it does not.  `gsc` clears temporaries and registers between statements so the
 conservative collector does not pin dead slices.
 
-Strings live in a 1 KiB arena.  The first four bytes are a little-endian bump
-top, literals follow, and `+`/substring results grow forward from there into
-512 bytes of reserved space.  Dynamic strings are never reclaimed, so a long
-loop that concatenates will eventually panic with code 8; the arena resets
-when the program restarts.  The same limit bounds total literal bytes.
+Strings live in a 1 KiB arena.  Offset 0 is the empty string, literals follow,
+and `+`/substring results grow forward from there into 512 bytes of reserved
+space; the last four bytes hold the bump top.  Dynamic strings are never
+reclaimed, so a long loop that concatenates will eventually panic with code 8;
+the arena resets when the program restarts.  The same limit bounds total
+literal bytes.
 
 ## Native backend
 
@@ -125,9 +128,10 @@ Generated RV32 native images (LZ4TOS, stored):
 | `decls` | 5 712 | 6 037 |
 | `appends` | 27 484 | 27 882 |
 | `fallthrough` | 5 280 | 5 587 |
-| `strings` | 11 556 | 12 474 |
+| `strings` | 12 724 | 13 655 |
+| `mapint` | 15 532 | 16 409 |
 
-All thirty-two were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All thirty-three were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test
@@ -173,7 +177,7 @@ a **64 KiB window** instead of 32 KiB.  C3/RP2350 have room; the RP2040's
 ## Next steps
 
 1. RIR3 in the two Thumb backends, then measure the 64K window on RP2040/M33.
-2. Interfaces/error, function values/closures and non-string map keys; then
-   `panic`/`recover` if scripts need them.
+2. Interfaces/error and function values/closures; then `panic`/`recover`
+   if scripts need them.
 3. Port `gsc` to C only if the on-board edit/compile workflow is required;
    the RIR/VM split means TinyOS already runs the output.

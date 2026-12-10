@@ -539,16 +539,41 @@ func (g *gen) sliceInfo(t types.Type, pos token.Pos) (types.Type, int, bool) {
 	return s.Elem(), g.words(s.Elem(), pos), true
 }
 
+func (g *gen) mapKeyOK(t types.Type) bool {
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		return u.Info()&(types.IsInteger|types.IsBoolean|types.IsString) != 0
+	case *types.Pointer:
+		return true
+	}
+	return false
+}
+
 func (g *gen) mapInfo(t types.Type, pos token.Pos) (int, int, bool) {
 	m, ok := t.Underlying().(*types.Map)
 	if !ok {
 		return 0, 0, false
 	}
-	if b, ok := m.Key().Underlying().(*types.Basic); !ok || b.Kind() != types.String {
-		return 0, 0, false
+	if !g.mapKeyOK(m.Key()) {
+		g.die(pos, "map keys must be a single-word basic or pointer type, not %s", m.Key())
 	}
 	vw := g.words(m.Elem(), pos)
 	return vw, 2 + vw, true
+}
+
+func (g *gen) mapKeyIsString(t types.Type) bool {
+	m, ok := t.Underlying().(*types.Map)
+	return ok && g.isString(m.Key())
+}
+
+// mapKeyMismatch jumps to the next entry when the key comparison failed.
+// STRCMP yields 0 for equal strings, while EQ yields 1 for equal words.
+func (g *gen) mapKeyMismatch(keyStr bool, next int) {
+	if keyStr {
+		g.jneImm(6, 0, next)
+	} else {
+		g.jz(6, next)
+	}
 }
 
 func (g *gen) compileStmt(s ast.Stmt) {
@@ -2568,8 +2593,9 @@ func (g *gen) mapAddr(i slot, ew int) slot {
 func (g *gen) evalMapGet(x *ast.IndexExpr, wantOK bool) (value, slot) {
 	vw, ew, ok := g.mapInfo(g.c.typeOf(x.X), x.Pos())
 	if !ok {
-		g.die(x.Pos(), "only map[string]T maps are supported")
+		g.die(x.Pos(), "map index needs a map value")
 	}
+	keyStr := g.mapKeyIsString(g.c.typeOf(x.X))
 	m := g.evalExpr(x.X)
 	k := g.evalExpr(x.Index)
 	res := g.alloc(vw)
@@ -2604,8 +2630,12 @@ func (g *gen) evalMapGet(x *ast.IndexExpr, wantOK bool) (value, slot) {
 	g.emit(opADDI, 4, 1, 0, 5)
 	g.emit(opLOADA, 0, 5, g.gsize(), 6) // entry key
 	g.load(keySlot, 1)
-	g.emit(opSTRCMP, 6, 1, 0, 6)
-	g.jneImm(6, 0, next)
+	if keyStr {
+		g.emit(opSTRCMP, 6, 1, 0, 6)
+	} else {
+		g.emit(opEQ, 6, 1, 0, 6)
+	}
+	g.mapKeyMismatch(keyStr, next)
 	g.emit(opADDI, 4, 2, 0, 5)
 	for j := 0; j < vw; j++ {
 		g.emit(opMOV, 5, 0, 0, 1)
@@ -2632,8 +2662,9 @@ func (g *gen) evalMapGet(x *ast.IndexExpr, wantOK bool) (value, slot) {
 func (g *gen) evalMapSet(x *ast.IndexExpr, v value) {
 	vw, ew, ok := g.mapInfo(g.c.typeOf(x.X), x.Pos())
 	if !ok {
-		g.die(x.Pos(), "only map[string]T maps are supported")
+		g.die(x.Pos(), "map index needs a map value")
 	}
+	keyStr := g.mapKeyIsString(g.c.typeOf(x.X))
 	m := g.evalExpr(x.X)
 	k := g.evalExpr(x.Index)
 	ptrSlot := m.slot
@@ -2665,8 +2696,12 @@ func (g *gen) evalMapSet(x *ast.IndexExpr, v value) {
 	g.emit(opADDI, 4, 1, 0, 5)
 	g.emit(opLOADA, 0, 5, g.gsize(), 6)
 	g.load(keySlot, 1)
-	g.emit(opSTRCMP, 6, 1, 0, 6)
-	g.jneImm(6, 0, next)
+	if keyStr {
+		g.emit(opSTRCMP, 6, 1, 0, 6)
+	} else {
+		g.emit(opEQ, 6, 1, 0, 6)
+	}
+	g.mapKeyMismatch(keyStr, next)
 	// found: store value
 	g.emit(opADDI, 4, 2, 0, 5)
 	for j := 0; j < vw; j++ {
@@ -2830,8 +2865,9 @@ func (g *gen) evalMapDelete(x *ast.CallExpr) value {
 	}
 	_, ew, ok := g.mapInfo(g.c.typeOf(x.Args[0]), x.Pos())
 	if !ok {
-		g.die(x.Pos(), "delete is only supported on map[string]T")
+		g.die(x.Pos(), "delete needs a map value")
 	}
+	keyStr := g.mapKeyIsString(g.c.typeOf(x.Args[0]))
 	m := g.evalExpr(x.Args[0])
 	k := g.evalExpr(x.Args[1])
 	ptrSlot := m.slot
@@ -2858,8 +2894,12 @@ func (g *gen) evalMapDelete(x *ast.CallExpr) value {
 	g.emit(opADDI, 4, 1, 0, 5)
 	g.emit(opLOADA, 0, 5, g.gsize(), 6)
 	g.load(keySlot, 1)
-	g.emit(opSTRCMP, 6, 1, 0, 6)
-	g.jneImm(6, 0, next)
+	if keyStr {
+		g.emit(opSTRCMP, 6, 1, 0, 6)
+	} else {
+		g.emit(opEQ, 6, 1, 0, 6)
+	}
+	g.mapKeyMismatch(keyStr, next)
 	g.emit(opCONST, 0, 0, 0, 5)
 	g.emit(opSTOREA, 0, 4, 5, g.gsize())
 	g.load(ptrSlot, 0)
