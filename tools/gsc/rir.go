@@ -88,6 +88,8 @@ const (
 	opANDNOT
 	opSHL
 	opSHR
+	opSTRJOIN
+	opSTRSLICE
 )
 
 type ins struct {

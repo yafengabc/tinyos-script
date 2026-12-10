@@ -212,6 +212,7 @@ static void cond_jump_zero(int rs, int target)
 
 static int L_bounds, L_pi, L_pin, L_picommon, L_par, L_capture, L_gc;
 static int L_scmp, L_slen, L_scpy, L_scat, L_atoi;
+static int L_join, L_slice, L_salloc, L_bcopy;
 static int L_fmul, L_fdiv, L_fix, L_fixn0, L_fixn;
 static int rodata_msg, rodata_p10, rodata_empty;
 static int data_bss_size;
@@ -901,6 +902,19 @@ static void emit_insn(int fid, int pc)
         bind_label(done);
         break;
     }
+    case R_STRJOIN:
+        e_mv(X_A0, rreg(a));
+        e_mv(X_A1, rreg(b));
+        e_call(L_join);
+        e_mv(rreg(d), X_A0);
+        break;
+    case R_STRSLICE:
+        e_mv(X_A0, rreg(a));
+        e_mv(X_A1, rreg(b));
+        e_mv(X_A2, rreg(c));
+        e_call(L_slice);
+        e_mv(rreg(d), X_A0);
+        break;
     case R_NATIVEC:
         emit_native_argbuf(a, b);
         break;
@@ -1191,6 +1205,136 @@ static void emit_string_helpers(void)
         bind_label(zero);
         e_li(X_A0, 0);
         e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
+    }
+
+    bind_label(L_bcopy);
+    {
+        int l = new_label(), done = new_label();
+        bind_label(l);
+        e_branch_to(0, X_A2, X_ZERO, done);
+        e_lbu(X_T0, 0, X_A1);
+        e_sb(X_T0, 0, X_A0);
+        e_addi(X_A0, X_A0, 1);
+        e_addi(X_A1, X_A1, 1);
+        e_addi(X_A2, X_A2, -1);
+        e_j(l);
+        bind_label(done);
+        e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
+    }
+
+    /* A0 = bytes, returns the new string pointer in A0. */
+    bind_label(L_salloc);
+    {
+        int fail = new_label();
+        e_la(X_T0, data_arena);
+        e_lw(X_T1, 0, X_T0);              /* bump top */
+        e_add(X_T2, X_T1, X_A0);          /* new top */
+        e_branch_to(6, X_T2, X_T1, fail); /* overflow */
+        e_li(X_T3, dsize);
+        e_branch_to(6, X_T3, X_T2, fail); /* dsize < new top */
+        e_sw(X_T2, 0, X_T0);
+        e_add(X_A0, X_T0, X_T1);
+        e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
+        bind_label(fail);
+        e_li(X_A0, 8);
+        e_call(L_pi);
+        e_li(X_A0, 1);
+        e_li(X_A7, 0);
+        e_ecall();
+    }
+
+    /* A0 = left offset, A1 = right offset -> concatenated offset. */
+    bind_label(L_join);
+    {
+        e_addi(X_SP, X_SP, -32);
+        e_sw(X_RA, 28, X_SP);
+        e_sw(X_A0, 0, X_SP);
+        e_sw(X_A1, 4, X_SP);
+        e_call(L_slen);
+        e_sw(X_A0, 8, X_SP);              /* la */
+        e_lw(X_A0, 4, X_SP);
+        e_call(L_slen);
+        e_sw(X_A0, 12, X_SP);             /* lb */
+        e_lw(X_T0, 8, X_SP);
+        e_add(X_A0, X_A0, X_T0);
+        e_addi(X_A0, X_A0, 1);
+        e_call(L_salloc);
+        e_sw(X_A0, 16, X_SP);             /* destination */
+        e_lw(X_A1, 0, X_SP);
+        e_la(X_T0, data_arena);
+        e_add(X_A1, X_T0, X_A1);
+        e_lw(X_A0, 16, X_SP);
+        e_lw(X_A2, 8, X_SP);
+        e_call(L_bcopy);
+        e_lw(X_A0, 16, X_SP);
+        e_lw(X_T0, 8, X_SP);
+        e_add(X_A0, X_A0, X_T0);
+        e_lw(X_A1, 4, X_SP);
+        e_la(X_T0, data_arena);
+        e_add(X_A1, X_T0, X_A1);
+        e_lw(X_A2, 12, X_SP);
+        e_call(L_bcopy);
+        e_lw(X_A0, 16, X_SP);
+        e_lw(X_T0, 8, X_SP);
+        e_add(X_A0, X_A0, X_T0);
+        e_lw(X_T0, 12, X_SP);
+        e_add(X_A0, X_A0, X_T0);
+        e_sb(X_ZERO, 0, X_A0);
+        e_lw(X_A0, 16, X_SP);
+        e_la(X_T0, data_arena);
+        e_sub(X_A0, X_A0, X_T0);
+        e_lw(X_RA, 28, X_SP);
+        e_addi(X_SP, X_SP, 32);
+        e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
+    }
+
+    /* A0 = string, A1 = low, A2 = high -> sliced offset. */
+    bind_label(L_slice);
+    {
+        int bad = new_label();
+        e_addi(X_SP, X_SP, -32);
+        e_sw(X_RA, 28, X_SP);
+        e_sw(X_A0, 0, X_SP);
+        e_sw(X_A1, 4, X_SP);
+        e_sw(X_A2, 8, X_SP);
+        e_call(L_slen);
+        e_lw(X_T0, 4, X_SP);
+        e_branch_to(4, X_T0, X_ZERO, bad);
+        e_lw(X_T1, 8, X_SP);
+        e_branch_to(4, X_T1, X_T0, bad);
+        e_branch_to(4, X_A0, X_T1, bad);
+        e_sub(X_T2, X_T1, X_T0);
+        e_addi(X_A0, X_T2, 1);
+        e_call(L_salloc);
+        e_sw(X_A0, 12, X_SP);
+        e_lw(X_A1, 0, X_SP);
+        e_la(X_T0, data_arena);
+        e_add(X_A1, X_T0, X_A1);
+        e_lw(X_T0, 4, X_SP);
+        e_add(X_A1, X_A1, X_T0);
+        e_lw(X_A2, 8, X_SP);
+        e_lw(X_T0, 4, X_SP);
+        e_sub(X_A2, X_A2, X_T0);
+        e_lw(X_A0, 12, X_SP);
+        e_call(L_bcopy);
+        e_lw(X_A0, 12, X_SP);
+        e_lw(X_A2, 8, X_SP);
+        e_lw(X_T0, 4, X_SP);
+        e_sub(X_A2, X_A2, X_T0);
+        e_add(X_A0, X_A0, X_A2);
+        e_sb(X_ZERO, 0, X_A0);
+        e_lw(X_A0, 12, X_SP);
+        e_la(X_T0, data_arena);
+        e_sub(X_A0, X_A0, X_T0);
+        e_lw(X_RA, 28, X_SP);
+        e_addi(X_SP, X_SP, 32);
+        e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
+        bind_label(bad);
+        e_li(X_A0, 4);
+        e_call(L_pi);
+        e_li(X_A0, 1);
+        e_li(X_A7, 0);
+        e_ecall();
     }
 }
 
@@ -1920,6 +2064,10 @@ void rcc_arch_init_labels(void)
     L_scpy = new_label();
     L_scat = new_label();
     L_atoi = new_label();
+    L_join = new_label();
+    L_slice = new_label();
+    L_salloc = new_label();
+    L_bcopy = new_label();
     L_fmul = new_label();
     L_fdiv = new_label();
     L_fix = new_label();

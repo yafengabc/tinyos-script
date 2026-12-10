@@ -16,7 +16,7 @@ import (
 const (
 	magicRIR3 = 0x33524952 // "RIR3" little-endian
 	maxGSize  = 2048
-	maxDSize  = 512
+	maxDSize  = 1024
 	maxSlots  = 48
 )
 
@@ -128,6 +128,9 @@ func main() {
 	c.im.hbase = c.globalWords
 	// offsets: 0 = "\n", 2 = " ", 4 = "%"
 	c.im.strpool = []byte{'\n', 0, ' ', 0, '%', 0}
+	// The arena's first four bytes hold the little-endian bump top used by
+	// STRJOIN/STRSLICE; string literals start at offset 4.
+	c.im.arena = []byte{0, 0, 0, 0}
 
 	for _, d := range file.Decls {
 		fd, ok := d.(*ast.FuncDecl)
@@ -198,6 +201,22 @@ func (c *compiler) write(path string) error {
 		return fmt.Errorf("string data too large (arena %d bytes, max %d)",
 			len(c.im.arena), maxDSize)
 	}
+	// Reserve 512 bytes of dynamic string space and publish the bump top.
+	used := len(c.im.arena)
+	if used < 4 {
+		return fmt.Errorf("internal: string arena header missing")
+	}
+	target := used + 512
+	if target > maxDSize {
+		target = maxDSize
+	}
+	if target < used {
+		target = used
+	}
+	if len(c.im.arena) < target {
+		c.im.arena = append(c.im.arena, make([]byte, target-len(c.im.arena))...)
+	}
+	binary.LittleEndian.PutUint32(c.im.arena[0:4], uint32(used))
 	var hdr [8]int32
 	hdr[0] = magicRIR3
 	hdr[1] = int32(len(c.im.code))

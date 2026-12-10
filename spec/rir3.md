@@ -64,7 +64,15 @@ XOR     a, b -> d
 ANDNOT  a, b -> d            ; a &^ b
 SHL     a, b -> d            ; defined for counts >= 32 (result 0)
 SHR     a, b -> d            ; arithmetic, counts >= 32 give the sign
+STRJOIN a, b -> d            ; concatenate two arena strings
+STRSLICE s, lo, hi -> d      ; substring, bounds already checked by gsc
 ```
+
+`gsc` images use the mutable arena for strings.  Bytes 0..3 are a
+little-endian bump top, literals follow from offset 4, and `STRJOIN` /
+`STRSLICE` append a NUL-terminated result at the top until `dsize` is
+reached.  Exhaustion panics with code 8; nothing is reclaimed, and the image
+is reloaded from its initial bytes for each `rvm` rep.
 
 ## Roots and collection
 

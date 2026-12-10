@@ -42,7 +42,8 @@ enum {
     R_STRLEN, R_STRCMP, R_ATOI, R_PRINTSTR,
     R_NE, R_LE, R_GE, R_NATIVEC,
     R_ALLOC, R_MEMCPY, R_MEMSET, R_PANIC,
-    R_AND, R_OR, R_XOR, R_ANDNOT, R_SHL, R_SHR
+    R_AND, R_OR, R_XOR, R_ANDNOT, R_SHL, R_SHR,
+    R_STRJOIN, R_STRSLICE
 };
 
 /* The RIR2 image is read in 4 KiB blocks.  Both passes scan the instruction
@@ -58,7 +59,7 @@ static int blk_len;
 static int code_off;
 static uint8_t func_tab[FUNC_MAX * 4];
 static uint8_t str_buf[1024];
-static uint8_t arena_buf[512];
+static uint8_t arena_buf[1024];
 
 static int text_len;
 static int out_len;

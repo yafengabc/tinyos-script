@@ -20,7 +20,8 @@ enum {
     R_NE, R_LE, R_GE, R_NATIVEC,
     /* RIR3: used only by gsc images.  RIR2 numbers stay put. */
     R_ALLOC, R_MEMCPY, R_MEMSET, R_PANIC,
-    R_AND, R_OR, R_XOR, R_ANDNOT, R_SHL, R_SHR
+    R_AND, R_OR, R_XOR, R_ANDNOT, R_SHL, R_SHR,
+    R_STRJOIN, R_STRSLICE
 };
 
 enum {
@@ -78,7 +79,7 @@ static int gc_failed;
 static int spill_limit = 16;    /* RIR2 window; RIR3 raises it */
 static int global_limit = 512;
 
-#define AMAX 512
+#define AMAX 1024
 static uint8_t arena[AMAX];
 static uint8_t arena_init[AMAX];
 static int arena_size;
@@ -166,6 +167,62 @@ static int arena_cat(int dst, int src, int cap)
             arena[dst + dl + i] = 0;
     }
     return dl + sl;
+}
+
+/* RIR3 dynamic strings: the first four arena bytes are a little-endian bump
+ * top, and STRJOIN/STRSLICE append NUL-terminated bytes after the literals. */
+static int arena_top(void)
+{
+    if (arena_size < 4)
+        return arena_size;
+    return (int)((uint32_t)arena[0] | ((uint32_t)arena[1] << 8) |
+                 ((uint32_t)arena[2] << 16) | ((uint32_t)arena[3] << 24));
+}
+
+static void arena_set_top(int t)
+{
+    arena[0] = (uint8_t)t;
+    arena[1] = (uint8_t)(t >> 8);
+    arena[2] = (uint8_t)(t >> 16);
+    arena[3] = (uint8_t)(t >> 24);
+}
+
+static int arena_alloc(int n)
+{
+    int t = arena_top();
+
+    if (n < 0 || t < 4 || t > arena_size || n > arena_size - t)
+        return -1;
+    arena_set_top(t + n);
+    return t;
+}
+
+static int arena_join(int a, int b)
+{
+    int al = arena_len(a), bl = arena_len(b);
+    int t = arena_alloc(al + bl + 1);
+
+    if (t < 0)
+        return -1;
+    memmove(arena + t, arena + a, (size_t)al);
+    memmove(arena + t + al, arena + b, (size_t)bl);
+    arena[t + al + bl] = 0;
+    return t;
+}
+
+static int arena_slice(int s, int lo, int hi)
+{
+    int sl = arena_len(s);
+    int t;
+
+    if (lo < 0 || hi < lo || hi > sl)
+        return -2;
+    t = arena_alloc(hi - lo + 1);
+    if (t < 0)
+        return -1;
+    memmove(arena + t, arena + s + lo, (size_t)(hi - lo));
+    arena[t + hi - lo] = 0;
+    return t;
 }
 
 static int fmul16(int a, int b)
@@ -870,6 +927,30 @@ int main(int argc, char **argv)
                     r[q.d] = r[q.a] < 0 ? -1 : 0;
                 else
                     r[q.d] = r[q.a] >> sh;
+                break;
+            }
+            case R_STRJOIN: {
+                int p = arena_join(r[q.a], r[q.b]);
+
+                if (p < 0) {
+                    puts("panic 8\n");
+                    return 1;
+                }
+                r[q.d] = p;
+                break;
+            }
+            case R_STRSLICE: {
+                int p = arena_slice(r[q.a], r[q.b], r[q.c]);
+
+                if (p == -2) {
+                    puts("panic 4\n");
+                    return 1;
+                }
+                if (p < 0) {
+                    puts("panic 8\n");
+                    return 1;
+                }
+                r[q.d] = p;
                 break;
             }
             case R_NATIVEC: {

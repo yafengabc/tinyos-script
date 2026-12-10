@@ -520,7 +520,7 @@ func (g *gen) isBool(t types.Type) bool {
 
 func (g *gen) isString(t types.Type) bool {
 	b, ok := t.Underlying().(*types.Basic)
-	return ok && b.Kind() == types.String
+	return ok && b.Info()&types.IsString != 0
 }
 
 func (g *gen) isIntSlice(t types.Type) bool {
@@ -666,6 +666,18 @@ func (g *gen) compileAssign(st *ast.AssignStmt) {
 		rhs := g.evalExpr(st.Rhs[0])
 		if old.slot.size != 1 || rhs.slot.size != 1 {
 			g.die(st.Pos(), "compound assignment needs word operands")
+		}
+		if g.isString(g.c.typeOf(st.Lhs[0])) {
+			if st.Tok != token.ADD_ASSIGN {
+				g.die(st.Pos(), "only += is supported on strings")
+			}
+			s := g.alloc(1)
+			g.load(old.slot, 0)
+			g.load(rhs.slot, 1)
+			g.emit(opSTRJOIN, 0, 1, 0, 0)
+			g.store(0, s)
+			g.assignTo(st.Lhs[0], value{slot: s})
+			return
 		}
 		op := 0
 		switch st.Tok {
@@ -1552,10 +1564,43 @@ func (g *gen) arrayPtr(e ast.Expr, arr *types.Array) slot {
 func (g *gen) evalSliceExpr(x *ast.SliceExpr) value {
 	t := g.c.typeOf(x.X)
 	if g.isString(t) {
-		if x.Low == nil && x.High == nil && x.Max == nil {
+		if x.Low == nil && x.High == nil {
 			return g.evalExpr(x.X)
 		}
-		g.die(x.Pos(), "substring slicing is not supported yet")
+		s := g.evalExpr(x.X)
+		lo := g.constVal(0).slot
+		if x.Low != nil {
+			lo = g.evalExpr(x.Low).slot
+		}
+		l := g.alloc(1)
+		g.load(s.slot, 0)
+		g.emit(opSTRLEN, 0, 0, 0, 1)
+		g.store(1, l)
+		hi := l
+		if x.High != nil {
+			hi = g.evalExpr(x.High).slot
+		}
+		bad := g.label()
+		okl := g.label()
+		g.load(lo, 0)
+		g.jltImm(0, 0, bad)
+		g.load(hi, 1)
+		g.jltImm(1, 0, bad)
+		g.jlt(1, 0, bad) // hi < lo
+		g.load(l, 2)
+		g.jlt(2, 1, bad) // len < hi
+		g.jmp(okl)
+		g.mark(bad)
+		g.emit(opCONST, 4, 0, 0, 0)
+		g.emit(opPANIC, 0, 0, 0, 0)
+		g.mark(okl)
+		d := g.alloc(1)
+		g.load(s.slot, 0)
+		g.load(lo, 1)
+		g.load(hi, 2)
+		g.emit(opSTRSLICE, 0, 1, 2, 3)
+		g.store(3, d)
+		return value{slot: d, typ: g.c.typeOf(x)}
 	}
 	var elem types.Type
 	var ew int
@@ -2065,6 +2110,16 @@ func (g *gen) evalBinary(x *ast.BinaryExpr) value {
 		return g.evalShortCircuit(x)
 	}
 	if g.isString(g.c.typeOf(x.X)) {
+		if x.Op == token.ADD {
+			a := g.evalExpr(x.X)
+			b := g.evalExpr(x.Y)
+			s := g.alloc(1)
+			g.load(a.slot, 0)
+			g.load(b.slot, 1)
+			g.emit(opSTRJOIN, 0, 1, 0, 0)
+			g.store(0, s)
+			return value{slot: s, typ: g.c.typeOf(x)}
+		}
 		return g.evalStringCmp(x)
 	}
 	a := g.evalExpr(x.X)

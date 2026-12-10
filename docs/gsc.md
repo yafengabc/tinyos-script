@@ -46,8 +46,9 @@ source.go --gsc--> RIR3 --rvm--> run
   LIFO at every return and at fall-through.  Only one instance per call site
   is tracked, so `defer` inside a `for`/`range` loop is rejected.
 - `import "fmt"` with `fmt.Print/Println/Printf` (`%d %s %v %t %%`).
-- String indexing (`s[i]`), `len(string)`, `==`/`!=` on strings, and numeric
-  `int`-family conversions.
+- String indexing (`s[i]`), `len(string)`, `==`/`!=`, concatenation with `+`
+  (including `+=`), substring slicing `s[lo:hi]`, `s[lo:]` and `s[:hi]` with
+  bounds checks, and numeric `int`-family conversions.
 - Function results of any supported word size, including multiple return
   values; `println`/`print` with any number of arguments and the same spacing
 rules as `fmt.Print`/`fmt.Println`.
@@ -55,17 +56,22 @@ rules as `fmt.Print`/`fmt.Println`.
 ## Not supported yet
 
 Maps with non-string keys, interfaces/error, function values/closures,
-goroutines, channels, `panic`/`recover`, type switches, floats, `int64`,
-string concatenation, substring slicing (`s[lo:hi]`) and imports other than
-`fmt` are not supported.  Pointer arithmetic is not available; pointers only
-address variables, fields, slice elements and `new` cells.  The frontend
-rejects unsupported constructs with a source position instead of
-miscompiling.  A function may use at most 48 spill words (RIR3); very large
-bodies must be split into helper functions.
+goroutines, channels, `panic`/`recover`, type switches, floats, `int64` and
+imports other than `fmt` are not supported.  Pointer arithmetic is not
+available; pointers only address variables, fields, slice elements and `new`
+cells.  The frontend rejects unsupported constructs with a source position
+instead of miscompiling.  A function may use at most 48 spill words (RIR3);
+very large bodies must be split into helper functions.
 
 `append` grows in place while capacity allows and allocates a new block when
 it does not.  `gsc` clears temporaries and registers between statements so the
 conservative collector does not pin dead slices.
+
+Strings live in a 1 KiB arena.  The first four bytes are a little-endian bump
+top, literals follow, and `+`/substring results grow forward from there into
+512 bytes of reserved space.  Dynamic strings are never reclaimed, so a long
+loop that concatenates will eventually panic with code 8; the arena resets
+when the program restarts.  The same limit bounds total literal bytes.
 
 ## Native backend
 
@@ -119,8 +125,9 @@ Generated RV32 native images (LZ4TOS, stored):
 | `decls` | 5 712 | 6 037 |
 | `appends` | 27 484 | 27 882 |
 | `fallthrough` | 5 280 | 5 587 |
+| `strings` | 11 556 | 12 474 |
 
-All thirty-one were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All thirty-two were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test
@@ -153,19 +160,20 @@ python tools/check_target_build.py --tos ../TinyOS
 
 | | RIR2 rvm | RIR3 rvm |
 |---|---:|---:|
-| `.text` | 5 152 | 7 422 |
+| `.text` | 5 152 | 7 794 |
 | `.rodata` | 664 | 824 |
-| `.bss` | 19 812 | 34 176 |
+| `.bss` | 19 812 | 35 200 |
 
 The extra BSS is `g[]` 2048 words (8 KiB), 32 frames × (16+48) words
-(8 KiB), the 1024-entry mark stack (4 KiB) and a few counters.  With the 8 KiB
-stack and code, the RIR3 interpreter needs roughly a **64 KiB window** instead
-of 32 KiB.  C3/RP2350 have room; the RP2040's 136 KiB user area also fits.
+(8 KiB), the 1024-entry mark stack (4 KiB), the 1 KiB string arena and a few
+counters.  With the 8 KiB stack and code, the RIR3 interpreter needs roughly
+a **64 KiB window** instead of 32 KiB.  C3/RP2350 have room; the RP2040's
+136 KiB user area also fits.
 
 ## Next steps
 
 1. RIR3 in the two Thumb backends, then measure the 64K window on RP2040/M33.
-2. Interfaces/error and function values; then string concatenation, substring
-   slicing and non-string map keys.
+2. Interfaces/error, function values/closures and non-string map keys; then
+   `panic`/`recover` if scripts need them.
 3. Port `gsc` to C only if the on-board edit/compile workflow is required;
    the RIR/VM split means TinyOS already runs the output.
