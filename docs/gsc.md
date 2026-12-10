@@ -44,6 +44,10 @@ source.go --gsc--> RIR3 --rvm--> run
   results (bare `return`, zero initialization, and `defer` can update them
   before they are copied out), struct parameters/returns, value-receiver
   methods, struct field writes through slice elements.
+- Struct embedding: promoted fields and methods, multi-level value embedding,
+  and methods promoted through an embedded pointer.  Promoting a *field*
+  through a pointer-embedded value is rejected; write the explicit selector
+  (`w.Base.A`) instead.
 - `defer` with user function and method calls.  Arguments (and a value
   receiver) are evaluated at the `defer` statement, and deferred calls run
   LIFO at every return and at fall-through.  Only one instance per call site
@@ -58,9 +62,10 @@ rules as `fmt.Print`/`fmt.Println`.
 
 ## Not supported yet
 
-Maps with struct/array keys, interfaces/error, function values/closures,
-goroutines, channels, `panic`/`recover`, type switches, floats, `int64` and
-imports other than `fmt` are not supported.  Pointer arithmetic is not
+Maps with struct/array keys, promoted fields through pointer embedding,
+interfaces/error, function values/closures, goroutines, channels,
+`panic`/`recover`, type switches, floats, `int64` and imports other than
+`fmt` are not supported.  Pointer arithmetic is not
 available; pointers only address variables, fields, slice elements and `new`
 cells.  The frontend rejects unsupported constructs with a source position
 instead of miscompiling.  A function may use at most 48 spill words (RIR3);
@@ -132,8 +137,9 @@ Generated RV32 native images (LZ4TOS, stored):
 | `strings` | 12 724 | 13 655 |
 | `mapint` | 15 532 | 16 409 |
 | `named` | 12 836 | 13 707 |
+| `embed` | 14 796 | 15 667 |
 
-All thirty-four were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All thirty-five were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test

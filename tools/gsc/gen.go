@@ -528,6 +528,154 @@ func (g *gen) structOf(t types.Type) *types.Struct {
 	return st
 }
 
+func (g *gen) isPointerType(t types.Type) bool {
+	_, ok := t.Underlying().(*types.Pointer)
+	return ok
+}
+
+// selectionPath walks an embedded-field index path and returns the flat word
+// offset and the type reached.  Pointer-embedded fields in the middle of a
+// path are rejected; the final step may still be a pointer field.
+func (g *gen) selectionPath(t types.Type, path []int, pos token.Pos) (int, types.Type, bool) {
+	off := 0
+	for i, idx := range path {
+		if pt, ok := t.Underlying().(*types.Pointer); ok {
+			t = pt.Elem()
+		}
+		st, ok := t.Underlying().(*types.Struct)
+		if !ok || idx < 0 || idx >= st.NumFields() {
+			return 0, nil, false
+		}
+		f := st.Field(idx)
+		lay := g.structLayout(st)
+		fs, ok := lay.fields[f]
+		if !ok {
+			return 0, nil, false
+		}
+		if i+1 < len(path) && g.isPointerType(f.Type()) {
+			g.die(pos, "pointer-embedded fields are not supported")
+		}
+		off += fs.off
+		t = f.Type()
+	}
+	return off, t, true
+}
+
+// baseAddr returns the address of the object an expression denotes: the
+// pointer value for a pointer expression, otherwise the address of the
+// operand.
+func (g *gen) baseAddr(x ast.Expr) (slot, bool) {
+	if g.isPointerType(g.c.typeOf(x)) {
+		return g.evalExpr(x).slot, true
+	}
+	return g.addressOf(x)
+}
+
+func (g *gen) loadAt(x ast.Expr, off, n int) value {
+	if a, ok := g.baseAddr(x); ok {
+		dst := g.alloc(n)
+		for j := 0; j < n; j++ {
+			g.load(a, 0)
+			if off+j != 0 {
+				g.emit(opADDI, 0, off+j, 0, 0)
+			}
+			g.emit(opLOADA, 0, 0, g.gsize(), 1)
+			g.store(1, slot{base: dst.base + j, size: 1})
+		}
+		return value{slot: dst, typ: g.c.typeOf(x)}
+	}
+	v := g.evalExpr(x)
+	if off+n > v.slot.size {
+		g.die(x.Pos(), "internal: field offset out of range")
+	}
+	return value{slot: slot{base: v.slot.base + off, size: n}, typ: g.c.typeOf(x)}
+}
+
+func (g *gen) addrAt(x ast.Expr, off int) (slot, bool) {
+	a, ok := g.baseAddr(x)
+	if !ok {
+		return slot{}, false
+	}
+	return g.addToSlot(a, off), true
+}
+
+// methodReceiver builds the receiver value for a method selection, following
+// embedded fields when the selection is promoted.
+func (g *gen) methodReceiver(x ast.Expr, sel *types.Selection, r *types.Var) (value, bool) {
+	bt := g.c.typeOf(x)
+	path := sel.Index()
+	// Method selections append the method's own index after the embedded
+	// field path; fields live one level above it.
+	if len(path) > 0 {
+		path = path[:len(path)-1]
+	}
+	rPtr := g.isPointerType(r.Type())
+	if len(path) == 0 {
+		if rPtr {
+			if g.isPointerType(bt) {
+				return value{slot: g.evalExpr(x).slot, typ: bt}, true
+			}
+			a, ok := g.addrAt(x, 0)
+			if !ok {
+				return value{}, false
+			}
+			return value{slot: a, typ: r.Type()}, true
+		}
+		if g.isPointerType(bt) {
+			pv := g.evalExpr(x)
+			elem := bt.Underlying().(*types.Pointer).Elem()
+			n := g.words(elem, x.Pos())
+			dst := g.alloc(n)
+			for j := 0; j < n; j++ {
+				g.load(pv.slot, 0)
+				if j != 0 {
+					g.emit(opADDI, 0, j, 0, 0)
+				}
+				g.emit(opLOADA, 0, 0, g.gsize(), 1)
+				g.store(1, slot{base: dst.base + j, size: 1})
+			}
+			return value{slot: dst, typ: elem}, true
+		}
+		n := g.words(bt, x.Pos())
+		v := g.loadAt(x, 0, n)
+		return value{slot: v.slot, typ: bt}, true
+	}
+	off, ft, ok := g.selectionPath(bt, path, x.Pos())
+	if !ok {
+		return value{}, false
+	}
+	ftPtr := g.isPointerType(ft)
+	switch {
+	case rPtr && !ftPtr:
+		a, ok := g.addrAt(x, off)
+		if !ok {
+			return value{}, false
+		}
+		return value{slot: a, typ: r.Type()}, true
+	case rPtr && ftPtr:
+		v := g.loadAt(x, off, 1)
+		return value{slot: v.slot, typ: ft}, true
+	case !rPtr && ftPtr:
+		p := g.loadAt(x, off, 1)
+		elem := ft.Underlying().(*types.Pointer).Elem()
+		n := g.words(elem, x.Pos())
+		dst := g.alloc(n)
+		for j := 0; j < n; j++ {
+			g.load(p.slot, 0)
+			if j != 0 {
+				g.emit(opADDI, 0, j, 0, 0)
+			}
+			g.emit(opLOADA, 0, 0, g.gsize(), 1)
+			g.store(1, slot{base: dst.base + j, size: 1})
+		}
+		return value{slot: dst, typ: elem}, true
+	default:
+		n := g.words(ft, x.Pos())
+		v := g.loadAt(x, off, n)
+		return value{slot: v.slot, typ: ft}, true
+	}
+}
+
 func (g *gen) isInt(t types.Type) bool {
 	b, ok := t.Underlying().(*types.Basic)
 	return ok && (b.Info()&types.IsInteger != 0)
@@ -1271,23 +1419,11 @@ func (g *gen) compileDefer(st *ast.DeferStmt) {
 		fn = f
 		rsig := fn.Type().(*types.Signature)
 		if r := rsig.Recv(); r != nil {
-			if _, isPtr := r.Type().Underlying().(*types.Pointer); isPtr {
-				if _, isPtrExpr := g.c.typeOf(fun.X).Underlying().(*types.Pointer); isPtrExpr {
-					vals = []value{g.evalExpr(fun.X)}
-				} else {
-					p, ok := g.addressOf(fun.X)
-					if !ok {
-						g.die(fun.X.Pos(), "method receiver is not addressable")
-					}
-					vals = []value{{slot: p, typ: r.Type()}}
-				}
-			} else {
-				if _, isPtrExpr := g.c.typeOf(fun.X).Underlying().(*types.Pointer); isPtrExpr {
-					vals = []value{g.evalStar(&ast.StarExpr{X: fun.X})}
-				} else {
-					vals = []value{g.evalExpr(fun.X)}
-				}
+			rv, ok := g.methodReceiver(fun.X, sel, r)
+			if !ok {
+				g.die(fun.X.Pos(), "method receiver is not addressable")
 			}
+			vals = []value{rv}
 		}
 		for _, a := range call.Args {
 			vals = append(vals, g.evalExpr(a))
@@ -1575,77 +1711,32 @@ func (g *gen) assignTo(lhs ast.Expr, v value) {
 		if sel == nil || sel.Kind() != types.FieldVal {
 			g.die(x.Pos(), "only struct fields can be assigned")
 		}
-		f, ok := sel.Obj().(*types.Var)
+		bt := g.c.typeOf(x.X)
+		off, ft, ok := g.selectionPath(bt, sel.Index(), x.Pos())
 		if !ok {
 			g.die(x.Pos(), "bad struct field assignment")
 		}
-		// Writing a field of a slice element must go through the heap cell,
-		// because evaluating the index yields a copy.
-		if idx, ok := x.X.(*ast.IndexExpr); ok {
-			addr, _ := g.indexAddr(idx)
-			st := g.structOf(g.c.typeOf(idx))
-			if st == nil {
-				g.die(x.Pos(), "indexed value is not a struct")
-			}
-			lay := g.structLayout(st)
-			fs, ok := lay.fields[f]
-			if !ok {
-				g.die(x.Pos(), "no layout for field")
-			}
-			for j := 0; j < fs.size; j++ {
-				g.load(addr, 1)
-				off := fs.off + j
-				if off != 0 {
-					g.emit(opADDI, 1, off, 0, 1)
+		n := g.words(ft, x.Pos())
+		if n != v.slot.size {
+			g.die(x.Pos(), "field value size mismatch")
+		}
+		if a, ok := g.baseAddr(x.X); ok {
+			for j := 0; j < n; j++ {
+				g.load(a, 1)
+				if off+j != 0 {
+					g.emit(opADDI, 1, off+j, 0, 1)
 				}
 				g.load(slot{base: v.slot.base + j, size: 1}, 0)
 				g.emit(opSTOREA, 0, 1, 0, g.gsize())
 			}
 			break
 		}
-		// pointer base or an addressable struct value
-		{
-			var ptr slot
-			var st *types.Struct
-			useHeap := false
-			if pt, ok := g.c.typeOf(x.X).Underlying().(*types.Pointer); ok {
-				st, _ = pt.Elem().Underlying().(*types.Struct)
-				if st == nil {
-					g.die(x.Pos(), "pointer field is not a struct")
-				}
-				ptr = g.evalExpr(x.X).slot
-				useHeap = true
-			} else {
-				st = g.structOf(g.c.typeOf(x.X))
-				if st == nil {
-					g.die(x.Pos(), "bad struct field assignment")
-				}
-				if a, ok := g.addressOf(x.X); ok {
-					ptr = a
-					useHeap = true
-				}
-			}
-			lay := g.structLayout(st)
-			fs, ok := lay.fields[f]
-			if !ok {
-				g.die(x.Pos(), "no layout for field")
-			}
-			if useHeap {
-				for j := 0; j < fs.size; j++ {
-					g.load(ptr, 1)
-					off := fs.off + j
-					if off != 0 {
-						g.emit(opADDI, 1, off, 0, 1)
-					}
-					g.load(slot{base: v.slot.base + j, size: 1}, 0)
-					g.emit(opSTOREA, 0, 1, 0, g.gsize())
-				}
-				break
-			}
-			base := g.evalExpr(x.X)
-			g.copyVal(slot{base: base.slot.base + fs.off, size: fs.size}, v)
-			break
+		base := g.evalExpr(x.X)
+		if off+n > base.slot.size {
+			g.die(x.Pos(), "internal: field offset out of range")
 		}
+		g.copyVal(slot{base: base.slot.base + off, size: n}, v)
+		break
 	default:
 		g.die(lhs.Pos(), "unsupported assignment target %T", lhs)
 	}
@@ -2074,38 +2165,15 @@ func (g *gen) addressOf(e ast.Expr) (slot, bool) {
 		if sel == nil || sel.Kind() != types.FieldVal {
 			return slot{}, false
 		}
-		f, ok := sel.Obj().(*types.Var)
+		off, _, ok := g.selectionPath(g.c.typeOf(x.X), sel.Index(), x.Pos())
 		if !ok {
 			return slot{}, false
 		}
-		var base slot
-		bt := g.c.typeOf(x.X)
-		if pt, ok := bt.Underlying().(*types.Pointer); ok {
-			if st, ok := pt.Elem().Underlying().(*types.Struct); ok {
-				base = g.evalExpr(x.X).slot
-				lay := g.structLayout(st)
-				fs, ok := lay.fields[f]
-				if !ok {
-					return slot{}, false
-				}
-				return g.addToSlot(base, fs.off), true
-			}
-			return slot{}, false
-		}
-		st := g.structOf(bt)
-		if st == nil {
-			return slot{}, false
-		}
-		b, ok := g.addressOf(x.X)
+		b, ok := g.baseAddr(x.X)
 		if !ok {
 			return slot{}, false
 		}
-		lay := g.structLayout(st)
-		fs, ok := lay.fields[f]
-		if !ok {
-			return slot{}, false
-		}
-		return g.addToSlot(b, fs.off), true
+		return g.addToSlot(b, off), true
 	case *ast.IndexExpr:
 		addr, _ := g.indexAddr(x)
 		return addr, true
@@ -2371,23 +2439,11 @@ func (g *gen) evalCall(x *ast.CallExpr) value {
 			var vals []value
 			rsig := fn.Type().(*types.Signature)
 			if r := rsig.Recv(); r != nil {
-				if _, isPtr := r.Type().Underlying().(*types.Pointer); isPtr {
-					if _, isPtrExpr := g.c.typeOf(sel.X).Underlying().(*types.Pointer); isPtrExpr {
-						vals = []value{g.evalExpr(sel.X)}
-					} else {
-						p, ok := g.addressOf(sel.X)
-						if !ok {
-							g.die(sel.X.Pos(), "method receiver is not addressable")
-						}
-						vals = []value{{slot: p, typ: r.Type()}}
-					}
-				} else {
-					if _, isPtrExpr := g.c.typeOf(sel.X).Underlying().(*types.Pointer); isPtrExpr {
-						vals = []value{g.evalStar(&ast.StarExpr{X: sel.X})}
-					} else {
-						vals = []value{g.evalExpr(sel.X)}
-					}
+				rv, ok := g.methodReceiver(sel.X, s, r)
+				if !ok {
+					g.die(sel.X.Pos(), "method receiver is not addressable")
 				}
+				vals = []value{rv}
 			} else {
 				vals = []value{g.evalExpr(sel.X)}
 			}
@@ -3167,53 +3223,29 @@ func (g *gen) evalSelector(x *ast.SelectorExpr) value {
 	if sel == nil || sel.Kind() != types.FieldVal {
 		g.die(x.Pos(), "only struct field selectors are values")
 	}
-	f, ok := sel.Obj().(*types.Var)
+	bt := g.c.typeOf(x.X)
+	off, ft, ok := g.selectionPath(bt, sel.Index(), x.Pos())
 	if !ok {
-		g.die(x.Pos(), "selector is not a field")
+		g.die(x.Pos(), "selector base is not a struct")
 	}
-	var st *types.Struct
-	var ptr slot
-	useHeap := false
-	if pt, ok := g.c.typeOf(x.X).Underlying().(*types.Pointer); ok {
-		st, _ = pt.Elem().Underlying().(*types.Struct)
-		if st == nil {
-			g.die(x.Pos(), "pointer selector is not a struct")
-		}
-		ptr = g.evalExpr(x.X).slot
-		useHeap = true
-	} else {
-		st = g.structOf(g.c.typeOf(x.X))
-		if st == nil {
-			g.die(x.Pos(), "selector base is not a struct")
-		}
-		if a, ok := g.addressOf(x.X); ok {
-			ptr = a
-			useHeap = true
-		}
-	}
-	lay := g.structLayout(st)
-	fs, ok := lay.fields[f]
-	if !ok {
-		g.die(x.Pos(), "no layout for field %s", x.Sel.Name)
-	}
-	if useHeap {
-		dst := g.alloc(fs.size)
-		for j := 0; j < fs.size; j++ {
-			g.load(ptr, 0)
-			off := fs.off + j
-			if off != 0 {
-				g.emit(opADDI, 0, off, 0, 0)
+	n := g.words(ft, x.Pos())
+	if a, ok := g.baseAddr(x.X); ok {
+		dst := g.alloc(n)
+		for j := 0; j < n; j++ {
+			g.load(a, 0)
+			if off+j != 0 {
+				g.emit(opADDI, 0, off+j, 0, 0)
 			}
 			g.emit(opLOADA, 0, 0, g.gsize(), 1)
 			g.store(1, slot{base: dst.base + j, size: 1})
 		}
-		return value{slot: dst, typ: f.Type()}
+		return value{slot: dst, typ: ft}
 	}
 	base := g.evalExpr(x.X)
-	return value{
-		slot: slot{base: base.slot.base + fs.off, size: fs.size},
-		typ:  f.Type(),
+	if off+n > base.slot.size {
+		g.die(x.Pos(), "internal: field offset out of range")
 	}
+	return value{slot: slot{base: base.slot.base + off, size: n}, typ: ft}
 }
 
 func (g *gen) evalComposite(x *ast.CompositeLit) value {
