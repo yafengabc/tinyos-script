@@ -1,0 +1,202 @@
+package main
+
+import (
+	"encoding/binary"
+	"flag"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"os"
+)
+
+const (
+	magicRIR3 = 0x33524952 // "RIR3" little-endian
+	maxGSize  = 2048
+	maxDSize  = 512
+	maxSlots  = 48
+)
+
+type compiler struct {
+	fset *token.FileSet
+	info *types.Info
+	file *ast.File
+
+	im    image
+	funcs []*ast.FuncDecl
+	fid   map[*types.Func]int
+	main  int
+}
+
+func main() {
+	out := flag.String("o", "", "output image")
+	heap := flag.Int("heap", 1024, "GC heap words")
+	flag.Parse()
+	if flag.NArg() != 1 || *out == "" {
+		fmt.Fprintln(os.Stderr, "usage: gsc -o out.rir [-heap words] source.go")
+		os.Exit(2)
+	}
+	if *heap < 16 || *heap > maxGSize-1 {
+		fmt.Fprintln(os.Stderr, "gsc: -heap must be 16..2047 words")
+		os.Exit(2)
+	}
+
+	src, err := os.ReadFile(flag.Arg(0))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "gsc:", err)
+		os.Exit(1)
+	}
+
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, flag.Arg(0), src, parser.ParseComments)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "gsc:", err)
+		os.Exit(1)
+	}
+	for _, imp := range file.Imports {
+		_ = imp
+		fmt.Fprintln(os.Stderr, "gsc: imports are not supported yet")
+		os.Exit(1)
+	}
+
+	info := &types.Info{
+		Types: make(map[ast.Expr]types.TypeAndValue),
+		Defs:  make(map[*ast.Ident]types.Object),
+		Uses:  make(map[*ast.Ident]types.Object),
+	}
+	conf := types.Config{
+		Sizes:     types.SizesFor("gc", "386"),
+		GoVersion: "go1.21",
+	}
+	if _, err := conf.Check("main", fset, []*ast.File{file}, info); err != nil {
+		fmt.Fprintln(os.Stderr, "gsc:", err)
+		os.Exit(1)
+	}
+
+	c := &compiler{
+		fset: fset,
+		info: info,
+		file: file,
+		fid:  make(map[*types.Func]int),
+	}
+	c.im.heapWords = *heap
+	c.im.strpool = []byte{'\n', 0}
+
+	for _, d := range file.Decls {
+		fd, ok := d.(*ast.FuncDecl)
+		if !ok {
+			continue
+		}
+		if fd.Recv != nil {
+			c.die(fd.Pos(), "methods are not supported yet")
+		}
+		if fd.Body == nil {
+			c.die(fd.Pos(), "function without a body")
+		}
+		obj, _ := info.Defs[fd.Name].(*types.Func)
+		if obj == nil {
+			c.die(fd.Pos(), "internal: no type object for %s", fd.Name.Name)
+		}
+		c.fid[obj] = len(c.funcs)
+		c.funcs = append(c.funcs, fd)
+	}
+	if len(c.funcs) == 0 {
+		c.die(file.Pos(), "no functions")
+	}
+	c.main = -1
+	for i, fd := range c.funcs {
+		if fd.Name.Name == "main" {
+			c.main = i
+		}
+	}
+	if c.main < 0 {
+		c.die(file.Pos(), "missing func main()")
+	}
+	c.im.funcPC = make([]int32, len(c.funcs))
+
+	for i, fd := range c.funcs {
+		g := &gen{c: c, fd: fd}
+		g.compile()
+		c.im.funcPC[i] = int32(g.entry)
+	}
+	mainSig, _ := info.Defs[c.funcs[c.main].Name].Type().(*types.Signature)
+	if mainSig == nil || mainSig.Params().Len() != 0 || mainSig.Results().Len() != 0 {
+		c.die(c.funcs[c.main].Pos(), "main must have no parameters or results")
+	}
+	c.im.entry = c.im.funcPC[c.main]
+
+	if err := c.write(*out); err != nil {
+		fmt.Fprintln(os.Stderr, "gsc:", err)
+		os.Exit(1)
+	}
+}
+
+func (c *compiler) die(pos token.Pos, format string, args ...interface{}) {
+	p := c.fset.Position(pos)
+	fmt.Fprintf(os.Stderr, "gsc: %s:%d:%d: %s\n", p.Filename, p.Line, p.Column,
+		fmt.Sprintf(format, args...))
+	os.Exit(1)
+}
+
+func (c *compiler) write(path string) error {
+	gsize := 1 + c.im.heapWords
+	if gsize > maxGSize {
+		return fmt.Errorf("global+heap words %d exceed %d", gsize, maxGSize)
+	}
+	if len(c.im.strpool) > 65535 || len(c.im.arena) > maxDSize {
+		return fmt.Errorf("string data too large (arena %d bytes, max %d)",
+			len(c.im.arena), maxDSize)
+	}
+	var hdr [8]int32
+	hdr[0] = magicRIR3
+	hdr[1] = int32(len(c.im.code))
+	hdr[2] = int32(gsize)
+	hdr[3] = c.im.entry
+	hdr[4] = int32(len(c.im.funcPC))
+	hdr[5] = int32(len(c.im.strpool))
+	hdr[6] = int32(len(c.im.arena))
+	hdr[7] = 0 // heap_base: the whole g[] after the header word
+
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	le := binary.LittleEndian
+	for _, v := range hdr {
+		if err := binary.Write(f, le, v); err != nil {
+			return err
+		}
+	}
+	for _, q := range c.im.code {
+		for _, v := range []int32{q.op, q.a, q.b, q.c, q.d} {
+			if err := binary.Write(f, le, v); err != nil {
+				return err
+			}
+		}
+	}
+	for _, v := range c.im.funcPC {
+		if err := binary.Write(f, le, v); err != nil {
+			return err
+		}
+	}
+	if _, err := f.Write(c.im.strpool); err != nil {
+		return err
+	}
+	if _, err := f.Write(c.im.arena); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (c *compiler) typeOf(e ast.Expr) types.Type {
+	return c.info.TypeOf(e)
+}
+
+func (c *compiler) objOf(id *ast.Ident) types.Object {
+	if o := c.info.Defs[id]; o != nil {
+		return o
+	}
+	return c.info.Uses[id]
+}

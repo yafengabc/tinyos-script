@@ -109,6 +109,21 @@ That would retire `py_compile`/`py_vm` and make Python just another frontend
 for the same register IR and backends.  Until that exists, `py` is a frozen
 reference interpreter.
 
+## Experimental Go frontend (`gsc` branch)
+
+The `gsc` branch adds a host-side Go-subset frontend.  It emits RIR3, which
+keeps RIR2's instruction records and adds `ALLOC/MEMCPY/MEMSET/PANIC` plus a
+conservative mark-sweep heap in `rvm`:
+
+```text
+source.go --gsc(host)--> RIR3 --rvm--> run
+```
+
+`rcc` is still RIR2-only.  The accepted subset, GC model, limits and measured
+BSS/GC overhead are in [`docs/gsc.md`](docs/gsc.md); the image format is in
+[`spec/rir3.md`](spec/rir3.md).  Keep this out of the release images until the
+native backend and the board window have been measured.
+
 TinyOS still carries a copy under `user/py` because its soak/smptest scripts
 invoke it; that copy is frozen.  Make changes here first, then update the pin.
 

@@ -17,7 +17,9 @@ enum {
     R_BOUNDS, R_PRINTFIXN, R_MOD,
     R_LOADB, R_STOREB, R_STRCPY, R_STRCAT,
     R_STRLEN, R_STRCMP, R_ATOI, R_PRINTSTR,
-    R_NE, R_LE, R_GE, R_NATIVEC
+    R_NE, R_LE, R_GE, R_NATIVEC,
+    /* RIR3: used only by gsc images.  RIR2 numbers stay put. */
+    R_ALLOC, R_MEMCPY, R_MEMSET, R_PANIC
 };
 
 enum {
@@ -33,8 +35,8 @@ typedef struct { int op, a, b, c, d; } RIR;
 
 #define NREG    16
 #define NFRAME  32
-#define NSPILL  16
-#define GMAX    512
+#define NSPILL  48
+#define GMAX    2048
 #define SMAX    1024
 
 /* The instruction array is paged in from the file, so a program is limited by
@@ -62,6 +64,18 @@ static int cur_lo;
 static int cur_hi;
 static int g[GMAX];
 static char strpool[SMAX];
+
+/* RIR3 heap: a mark-sweep allocator over g[hbase..gsize].  A block header
+ * is one word: bits 0..29 size in words, bit30 allocated, bit31 mark.  The
+ * payload starts at header+1 and is what ALLOC returns (0 = failure). */
+static int hdr_words = 28;      /* RIR2 header; RIR3 bumps it to 32 */
+static int heap_base;
+static int heap_end;
+static int gc_enabled;
+static int gc_count;
+static int gc_failed;
+static int spill_limit = 16;    /* RIR2 window; RIR3 raises it */
+static int global_limit = 512;
 
 #define AMAX 512
 static uint8_t arena[AMAX];
@@ -253,6 +267,164 @@ static int entry_pc;
 static int func_pc[FUNCMAX];
 static int nfunc;
 
+/* ---- RIR3 heap / conservative mark-sweep ----------------------------- */
+
+#define HB_SIZE_MASK 0x3fffffffu
+#define HB_ALLOC     0x40000000u
+#define HB_MARK      0x80000000u
+
+#define GC_STACK 1024
+static int gc_stack[GC_STACK];
+
+static int heap_ptr_ok(int p)
+{
+    unsigned h;
+    int sz;
+
+    if (p <= heap_base || p >= heap_end)
+        return 0;
+    h = (unsigned)g[p - 1];
+    if (!(h & HB_ALLOC))
+        return 0;
+    sz = (int)(h & HB_SIZE_MASK);
+    if (sz < 2 || p - 1 + sz > heap_end)
+        return 0;
+    return 1;
+}
+
+static void heap_mark(int p)
+{
+    int sp = 0;
+
+    if (!heap_ptr_ok(p))
+        return;
+    if ((unsigned)g[p - 1] & HB_MARK)
+        return;
+    g[p - 1] |= (int)HB_MARK;
+    gc_stack[sp++] = p;
+    while (sp) {
+        int obj = gc_stack[--sp];
+        unsigned h = (unsigned)g[obj - 1];
+        int sz = (int)(h & HB_SIZE_MASK);
+
+        for (int i = 1; i < sz; i++) {
+            int v = g[obj - 1 + i];
+
+            if (heap_ptr_ok(v) && !((unsigned)g[v - 1] & HB_MARK)) {
+                if (sp >= GC_STACK) {
+                    gc_failed = 1;
+                    return;
+                }
+                g[v - 1] |= (int)HB_MARK;
+                gc_stack[sp++] = v;
+            }
+        }
+    }
+}
+
+static void gc_collect(void)
+{
+    int p;
+
+    if (!gc_enabled)
+        return;
+    gc_failed = 0;
+    /* stale marks from a failed previous pass must not pin objects */
+    for (p = heap_base; p < heap_end; ) {
+        unsigned h = (unsigned)g[p];
+
+        if (h & HB_MARK)
+            g[p] = (int)(h & ~HB_MARK);
+        p += (int)(h & HB_SIZE_MASK);
+    }
+
+    /* roots: static globals below hbase, every frame, and the ARG buffer */
+    for (p = 0; p < heap_base; p++)
+        heap_mark(g[p]);
+    for (int f = 0; f < NFRAME; f++) {
+        for (int i = 0; i < NREG; i++)
+            heap_mark(frames[f].r[i]);
+        for (int i = 0; i < NSPILL; i++)
+            heap_mark(frames[f].spill[i]);
+    }
+    for (int i = 0; i < 16; i++)
+        heap_mark(argbuf[i]);
+    if (gc_failed) {
+        /* Could not finish marking.  Do not free anything this round. */
+        for (p = heap_base; p < heap_end; ) {
+            unsigned h = (unsigned)g[p];
+
+            g[p] = (int)(h & ~HB_MARK);
+            p += (int)(h & HB_SIZE_MASK);
+        }
+        return;
+    }
+
+    /* sweep and coalesce adjacent free blocks */
+    p = heap_base;
+    {
+        int prev_free = -1;
+
+        while (p < heap_end) {
+            unsigned h = (unsigned)g[p];
+            int sz = (int)(h & HB_SIZE_MASK);
+
+            if (!(h & HB_ALLOC)) {
+                if (prev_free >= 0) {
+                    g[prev_free] = (int)((unsigned)g[prev_free] + (unsigned)sz);
+                } else {
+                    prev_free = p;
+                }
+            } else if (h & HB_MARK) {
+                g[p] = (int)(h & ~HB_MARK);
+                prev_free = -1;
+            } else {
+                g[p] = sz;      /* free, no marks */
+                if (prev_free >= 0)
+                    g[prev_free] = (int)((unsigned)g[prev_free] + (unsigned)sz);
+                else
+                    prev_free = p;
+            }
+            p += sz;
+        }
+    }
+    gc_count++;
+}
+
+static int heap_alloc(int words)
+{
+    int need, p;
+
+    if (!gc_enabled)
+        return 0;
+    if (words < 1)
+        words = 1;
+    need = words + 1;           /* header + payload */
+    for (int pass = 0; pass < 2; pass++) {
+        for (p = heap_base; p < heap_end; ) {
+            unsigned h = (unsigned)g[p];
+            int sz = (int)(h & HB_SIZE_MASK);
+
+            if (!(h & HB_ALLOC) && sz >= need) {
+                if (sz - need >= 2) {
+                    g[p] = (int)((unsigned)need | HB_ALLOC);
+                    g[p + need] = sz - need;
+                } else {
+                    g[p] = (int)((unsigned)sz | HB_ALLOC);
+                    need = sz;
+                }
+                for (int i = 1; i < need; i++)
+                    g[p + i] = 0;
+                return p + 1;
+            }
+            p += sz;
+        }
+        if (pass == 0)
+            gc_collect();
+    }
+    return 0;
+}
+
 static int map_page(int pc)
 {
     int pg = pc / PAGE_IR;
@@ -261,7 +433,7 @@ static int map_page(int pc)
     int slot = pg & (NSLOT - 1);
 
     if (page_tag[slot] != pg) {
-        if (lseek(rir_fd, 28L + base * 20L, 0) < 0)
+        if (lseek(rir_fd, (long)hdr_words + (long)base * 20L, 0) < 0)
             return 0;
         if (read(rir_fd, page[slot], n * 20) != n * 20)
             return 0;
@@ -290,29 +462,48 @@ static void limit_error(const char *what, int got, int max)
 
 static int load_rir(const char *path)
 {
-    uint32_t hdr[7];
-    int m, gs, ss, as, i;
+    uint32_t hdr[8];
+    uint32_t magic;
+    int m, gs, ss, as, hb, i;
     long fsize;
     int rc = -1;
 
     rir_fd = open(path);
     if (rir_fd < 0)
         return -1;
-    if (read(rir_fd, hdr, 28) != 28 || hdr[0] != 0x32524952u)
+    if (read(rir_fd, &magic, 4) != 4)
         goto bad;
+    if (magic == 0x33524952u) {             /* "RIR3" */
+        if (read(rir_fd, hdr + 1, 28) != 28)
+            goto bad;
+        hdr_words = 32;
+        hb = (int)hdr[7];
+        spill_limit = NSPILL;
+        global_limit = GMAX;
+    } else if (magic == 0x32524952u) {      /* "RIR2" */
+        if (read(rir_fd, hdr + 1, 24) != 24)
+            goto bad;
+        hdr_words = 28;
+        hb = (int)hdr[2];                   /* no heap */
+        spill_limit = 16;
+        global_limit = 512;
+    } else {
+        goto bad;
+    }
+    hdr[0] = magic;
     m = (int)hdr[1];
     gs = (int)hdr[2];
     entry_pc = (int)hdr[3];
     nfunc = (int)hdr[4];
     ss = (int)hdr[5];
     as = (int)hdr[6];
-    if (m <= 0 || gs < 0 || nfunc <= 0 || ss < 0 || as < 0)
+    if (m <= 0 || gs < 0 || nfunc <= 0 || ss < 0 || as < 0 || hb < 0 || hb > gs)
         goto bad;
-    if (m > IRMAX || gs > GMAX || nfunc > FUNCMAX || ss > SMAX || as > AMAX) {
+    if (m > IRMAX || gs > global_limit || nfunc > FUNCMAX || ss > SMAX || as > AMAX) {
         if (m > IRMAX)
             limit_error("instructions", m, IRMAX);
-        else if (gs > GMAX)
-            limit_error("global words", gs, GMAX);
+        else if (gs > global_limit)
+            limit_error("global words", gs, global_limit);
         else if (nfunc > FUNCMAX)
             limit_error("functions", nfunc, FUNCMAX);
         else if (ss > SMAX)
@@ -322,13 +513,18 @@ static int load_rir(const char *path)
         rc = -2;
         goto bad;
     }
+    if (hb < gs && gs - hb < 2)
+        goto bad;
+    heap_base = hb;
+    heap_end = gs;
+    gc_enabled = (hb < gs);
     /* The instruction array is not read here; only the tail sections are.
      * Refuse a header that claims more bytes than the file holds, so a
      * truncated image still fails at load time rather than mid-run. */
     fsize = lseek(rir_fd, 0, 2);
-    if (fsize < 28L + (long)m * 20 + (long)nfunc * 4 + ss + as)
+    if (fsize < (long)hdr_words + (long)m * 20 + (long)nfunc * 4 + ss + as)
         goto bad;
-    if (lseek(rir_fd, 28L + (long)m * 20, 0) < 0)
+    if (lseek(rir_fd, (long)hdr_words + (long)m * 20, 0) < 0)
         goto bad;
     for (i = 0; i < nfunc; i++) {
         uint32_t v;
@@ -396,6 +592,12 @@ int main(int argc, char **argv)
     for (rep = 0; rep < reps; rep++) {
         memset(frames, 0, sizeof frames);
         memset(g, 0, sizeof g);
+        gc_count = 0;
+        if (gc_enabled) {
+            g[heap_base] = heap_end - heap_base;
+            for (int i = 1; i < heap_end - heap_base; i++)
+                g[heap_base + i] = 0;
+        }
         memset(arena, 0, sizeof arena);
         if (arena_size > 0)
             memcpy(arena, arena_init, (size_t)arena_size);
@@ -526,11 +728,11 @@ int main(int argc, char **argv)
                 pc = func_pc[q.a];
                 break;
             case R_LOADL:
-                if ((unsigned)q.a >= NSPILL) { puts("spill load out of range\n"); return 1; }
+                if ((unsigned)q.a >= (unsigned)spill_limit) { puts("spill load out of range\n"); return 1; }
                 r[q.d] = spillp[q.a];
                 break;
             case R_STOREL:
-                if ((unsigned)q.b >= NSPILL) { puts("spill store out of range\n"); return 1; }
+                if ((unsigned)q.b >= (unsigned)spill_limit) { puts("spill store out of range\n"); return 1; }
                 spillp[q.b] = r[q.a];
                 break;
             case R_LOADD: r[q.d] = g[r[q.a] + q.b]; break;
@@ -612,6 +814,41 @@ int main(int argc, char **argv)
                 (void)a1;
                 break;
             }
+            case R_ALLOC: {
+                int p = heap_alloc(r[q.a]);
+
+                r[q.d] = p;
+                break;
+            }
+            case R_MEMCPY: {
+                int dst = r[q.a], src = r[q.b], n = r[q.c];
+
+                if (!gc_enabled || dst < 0 || src < 0 || n < 0 ||
+                    dst > heap_end || src > heap_end ||
+                    n > heap_end - dst || n > heap_end - src) {
+                    puts("heap bounds\n");
+                    return 1;
+                }
+                memmove(g + dst, g + src, (size_t)n * sizeof(int));
+                break;
+            }
+            case R_MEMSET: {
+                int dst = r[q.a], val = r[q.b], n = r[q.c];
+
+                if (!gc_enabled || dst < 0 || n < 0 ||
+                    dst > heap_end || n > heap_end - dst) {
+                    puts("heap bounds\n");
+                    return 1;
+                }
+                for (int i = 0; i < n; i++)
+                    g[dst + i] = val;
+                break;
+            }
+            case R_PANIC:
+                puts("panic ");
+                putint(r[q.a]);
+                putchar('\n');
+                return 1;
             case R_NATIVEC: {
                 int res = -1;
 #if defined(__riscv) || defined(__arm__)
@@ -730,6 +967,10 @@ done:
     putint(m);
     puts(" reps=");
     putint(reps);
+    if (gc_enabled) {
+        puts(" gc=");
+        putint(gc_count);
+    }
     puts(" exec_ms=");
     putint(t1 - t0);
     puts("\n");

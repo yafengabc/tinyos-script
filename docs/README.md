@@ -13,6 +13,8 @@ source.c --csc--> RIR2 image --rvm--> run
   codes, role as the golden model.
 - [`rcc.md`](rcc.md) — the native backend: backend selection, ELF/LZ4TOS
   layout, RV32 and Thumb-2 ABIs, code generation, limits, QEMU procedure.
+- [`gsc.md`](gsc.md) — the experimental Go-subset frontend and its RIR3 heap
+  (host prototype; `rcc` still RIR2-only).
 
 The byte-level image format and opcode semantics are in
 [`../spec/rir2.md`](../spec/rir2.md).  The TinyOS integration (pinned copies,
