@@ -94,5 +94,6 @@ type image struct {
 	strpool   []byte
 	arena     []byte
 	heapWords int
+	hbase     int
 	entry     int32
 }

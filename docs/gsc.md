@@ -17,21 +17,25 @@ source.go --gsc--> RIR3 --rvm--> run
 - `if`/`else`, all `for` forms, `range` over `[]int` and `string`, `switch`,
   `break`/`continue`.
 - `+ - * / %`, comparisons, `&&`/`||`, `!`, unary `-`.
-- `[]int` with `make`, `append`, indexing, `len`, `cap`, slice literals,
-  `[]int{...}`.
-- Structs (keyed/unkeyed literals, nested fields, value copies), value-receiver
-  methods, struct parameters.
+- `[]T` for any supported element type (`int`, `string`, `byte`, structs,
+  nested slices), with `make`, `append`, `copy`, indexing, `len`, `cap`,
+  literals and `range`.
+- Package-level `var`s, `init()` functions, multiple return values, struct
+  parameters/returns, value-receiver methods, struct field writes through
+  slice elements.
 - `import "fmt"` with `fmt.Print/Println/Printf` (`%d %s %v %t %%`).
-- One-word function results; `println`/`print` with one argument.
-- String literals, `len(string)`, `==`/`!=` on strings.
+- String indexing (`s[i]`), `len(string)`, `==`/`!=` on strings, and numeric
+  `int`-family conversions.
+- Function results of any supported word size, including multiple return
+  values; `println`/`print` with one argument.
 
 ## Not supported yet
 
-Maps, interfaces, function values/closures, goroutines, channels, `defer`,
-`panic`/`recover`, type switches, fixed arrays, pointers, floats, `int64`,
-multiple return values, bitwise operators, variable shifts and imports other
-than `fmt`.  The frontend rejects them with a source position instead of
-miscompiling.
+Maps, interfaces/error, function values/closures, goroutines, channels,
+`defer`, `panic`/`recover`, type switches, fixed arrays, pointers and pointer
+receivers, floats, `int64`, bitwise operators, variable shifts, string
+concatenation and imports other than `fmt`.  The frontend rejects them with a
+source position instead of miscompiling.
 
 `append` grows in place while capacity allows and allocates a new block when
 it does not.  `gsc` clears temporaries and registers between statements so the
@@ -69,9 +73,14 @@ Generated RV32 native images (LZ4TOS, stored):
 | `range` | 6 252 | 6 571 |
 | `switch` | 7 008 | 7 330 |
 | `fmt` | 4 388 | 4 716 |
+| `multi` | 8 772 | 9 109 |
+| `genslice` | 13 724 | 14 076 |
+| `global` | 4 552 | 4 876 |
+| `stridx` | 5 124 | 5 447 |
+| `globalgc` | 6 868 | 7 193 |
 
-All eleven were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello` etc.)
-and matched `rvm`.
+All eighteen were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+etc.) and matched `rvm`.
 
 ## Build and test
 
@@ -115,7 +124,7 @@ of 32 KiB.  C3/RP2350 have room; the RP2040's 136 KiB user area also fits.
 ## Next steps
 
 1. RIR3 in the two Thumb backends, then measure the 64K window on RP2040/M33.
-2. Multiple return values, pointers/pointer receivers, maps and interfaces;
-   then function values (`CALLI`).
+2. Pointers/pointer receivers, maps, interfaces/error and function values;
+   then `defer`/`panic` if scripts need them.
 3. Port `gsc` to C only if the on-board edit/compile workflow is required;
    the RIR/VM split means TinyOS already runs the output.

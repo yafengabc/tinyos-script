@@ -28,7 +28,17 @@ type compiler struct {
 	im    image
 	funcs []*ast.FuncDecl
 	fid   map[*types.Func]int
+	inits []*types.Func
 	main  int
+
+	globals     map[types.Object]slot
+	globalWords int
+	globalInits []globalInit
+}
+
+type globalInit struct {
+	obj  types.Object
+	expr ast.Expr
 }
 
 func main() {
@@ -81,12 +91,41 @@ func main() {
 	}
 
 	c := &compiler{
-		fset: fset,
-		info: info,
-		file: file,
-		fid:  make(map[*types.Func]int),
+		fset:    fset,
+		info:    info,
+		file:    file,
+		fid:     make(map[*types.Func]int),
+		globals: make(map[types.Object]slot),
 	}
 	c.im.heapWords = *heap
+
+	// Package-level variables live in g[0..hbase).  Initializers run at the
+	// start of main, before init().
+	for _, d := range file.Decls {
+		gd, ok := d.(*ast.GenDecl)
+		if !ok || gd.Tok != token.VAR {
+			continue
+		}
+		for _, sp := range gd.Specs {
+			vs := sp.(*ast.ValueSpec)
+			for i, id := range vs.Names {
+				obj, ok := info.Defs[id].(*types.Var)
+				if !ok {
+					continue
+				}
+				n := c.words(obj.Type(), id.Pos())
+				c.globals[obj] = slot{base: c.globalWords, size: n}
+				c.globalWords += n
+				if i < len(vs.Values) {
+					c.globalInits = append(c.globalInits, globalInit{obj, vs.Values[i]})
+				}
+			}
+		}
+	}
+	if c.globalWords > 512 {
+		c.die(file.Pos(), "package variables need %d words (max 512)", c.globalWords)
+	}
+	c.im.hbase = c.globalWords
 	// offsets: 0 = "\n", 2 = " ", 4 = "%"
 	c.im.strpool = []byte{'\n', 0, ' ', 0, '%', 0}
 
@@ -108,6 +147,9 @@ func main() {
 		}
 		c.fid[obj] = len(c.funcs)
 		c.funcs = append(c.funcs, fd)
+		if fd.Recv == nil && fd.Name.Name == "init" {
+			c.inits = append(c.inits, obj)
+		}
 	}
 	if len(c.funcs) == 0 {
 		c.die(file.Pos(), "no functions")
@@ -148,7 +190,7 @@ func (c *compiler) die(pos token.Pos, format string, args ...interface{}) {
 }
 
 func (c *compiler) write(path string) error {
-	gsize := 1 + c.im.heapWords
+	gsize := c.im.hbase + 1 + c.im.heapWords
 	if gsize > maxGSize {
 		return fmt.Errorf("global+heap words %d exceed %d", gsize, maxGSize)
 	}
@@ -164,7 +206,7 @@ func (c *compiler) write(path string) error {
 	hdr[4] = int32(len(c.im.funcPC))
 	hdr[5] = int32(len(c.im.strpool))
 	hdr[6] = int32(len(c.im.arena))
-	hdr[7] = 0 // heap_base: the whole g[] after the header word
+	hdr[7] = int32(c.im.hbase)
 
 	f, err := os.Create(path)
 	if err != nil {
