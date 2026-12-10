@@ -4,8 +4,15 @@ RIR3 extends the RIR2 image with a small heap.  It keeps the 20-byte
 instruction record, the function table and the string/arena sections, so
 `rvm` can share almost all of its dispatch loop.
 
-`rcc` does **not** implement RIR3 yet.  This branch uses `gsc -> RIR3 -> rvm`;
-the native backend stays on RIR2.
+`rcc` has two levels in this branch:
+
+- **RV32** accepts RIR3 and implements `ALLOC/MEMCPY/MEMSET/PANIC` with a
+  bump allocator over the same `g[hbase..gsize]` words.  It does **not**
+  collect: programs that rely on the heap being reused still need `rvm`.
+  `gsc`'s `hello/arith/slice/append` match on TinyOS QEMU; the GC stress
+  tests are rvm-only.
+- **Thumb-1/Thumb-2** still accept RIR2 only; an RIR3 image is rejected with
+  `RIR3 is RV32-only in this branch`.
 
 ## Header (32 bytes)
 

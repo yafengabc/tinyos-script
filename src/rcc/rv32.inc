@@ -734,6 +734,82 @@ static void emit_insn(int fid, int pc)
         e_li(X_A1, b);
         e_call(L_fixn);
         break;
+    case R_ALLOC: {
+        int have = new_label(), zloop = new_label(), zdone = new_label();
+        int ok = new_label(), fail = new_label();
+
+        /* t3 = &heap_ptr, immediately after g[] */
+        e_la(X_T3, data_g);
+        e_li(X_T6, data_g_bytes);
+        e_add(X_T3, X_T3, X_T6);
+        e_lw(X_T4, 0, X_T3);                 /* bump pointer */
+        e_branch_to(1, X_T4, X_ZERO, have);  /* bne -> have */
+        e_li(X_T4, 1);                        /* reserve word 0 */
+        bind_label(have);
+        e_add(X_T5, X_T4, rreg(a));          /* end = ptr + words */
+        e_li(X_T6, gsize + 1);
+        e_branch_to(7, X_T5, X_T6, fail);    /* end >= gsize+1 */
+        e_sw(X_T5, 0, X_T3);                 /* heap_ptr = end */
+        e_la(X_T6, data_g);
+        e_slli(X_T5, X_T4, 2);
+        e_add(X_T6, X_T6, X_T5);             /* &g[ptr] */
+        e_mv(X_T5, rreg(a));                 /* zero count */
+        bind_label(zloop);
+        e_branch_to(0, X_T5, X_ZERO, zdone); /* beq count,0,done */
+        e_sw(X_ZERO, 0, X_T6);
+        e_addi(X_T6, X_T6, 4);
+        e_addi(X_T5, X_T5, -1);
+        e_j(zloop);
+        bind_label(zdone);
+        e_mv(rreg(d), X_T4);
+        e_j(ok);
+        bind_label(fail);
+        e_li(rreg(d), 0);
+        bind_label(ok);
+        break;
+    }
+    case R_MEMCPY: {
+        int loop = new_label(), done = new_label();
+
+        e_la(X_T3, data_g);
+        e_slli(X_T4, rreg(b), 2);
+        e_add(X_T3, X_T3, X_T4);             /* src */
+        e_la(X_T4, data_g);
+        e_slli(X_T5, rreg(a), 2);
+        e_add(X_T4, X_T4, X_T5);             /* dst */
+        e_mv(X_T5, rreg(c));
+        bind_label(loop);
+        e_branch_to(0, X_T5, X_ZERO, done);
+        e_lw(X_T6, 0, X_T3);
+        e_sw(X_T6, 0, X_T4);
+        e_addi(X_T3, X_T3, 4);
+        e_addi(X_T4, X_T4, 4);
+        e_addi(X_T5, X_T5, -1);
+        e_j(loop);
+        bind_label(done);
+        break;
+    }
+    case R_MEMSET: {
+        int loop = new_label(), done = new_label();
+
+        e_la(X_T4, data_g);
+        e_slli(X_T5, rreg(a), 2);
+        e_add(X_T4, X_T4, X_T5);
+        e_mv(X_T5, rreg(c));
+        bind_label(loop);
+        e_branch_to(0, X_T5, X_ZERO, done);
+        e_sw(rreg(b), 0, X_T4);
+        e_addi(X_T4, X_T4, 4);
+        e_addi(X_T5, X_T5, -1);
+        e_j(loop);
+        bind_label(done);
+        break;
+    }
+    case R_PANIC:
+        e_li(X_A0, 1);
+        e_li(X_A7, 0);
+        e_ecall();
+        break;
     case R_NATIVEC:
         emit_native_argbuf(a, b);
         break;

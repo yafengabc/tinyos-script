@@ -40,7 +40,8 @@ enum {
     R_BOUNDS, R_PRINTFIXN, R_MOD,
     R_LOADB, R_STOREB, R_STRCPY, R_STRCAT,
     R_STRLEN, R_STRCMP, R_ATOI, R_PRINTSTR,
-    R_NE, R_LE, R_GE, R_NATIVEC
+    R_NE, R_LE, R_GE, R_NATIVEC,
+    R_ALLOC, R_MEMCPY, R_MEMSET, R_PANIC
 };
 
 /* The RIR2 image is read in 4 KiB blocks.  Both passes scan the instruction
@@ -68,6 +69,10 @@ static int nir;
 static int gsize;
 static int entry_pc;
 static int nfunc;
+static int hdr_size = 28;
+static int hbase;
+static int rir3;
+static int data_g_bytes;
 static const uint8_t *strpool;
 static int strsize;
 static const uint8_t *arena;
@@ -394,17 +399,30 @@ static int load_rir(const char *path)
 
 static void parse_rir(void)
 {
-    uint8_t h[28];
+    uint8_t h[32];
     uint32_t magic;
     int func_off, str_off, arena_off;
     if (rir_len < 28)
-        die("short RIR2 header");
+        die("short RIR header");
     if (rir_len > RIR_MAX)
-        die("RIR2 image too large");   /* same accepted input as the old buffer */
-    rir_read(h, 0, 28);
+        die("RIR image too large");   /* same accepted input as the old buffer */
+    rir_read(h, 0, 4);
     magic = get32(h);
-    if (magic != 0x32524952u)
-        die("not a RIR2 image");
+    if (magic == 0x33524952u) {           /* "RIR3" */
+        if (rir_len < 32)
+            die("short RIR3 header");
+        rir_read(h, 0, 32);
+        hdr_size = 32;
+        rir3 = 1;
+        hbase = (int)get32(h + 28);
+    } else if (magic == 0x32524952u) {    /* "RIR2" */
+        rir_read(h, 0, 28);
+        hdr_size = 28;
+        rir3 = 0;
+        hbase = (int)get32(h + 8);        /* no heap */
+    } else {
+        die("not a RIR2/RIR3 image");
+    }
     nir = (int)get32(h + 4);
     gsize = (int)get32(h + 8);
     entry_pc = (int)get32(h + 12);
@@ -414,13 +432,25 @@ static void parse_rir(void)
     if (nir <= 0 || gsize < 0 || nfunc <= 0 || nfunc > FUNC_MAX ||
         strsize < 0 || strsize > (int)sizeof str_buf ||
         dsize < 0 || dsize > (int)sizeof arena_buf)
-        die("bad RIR2 header");
-    code_off = 28;
+        die("bad RIR header");
+    if (rir3 && (hbase < 0 || hbase > gsize ||
+                 (hbase < gsize && gsize - hbase < 2)))
+        die("bad RIR3 heap");
+    if (gsize > 8192)
+        die("RIR3 global+heap too large");
+    data_g_bytes = gsize * 4;
+    if (data_g_bytes <= 0)
+        data_g_bytes = 4;
+#if !defined(__riscv) && !defined(RCC_ARCH_RV32)
+    if (rir3)
+        die("RIR3 is RV32-only in this branch");
+#endif
+    code_off = hdr_size;
     func_off = code_off + nir * 20;
     str_off = func_off + nfunc * 4;
     arena_off = str_off + strsize;
     if ((int64_t)arena_off + dsize > (int64_t)rir_len)
-        die("truncated RIR2 image");
+        die("truncated RIR image");
     rir_read(func_tab, func_off, nfunc * 4);
     if (strsize > 0)
         rir_read(str_buf, str_off, strsize);
@@ -473,7 +503,10 @@ static void generate(void)
     g_bytes = gsize * 4;
     if (g_bytes <= 0)
         g_bytes = 4;
-    argbuf_off = (g_bytes + 3) & ~3;
+    data_g_bytes = g_bytes;
+    /* RIR3: the bump pointer sits after g[].  It is part of .bss, not the
+     * file image, and starts at zero; ALLOC treats zero as "first free". */
+    argbuf_off = (g_bytes + 4 + 3) & ~3;
     pwm_off = argbuf_off + 64;
     bss = pwm_off + 12 + 8;
 

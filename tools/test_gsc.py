@@ -32,6 +32,14 @@ def main() -> int:
     if p.returncode:
         print(p.stdout)
         return 1
+    print("building rcc (RV32) ...")
+    rcc = BUILD / ("rcc-gsc" + EXE)
+    p = run([CC, "-std=gnu11", "-O2", "-I", str(ROOT / "include"),
+             "-I", str(ROOT / "src" / "rcc"), "-DRCC_ARCH_RV32",
+             str(ROOT / "src" / "rcc" / "rcc.c"), "-o", str(rcc)])
+    if p.returncode:
+        print(p.stdout)
+        return 1
 
     failed = 0
     for src in sorted((ROOT / "tests" / "gsc").glob("*.go")):
@@ -53,8 +61,21 @@ def main() -> int:
             print("  got :", repr(got))
             print("  want:", repr(want))
             failed += 1
+            continue
+        # The RV32 native backend has a bump allocator but no collector yet;
+        # GC-reuse cases are rvm-only.  Still verify that non-GC images link.
+        if name in {"hello", "arith", "lang", "slice", "append"}:
+            tos = BUILD / (name + ".tos")
+            if tos.exists():
+                tos.unlink()
+            p = run([str(rcc), str(img), str(tos)])
+            if p.returncode or not tos.exists() or tos.read_bytes()[:6] != b"LZ4TOS":
+                print(f"FAIL {name}: rcc\n{p.stdout}")
+                failed += 1
+                continue
+            print(f"PASS {name} (+rcc)")
         else:
-            print(f"PASS {name}")
+            print(f"PASS {name} (rvm-only: native GC pending)")
     print("GSC TESTS " + ("FAILED" if failed else "PASS"))
     return 1 if failed else 0
 

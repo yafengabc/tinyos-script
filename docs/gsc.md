@@ -32,6 +32,26 @@ The frontend rejects them with a source position instead of miscompiling.
 capacity across a caller-held slice.  `gsc` clears temporaries and registers
 between statements so the conservative collector does not pin dead slices.
 
+## Native backend
+
+`rcc` RV32 now accepts RIR3.  It allocates from `g[hbase..gsize]` with a bump
+pointer kept after `g[]` and implements `MEMCPY/MEMSET/PANIC`; **it does not
+collect**.  `hello`, `arith`, `slice` and `append` match the interpreter on
+TinyOS QEMU; `gc.go`/`gc2.go`/`gcappend.go` are rvm-only until the native
+collector exists.  The Thumb backends still reject RIR3.
+
+Generated RV32 native images (LZ4TOS, stored):
+
+| case | text | .tos |
+|---|---:|---:|
+| `hello` | 2 704 | 3 013 |
+| `arith` | 4 680 | 4 993 |
+| `slice` | 6 324 | 6 647 |
+| `append` | 4 508 | 4 816 |
+
+Those four were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello` etc.)
+and printed the same lines as `rvm`.
+
 ## Build and test
 
 ```sh
@@ -73,10 +93,11 @@ of 32 KiB.  C3/RP2350 have room; the RP2040's 136 KiB user area also fits.
 
 ## Next steps
 
-1. `rcc`: RIR3 header + `ALLOC/MEMCPY/MEMSET/PANIC` in the RV32 and both
-   Thumb backends.  The collector itself is the expensive part; the first
-   native pass can use a non-collecting bump allocator and the same arena.
-2. Structs, methods, `range`, `switch`; then function values (`CALLI`) and
+1. Native mark-sweep for RV32 (the bump allocator runs out on the GC stress
+   cases).  The conservative root set is the native stack (RIR spills and saved
+   registers are already there), `ARG`, and static globals.
+2. RIR3 in the two Thumb backends, then measure the 64K window on RP2040/M33.
+3. Structs, methods, `range`, `switch`; then function values (`CALLI`) and
    maps.
-3. Port `gsc` to C only if the on-board edit/compile workflow is required;
+4. Port `gsc` to C only if the on-board edit/compile workflow is required;
    the RIR/VM split means TinyOS already runs the output.

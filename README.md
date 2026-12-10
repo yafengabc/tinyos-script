@@ -117,12 +117,14 @@ conservative mark-sweep heap in `rvm`:
 
 ```text
 source.go --gsc(host)--> RIR3 --rvm--> run
+                             \--rcc(RV32)--> native (bump, no GC yet)
 ```
 
-`rcc` is still RIR2-only.  The accepted subset, GC model, limits and measured
-BSS/GC overhead are in [`docs/gsc.md`](docs/gsc.md); the image format is in
-[`spec/rir3.md`](spec/rir3.md).  Keep this out of the release images until the
-native backend and the board window have been measured.
+`rcc` RV32 accepts RIR3 with a bump allocator; GC-reusing programs still need
+`rvm`, and the Thumb backends remain RIR2-only.  The accepted subset, GC model,
+limits and measured BSS/GC overhead are in [`docs/gsc.md`](docs/gsc.md); the
+image format is in [`spec/rir3.md`](spec/rir3.md).  Keep this out of the release
+images until the native collector and the board window have been measured.
 
 TinyOS still carries a copy under `user/py` because its soak/smptest scripts
 invoke it; that copy is frozen.  Make changes here first, then update the pin.
