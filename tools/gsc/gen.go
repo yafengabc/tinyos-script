@@ -2490,6 +2490,281 @@ func (g *gen) printLiteral(s string) {
 	}
 }
 
+func (g *gen) emitCharConst(ch byte) {
+	g.emit(opCONST, int(ch), 0, 0, 0)
+	g.emit(opPUTCHAR, 0, 0, 0, 0)
+}
+
+func (g *gen) emitRepeat(ch byte, count slot) {
+	loop := g.label()
+	done := g.label()
+	g.mark(loop)
+	g.load(count, 0)
+	g.jz(0, done)
+	g.emitCharConst(ch)
+	g.load(count, 0)
+	g.emit(opSUBI, 0, 1, 0, 0)
+	g.store(0, count)
+	g.jmp(loop)
+	g.mark(done)
+}
+
+func (g *gen) clampNonNeg(s slot) {
+	ok := g.label()
+	g.load(s, 0)
+	g.jgeImm(0, 0, ok)
+	g.emit(opCONST, 0, 0, 0, 0)
+	g.store(0, s)
+	g.mark(ok)
+}
+
+func (g *gen) countDecimal(mag slot) slot {
+	n := g.constVal(1).slot
+	t := g.alloc(1)
+	g.load(mag, 0)
+	g.store(0, t)
+	loop := g.label()
+	done := g.label()
+	g.mark(loop)
+	g.load(t, 0)
+	g.jltImm(0, 10, done)
+	g.load(t, 0)
+	g.emit(opCONST, 10, 0, 0, 1)
+	g.emit(opDIV, 0, 1, 0, 0)
+	g.store(0, t)
+	g.load(n, 0)
+	g.emit(opADDI, 0, 1, 0, 0)
+	g.store(0, n)
+	g.jmp(loop)
+	g.mark(done)
+	return n
+}
+
+func (g *gen) countHex(v, neg slot) slot {
+	n := g.alloc(1)
+	g.emit(opCONST, 1, 0, 0, 0)
+	g.store(0, n)
+	pos := g.label()
+	done := g.label()
+	g.load(neg, 0)
+	g.jz(0, pos)
+	g.emit(opCONST, 8, 0, 0, 0)
+	g.store(0, n)
+	g.jmp(done)
+	g.mark(pos)
+	t := g.alloc(1)
+	g.load(v, 0)
+	g.emit(opSHRI, 0, 4, 0, 0)
+	g.store(0, t)
+	loop := g.label()
+	g.mark(loop)
+	g.load(t, 0)
+	g.jz(0, done)
+	g.load(t, 0)
+	g.emit(opSHRI, 0, 4, 0, 0)
+	g.store(0, t)
+	g.load(n, 0)
+	g.emit(opADDI, 0, 1, 0, 0)
+	g.store(0, n)
+	g.jmp(loop)
+	g.mark(done)
+	return n
+}
+
+func (g *gen) emitIntPad(v value, width int, zero, left bool) {
+	neg := g.alloc(1)
+	minInt := g.alloc(1)
+	mag := g.alloc(1)
+	n := g.alloc(1)
+	pad := g.alloc(1)
+
+	g.load(v.slot, 0)
+	g.emit(opCONST, 0, 0, 0, 1)
+	g.emit(opLT, 0, 1, 0, 0)
+	g.store(0, neg)
+
+	g.load(v.slot, 0)
+	g.emit(opCONST, -2147483648, 0, 0, 1)
+	g.emit(opEQ, 0, 1, 0, 0)
+	g.store(0, minInt)
+
+	g.load(v.slot, 0)
+	g.store(0, mag)
+	haveMag := g.label()
+	g.load(minInt, 0)
+	g.jneImm(0, 0, haveMag)
+	g.load(neg, 0)
+	g.jz(0, haveMag)
+	g.emit(opCONST, 0, 0, 0, 0)
+	g.load(v.slot, 1)
+	g.emit(opSUB, 0, 1, 0, 0)
+	g.store(0, mag)
+	g.mark(haveMag)
+
+	g.emit(opCONST, 10, 0, 0, 0)
+	g.store(0, n)
+	haveN := g.label()
+	g.load(minInt, 0)
+	g.jneImm(0, 0, haveN)
+	cn := g.countDecimal(mag)
+	g.load(cn, 0)
+	g.store(0, n)
+	g.mark(haveN)
+
+	g.emit(opCONST, width, 0, 0, 0)
+	g.load(n, 1)
+	g.emit(opSUB, 0, 1, 0, 0)
+	g.load(neg, 1)
+	g.emit(opSUB, 0, 1, 0, 0)
+	g.store(0, pad)
+	g.clampNonNeg(pad)
+
+	switch {
+	case left:
+		ifNeg := g.label()
+		g.load(neg, 0)
+		g.jz(0, ifNeg)
+		g.emitCharConst('-')
+		g.mark(ifNeg)
+	case zero:
+		ifNeg := g.label()
+		g.load(neg, 0)
+		g.jz(0, ifNeg)
+		g.emitCharConst('-')
+		g.mark(ifNeg)
+		g.emitRepeat('0', pad)
+	default:
+		g.emitRepeat(' ', pad)
+		ifNeg := g.label()
+		g.load(neg, 0)
+		g.jz(0, ifNeg)
+		g.emitCharConst('-')
+		g.mark(ifNeg)
+	}
+
+	ifMin := g.label()
+	done := g.label()
+	g.load(minInt, 0)
+	g.jz(0, ifMin)
+	g.printLiteral("2147483648")
+	g.jmp(done)
+	g.mark(ifMin)
+	g.load(mag, 0)
+	g.emit(opPRINTV, 0, 0, 0, 0)
+	g.mark(done)
+
+	if left {
+		g.emitRepeat(' ', pad)
+	}
+}
+
+func (g *gen) emitHexPad(v value, width int, zero, left bool, upper bool) {
+	neg := g.alloc(1)
+	n := g.alloc(1)
+	pad := g.alloc(1)
+	shift := g.alloc(1)
+
+	g.load(v.slot, 0)
+	g.emit(opCONST, 0, 0, 0, 1)
+	g.emit(opLT, 0, 1, 0, 0)
+	g.store(0, neg)
+	cn := g.countHex(v.slot, neg)
+	g.load(cn, 0)
+	g.store(0, n)
+
+	g.emit(opCONST, width, 0, 0, 0)
+	g.load(n, 1)
+	g.emit(opSUB, 0, 1, 0, 0)
+	g.store(0, pad)
+	g.clampNonNeg(pad)
+
+	if !left {
+		if zero {
+			g.emitRepeat('0', pad)
+		} else {
+			g.emitRepeat(' ', pad)
+		}
+	}
+
+	g.load(n, 0)
+	g.emit(opSUBI, 0, 1, 0, 0)
+	g.emit(opMULI, 0, 4, 0, 0)
+	g.store(0, shift)
+
+	loop := g.label()
+	done := g.label()
+	small := g.label()
+	printed := g.label()
+	g.mark(loop)
+	g.load(shift, 0)
+	g.jltImm(0, 0, done)
+	g.load(v.slot, 0)
+	g.load(shift, 1)
+	g.emit(opSHR, 0, 1, 0, 0)
+	g.emit(opCONST, 15, 0, 0, 1)
+	g.emit(opAND, 0, 1, 0, 0)
+	g.emit(opCONST, 10, 0, 0, 1)
+	g.jlt(0, 1, small)
+	g.emit(opSUBI, 0, 10, 0, 0)
+	base := int('a')
+	if upper {
+		base = 'A'
+	}
+	g.emit(opCONST, base, 0, 0, 1)
+	g.emit(opADD, 0, 1, 0, 0)
+	g.jmp(printed)
+	g.mark(small)
+	g.emit(opCONST, '0', 0, 0, 1)
+	g.emit(opADD, 0, 1, 0, 0)
+	g.mark(printed)
+	g.emit(opPUTCHAR, 0, 0, 0, 0)
+	g.load(shift, 0)
+	g.emit(opSUBI, 0, 4, 0, 0)
+	g.store(0, shift)
+	g.jmp(loop)
+	g.mark(done)
+
+	if left {
+		g.emitRepeat(' ', pad)
+	}
+}
+
+func (g *gen) emitCharPad(v value, width int, left bool) {
+	pad := g.alloc(1)
+	g.emit(opCONST, width-1, 0, 0, 0)
+	g.store(0, pad)
+	g.clampNonNeg(pad)
+	if !left {
+		g.emitRepeat(' ', pad)
+	}
+	g.load(v.slot, 0)
+	g.emit(opPUTCHAR, 0, 0, 0, 0)
+	if left {
+		g.emitRepeat(' ', pad)
+	}
+}
+
+func (g *gen) emitStringPad(v value, width int, left bool) {
+	pad := g.alloc(1)
+	l := g.alloc(1)
+	g.load(v.slot, 0)
+	g.emit(opSTRLEN, 0, 0, 0, 1)
+	g.store(1, l)
+	g.emit(opCONST, width, 0, 0, 0)
+	g.load(l, 1)
+	g.emit(opSUB, 0, 1, 0, 0)
+	g.store(0, pad)
+	g.clampNonNeg(pad)
+	if !left {
+		g.emitRepeat(' ', pad)
+	}
+	g.load(v.slot, 0)
+	g.emit(opPRINTSTR, 0, 0, 0, 0)
+	if left {
+		g.emitRepeat(' ', pad)
+	}
+}
+
 func (g *gen) evalFmt(x *ast.CallExpr, name string) value {
 	switch name {
 	case "Print", "Println":
@@ -2539,7 +2814,28 @@ func (g *gen) evalFmt(x *ast.CallExpr, name string) value {
 				g.die(x.Pos(), "fmt.Printf: trailing %%")
 			}
 			i++
+			left := false
+			zero := false
+			for i < len(format) && (format[i] == '-' || format[i] == '0') {
+				if format[i] == '-' {
+					left = true
+				} else {
+					zero = true
+				}
+				i++
+			}
+			width := 0
+			for i < len(format) && format[i] >= '0' && format[i] <= '9' {
+				width = width*10 + int(format[i]-'0')
+				i++
+			}
+			if i >= len(format) {
+				g.die(x.Pos(), "fmt.Printf: trailing %%")
+			}
 			verb := format[i]
+			if width > 200 {
+				g.die(x.Pos(), "fmt.Printf: width %d is too large", width)
+			}
 			if argi >= len(x.Args) {
 				g.die(x.Pos(), "fmt.Printf: missing argument for %%%c", verb)
 			}
@@ -2549,20 +2845,39 @@ func (g *gen) evalFmt(x *ast.CallExpr, name string) value {
 			t := g.c.typeOf(arg)
 			switch verb {
 			case 'd':
-				if !g.isInt(t) && !g.isBool(t) {
+				if !g.isInt(t) {
 					g.die(arg.Pos(), "%%d needs an integer")
 				}
-				g.load(v.slot, 0)
-				g.emit(opPRINTV, 0, 0, 0, 0)
+				if width == 0 && !zero && !left {
+					g.load(v.slot, 0)
+					g.emit(opPRINTV, 0, 0, 0, 0)
+				} else {
+					g.emitIntPad(v, width, zero, left)
+				}
+			case 'x', 'X':
+				if !g.isInt(t) {
+					g.die(arg.Pos(), "%%%c needs an integer", verb)
+				}
+				g.emitHexPad(v, width, zero, left, verb == 'X')
+			case 'c':
+				if !g.isInt(t) {
+					g.die(arg.Pos(), "%%c needs an integer")
+				}
+				g.emitCharPad(v, width, left)
 			case 's':
 				if !g.isString(t) {
 					g.die(arg.Pos(), "%%s needs a string")
 				}
-				g.load(v.slot, 0)
-				g.emit(opPRINTSTR, 0, 0, 0, 0)
+				g.emitStringPad(v, width, left)
 			case 'v':
+				if width != 0 || zero || left {
+					g.die(arg.Pos(), "width is not supported for %%v")
+				}
 				g.printValue(v, t)
 			case 't':
+				if width != 0 || zero || left {
+					g.die(arg.Pos(), "width is not supported for %%t")
+				}
 				if !g.isBool(t) {
 					g.die(arg.Pos(), "%%t needs a bool")
 				}

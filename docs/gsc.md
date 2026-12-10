@@ -52,7 +52,11 @@ source.go --gsc--> RIR3 --rvm--> run
   receiver) are evaluated at the `defer` statement, and deferred calls run
   LIFO at every return and at fall-through.  Only one instance per call site
   is tracked, so `defer` inside a `for`/`range` loop is rejected.
-- `import "fmt"` with `fmt.Print/Println/Printf` (`%d %s %v %t %%`).
+- `import "fmt"` with `fmt.Print/Println/Printf`.  `Printf` supports
+  `%d %x %X %c %s %v %t %%`, a `-`/`0` flag and a decimal width (for example
+  `%08x`, `%-4d`, `%6s`).  `%x` prints the 32-bit two's complement, so a
+  negative value has no sign prefix; `%c` writes a single byte.  Width is not
+  accepted for `%v` or `%t`.
 - String indexing (`s[i]`), `len(string)`, `==`/`!=`, concatenation with `+`
   (including `+=`), substring slicing `s[lo:hi]`, `s[lo:]` and `s[:hi]` with
   bounds checks, and numeric `int`-family conversions.
@@ -138,8 +142,9 @@ Generated RV32 native images (LZ4TOS, stored):
 | `mapint` | 15 532 | 16 409 |
 | `named` | 12 836 | 13 707 |
 | `embed` | 14 796 | 15 667 |
+| `fmtwidth` | 12 864 | 13 867 |
 
-All thirty-five were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All thirty-six were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test
@@ -172,7 +177,7 @@ python tools/check_target_build.py --tos ../TinyOS
 
 | | RIR2 rvm | RIR3 rvm |
 |---|---:|---:|
-| `.text` | 5 152 | 7 794 |
+| `.text` | 5 152 | 7 866 |
 | `.rodata` | 664 | 824 |
 | `.bss` | 19 812 | 35 200 |
 

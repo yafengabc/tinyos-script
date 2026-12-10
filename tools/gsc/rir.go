@@ -90,6 +90,7 @@ const (
 	opSHR
 	opSTRJOIN
 	opSTRSLICE
+	opPUTCHAR
 )
 
 type ins struct {

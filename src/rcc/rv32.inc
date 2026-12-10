@@ -212,7 +212,7 @@ static void cond_jump_zero(int rs, int target)
 
 static int L_bounds, L_pi, L_pin, L_picommon, L_par, L_capture, L_gc;
 static int L_scmp, L_slen, L_scpy, L_scat, L_atoi;
-static int L_join, L_slice, L_salloc, L_bcopy;
+static int L_join, L_slice, L_salloc, L_bcopy, L_pchar;
 static int L_fmul, L_fdiv, L_fix, L_fixn0, L_fixn;
 static int rodata_msg, rodata_p10, rodata_empty;
 static int data_bss_size;
@@ -915,6 +915,10 @@ static void emit_insn(int fid, int pc)
         e_call(L_slice);
         e_mv(rreg(d), X_A0);
         break;
+    case R_PUTCHAR:
+        e_mv(X_A0, rreg(a));
+        e_call(L_pchar);
+        break;
     case R_NATIVEC:
         emit_native_argbuf(a, b);
         break;
@@ -1338,6 +1342,20 @@ static void emit_string_helpers(void)
         e_li(X_A7, 0);
         e_ecall();
     }
+
+    /* A0 = byte; write one byte to stdout. */
+    bind_label(L_pchar);
+    e_addi(X_SP, X_SP, -16);
+    e_sw(X_RA, 12, X_SP);
+    e_sb(X_A0, 0, X_SP);
+    e_mv(X_A1, X_SP);
+    e_li(X_A0, 1);
+    e_li(X_A2, 1);
+    e_li(X_A7, 1);
+    e_ecall();
+    e_lw(X_RA, 12, X_SP);
+    e_addi(X_SP, X_SP, 16);
+    e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
 }
 
 static void emit_float_helpers(void)
@@ -2070,6 +2088,7 @@ void rcc_arch_init_labels(void)
     L_slice = new_label();
     L_salloc = new_label();
     L_bcopy = new_label();
+    L_pchar = new_label();
     L_fmul = new_label();
     L_fdiv = new_label();
     L_fix = new_label();

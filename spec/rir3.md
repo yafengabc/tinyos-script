@@ -66,6 +66,7 @@ SHL     a, b -> d            ; defined for counts >= 32 (result 0)
 SHR     a, b -> d            ; arithmetic, counts >= 32 give the sign
 STRJOIN a, b -> d            ; concatenate two arena strings
 STRSLICE s, lo, hi -> d      ; substring, bounds already checked by gsc
+PUTCHAR a                    ; write the low byte of a register
 ```
 
 `gsc` images use the mutable arena for strings.  Offset 0 is the empty

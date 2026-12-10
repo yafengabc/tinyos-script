@@ -21,7 +21,7 @@ enum {
     /* RIR3: used only by gsc images.  RIR2 numbers stay put. */
     R_ALLOC, R_MEMCPY, R_MEMSET, R_PANIC,
     R_AND, R_OR, R_XOR, R_ANDNOT, R_SHL, R_SHR,
-    R_STRJOIN, R_STRSLICE
+    R_STRJOIN, R_STRSLICE, R_PUTCHAR
 };
 
 enum {
@@ -959,6 +959,10 @@ int main(int argc, char **argv)
                 r[q.d] = p;
                 break;
             }
+            case R_PUTCHAR:
+                if (verbose)
+                    putchar(r[q.a]);
+                break;
             case R_NATIVEC: {
                 int res = -1;
 #if defined(__riscv) || defined(__arm__)
