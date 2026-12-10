@@ -20,6 +20,13 @@ source.go --gsc--> RIR3 --rvm--> run
 - `[]T` for any supported element type (`int`, `string`, `byte`, structs,
   nested slices), with `make`, `append`, `copy`, indexing, `len`, `cap`,
   literals and `range`.
+- Pointers: `&x`, `*p`, `new(T)`, `nil` comparison, pointers to locals,
+  struct fields and slice elements, and pointer receivers (value receivers
+  auto-dereference when called through a pointer).
+- `map[string]T` for any supported value type: `make`, literals, indexing,
+  assignment (including compound assignment), `delete`, `len`.  `range` over
+  maps is not provided.  The table has a fixed eight-slot capacity per map;
+  inserting into a full map panics with code 7.
 - Package-level `var`s, `init()` functions, multiple return values, struct
   parameters/returns, value-receiver methods, struct field writes through
   slice elements.
@@ -31,11 +38,13 @@ source.go --gsc--> RIR3 --rvm--> run
 
 ## Not supported yet
 
-Maps, interfaces/error, function values/closures, goroutines, channels,
-`defer`, `panic`/`recover`, type switches, fixed arrays, pointers and pointer
-receivers, floats, `int64`, bitwise operators, variable shifts, string
-concatenation and imports other than `fmt`.  The frontend rejects them with a
-source position instead of miscompiling.
+Maps with non-string keys, interfaces/error, function values/closures,
+goroutines, channels, `defer`, `panic`/`recover`, type switches, fixed arrays,
+floats, `int64`, bitwise operators, variable shifts, string concatenation and
+imports other than `fmt` are not supported.  Pointer arithmetic is not
+available; pointers only address variables, fields, slice elements and `new`
+cells.  The frontend rejects unsupported constructs with a source position
+instead of miscompiling.
 
 `append` grows in place while capacity allows and allocates a new block when
 it does not.  `gsc` clears temporaries and registers between statements so the
@@ -78,8 +87,15 @@ Generated RV32 native images (LZ4TOS, stored):
 | `global` | 4 552 | 4 876 |
 | `stridx` | 5 124 | 5 447 |
 | `globalgc` | 6 868 | 7 193 |
+| `alloc` | 5 712 | 6 021 |
+| `lang` | 5 556 | 5 888 |
+| `ptr` | 12 204 | 12 542 |
+| `map` | 12 164 | 12 538 |
+| `maplit` | 5 272 | 5 591 |
+| `mapk` | 5 652 | 5 977 |
+| `mapval` | 10 192 | 10 534 |
 
-All eighteen were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All twenty-three were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test
@@ -124,7 +140,7 @@ of 32 KiB.  C3/RP2350 have room; the RP2040's 136 KiB user area also fits.
 ## Next steps
 
 1. RIR3 in the two Thumb backends, then measure the 64K window on RP2040/M33.
-2. Pointers/pointer receivers, maps, interfaces/error and function values;
-   then `defer`/`panic` if scripts need them.
+2. Interfaces/error and function values; then `defer`/`panic` if scripts
+   need them, plus `range` over maps and non-string keys.
 3. Port `gsc` to C only if the on-board edit/compile workflow is required;
    the RIR/VM split means TinyOS already runs the output.

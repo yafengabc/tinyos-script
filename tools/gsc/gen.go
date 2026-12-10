@@ -37,6 +37,11 @@ type gen struct {
 	retPtr   slot
 	retWords int
 
+	addressed  map[types.Object]bool
+	paramStage map[types.Object]slot
+	addrLocals []types.Object
+	mapPtrSlot slot
+
 	entry  int
 	labels map[int]int
 	fixups []fix
@@ -163,6 +168,9 @@ func (g *gen) compile() {
 	}
 	g.vars = make(map[types.Object]slot)
 	g.labels = make(map[int]int)
+	g.addressed = make(map[types.Object]bool)
+	g.paramStage = make(map[types.Object]slot)
+	g.analyzeAddresses()
 
 	// The receiver of a method is its first argument.
 	if recv := sig.Recv(); recv != nil {
@@ -176,9 +184,16 @@ func (g *gen) compile() {
 	for i := 0; i < sig.Params().Len(); i++ {
 		p := sig.Params().At(i)
 		size := g.words(p.Type(), p.Pos())
-		s := slot{base: g.localTop, size: size}
-		g.localTop += size
-		g.vars[p] = s
+		if g.addressed[p] {
+			g.paramStage[p] = slot{base: g.localTop, size: size}
+			g.localTop += size
+			g.vars[p] = slot{base: g.localTop, size: 1}
+			g.localTop++
+		} else {
+			s := slot{base: g.localTop, size: size}
+			g.localTop += size
+			g.vars[p] = s
+		}
 		g.params = append(g.params, p)
 	}
 	for i := 0; i < sig.Results().Len(); i++ {
@@ -212,9 +227,15 @@ func (g *gen) compile() {
 			continue
 		}
 		size := g.words(d.obj.Type(), d.obj.Pos())
-		s := slot{base: g.localTop, size: size}
-		g.localTop += size
-		g.vars[d.obj] = s
+		if g.addressed[d.obj] {
+			g.vars[d.obj] = slot{base: g.localTop, size: 1}
+			g.localTop++
+			g.addrLocals = append(g.addrLocals, d.obj)
+		} else {
+			s := slot{base: g.localTop, size: size}
+			g.localTop += size
+			g.vars[d.obj] = s
+		}
 	}
 	if g.localTop > maxSlots {
 		g.die(g.fd.Pos(), "locals need %d slots (max %d)", g.localTop, maxSlots)
@@ -226,6 +247,9 @@ func (g *gen) compile() {
 		w := 0
 		for _, p := range g.params {
 			s := g.vars[p]
+			if st, ok := g.paramStage[p]; ok {
+				s = st
+			}
 			for j := 0; j < s.size; j++ {
 				g.emit(opSTOREL, w, s.base+j, 0, 0)
 				w++
@@ -236,6 +260,25 @@ func (g *gen) compile() {
 		}
 		if g.retWords > 1 {
 			g.emit(opSTOREL, w, g.retPtr.base, 0, 0)
+		}
+		for _, p := range g.params {
+			st, ok := g.paramStage[p]
+			if !ok {
+				continue
+			}
+			g.allocCell(p, p.Type())
+			ps := g.vars[p]
+			for j := 0; j < st.size; j++ {
+				g.load(ps, 0)
+				if j != 0 {
+					g.emit(opADDI, 0, j, 0, 0)
+				}
+				g.load(slot{base: st.base + j, size: 1}, 1)
+				g.emit(opSTOREA, 0, 0, 1, g.gsize())
+			}
+		}
+		for _, obj := range g.addrLocals {
+			g.allocCell(obj, obj.Type())
 		}
 	}
 
@@ -270,6 +313,12 @@ func (g *gen) compile() {
 
 func (c *compiler) words(t types.Type, pos token.Pos) int {
 	u := t.Underlying()
+	if _, ok := u.(*types.Pointer); ok {
+		return 1
+	}
+	if _, ok := u.(*types.Map); ok {
+		return 1
+	}
 	if _, ok := u.(*types.Slice); ok {
 		return 3
 	}
@@ -291,6 +340,69 @@ func (c *compiler) words(t types.Type, pos token.Pos) int {
 	}
 	c.die(pos, "unsupported type %s", t)
 	return 0
+}
+
+func (g *gen) allocCell(obj types.Object, t types.Type) {
+	size := g.words(t, g.fd.Pos())
+	g.emit(opCONST, size, 0, 0, 0)
+	g.emit(opALLOC, 0, 0, 0, 0)
+	okl := g.label()
+	g.jneImm(0, 0, okl)
+	g.emit(opCONST, 6, 0, 0, 0)
+	g.emit(opPANIC, 0, 0, 0, 0)
+	g.mark(okl)
+	g.store(0, g.vars[obj])
+}
+
+func (g *gen) analyzeAddresses() {
+	var mark func(ast.Expr)
+	mark = func(e ast.Expr) {
+		for {
+			if p, ok := e.(*ast.ParenExpr); ok {
+				e = p.X
+				continue
+			}
+			break
+		}
+		switch x := e.(type) {
+		case *ast.Ident:
+			if obj := g.c.objOf(x); obj != nil {
+				if _, global := g.c.globals[obj]; !global {
+					if _, ok := obj.(*types.Var); ok {
+						g.addressed[obj] = true
+					}
+				}
+			}
+		case *ast.SelectorExpr:
+			if t := g.c.typeOf(x.X); t != nil {
+				if _, ptr := t.Underlying().(*types.Pointer); !ptr {
+					mark(x.X)
+				}
+			}
+		}
+	}
+	ast.Inspect(g.fd.Body, func(n ast.Node) bool {
+		if u, ok := n.(*ast.UnaryExpr); ok && u.Op == token.AND {
+			mark(u.X)
+		}
+		if call, ok := n.(*ast.CallExpr); ok {
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+				if s := g.c.info.Selections[sel]; s != nil && s.Kind() == types.MethodVal {
+					fn, _ := s.Obj().(*types.Func)
+					if fn != nil {
+						if rs, ok := fn.Type().(*types.Signature); ok {
+							if r := rs.Recv(); r != nil {
+								if _, ptr := r.Type().Underlying().(*types.Pointer); ptr {
+									mark(sel.X)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		return true
+	})
 }
 
 func (g *gen) words(t types.Type, pos token.Pos) int { return g.c.words(t, pos) }
@@ -357,6 +469,18 @@ func (g *gen) sliceInfo(t types.Type, pos token.Pos) (types.Type, int, bool) {
 		return nil, 0, false
 	}
 	return s.Elem(), g.words(s.Elem(), pos), true
+}
+
+func (g *gen) mapInfo(t types.Type, pos token.Pos) (int, int, bool) {
+	m, ok := t.Underlying().(*types.Map)
+	if !ok {
+		return 0, 0, false
+	}
+	if b, ok := m.Key().Underlying().(*types.Basic); !ok || b.Kind() != types.String {
+		return 0, 0, false
+	}
+	vw := g.words(m.Elem(), pos)
+	return vw, 2 + vw, true
 }
 
 func (g *gen) compileStmt(s ast.Stmt) {
@@ -517,11 +641,7 @@ func (g *gen) compileAssign(st *ast.AssignStmt) {
 					g.die(lhs.Pos(), ":= needs an identifier")
 				}
 				obj := g.c.info.Defs[id]
-				dst, ok := g.vars[obj]
-				if !ok {
-					g.die(id.Pos(), "internal: no slot for %s", id.Name)
-				}
-				g.copyVal(dst, vals[i])
+				g.storeObject(obj, vals[i])
 			} else {
 				g.assignTo(lhs, vals[i])
 			}
@@ -536,15 +656,11 @@ func (g *gen) compileAssign(st *ast.AssignStmt) {
 				g.die(lhs.Pos(), ":= needs an identifier")
 			}
 			obj := g.c.info.Defs[id]
-			dst, ok := g.vars[obj]
-			if !ok {
-				g.die(id.Pos(), "internal: no slot for %s", id.Name)
-			}
 			v := g.evalExpr(rhs)
 			if v.multi != nil {
 				g.die(rhs.Pos(), "multi-value call in a single-value assignment")
 			}
-			g.copyVal(dst, v)
+			g.storeObject(obj, v)
 			continue
 		}
 		v := g.evalExpr(rhs)
@@ -564,15 +680,11 @@ func (g *gen) compileDecl(st *ast.DeclStmt) {
 		vs := sp.(*ast.ValueSpec)
 		for i, id := range vs.Names {
 			obj := g.c.info.Defs[id]
-			dst, ok := g.vars[obj]
-			if !ok {
-				g.die(id.Pos(), "internal: no slot for %s", id.Name)
-			}
 			if i < len(vs.Values) {
 				v := g.evalExpr(vs.Values[i])
-				g.copyVal(dst, v)
+				g.storeObject(obj, v)
 			} else {
-				g.zero(dst)
+				g.zeroObject(obj)
 			}
 		}
 	}
@@ -652,11 +764,7 @@ func (g *gen) parseRangeTarget(st *ast.RangeStmt, e ast.Expr, v value) {
 			g.die(e.Pos(), "range := needs an identifier")
 		}
 		obj := g.c.info.Defs[id]
-		dst, ok := g.vars[obj]
-		if !ok {
-			g.die(id.Pos(), "internal: no slot for %s", id.Name)
-		}
-		g.copyVal(dst, v)
+		g.storeObject(obj, v)
 		return
 	}
 	g.assignTo(e, v)
@@ -847,6 +955,55 @@ func (g *gen) compileBranch(st *ast.BranchStmt) {
 	g.jmp(l)
 }
 
+func (g *gen) zeroObject(obj types.Object) {
+	if gs, ok := g.c.globals[obj]; ok {
+		g.emit(opCONST, 0, 0, 0, 0)
+		for j := 0; j < gs.size; j++ {
+			g.emit(opSTOREG, gs.base+j, 0, 0, 0)
+		}
+		return
+	}
+	if g.addressed[obj] {
+		p := g.vars[obj]
+		g.emit(opCONST, 0, 0, 0, 0)
+		for j := 0; j < g.words(obj.Type(), g.fd.Pos()); j++ {
+			g.load(p, 1)
+			if j != 0 {
+				g.emit(opADDI, 1, j, 0, 1)
+			}
+			g.emit(opSTOREA, 0, 1, 0, g.gsize())
+		}
+		return
+	}
+	g.zero(g.vars[obj])
+}
+
+func (g *gen) storeObject(obj types.Object, v value) {
+	if gs, ok := g.c.globals[obj]; ok {
+		for j := 0; j < gs.size && j < v.slot.size; j++ {
+			g.load(slot{base: v.slot.base + j, size: 1}, 0)
+			g.emit(opSTOREG, gs.base+j, 0, 0, 0)
+		}
+		return
+	}
+	dst, ok := g.vars[obj]
+	if !ok {
+		g.die(g.fd.Pos(), "internal: no slot for variable")
+	}
+	if g.addressed[obj] {
+		for j := 0; j < v.slot.size; j++ {
+			g.load(dst, 0)
+			if j != 0 {
+				g.emit(opADDI, 0, j, 0, 0)
+			}
+			g.load(slot{base: v.slot.base + j, size: 1}, 1)
+			g.emit(opSTOREA, 0, 0, 1, g.gsize())
+		}
+		return
+	}
+	g.copyVal(dst, v)
+}
+
 func (g *gen) assignTo(lhs ast.Expr, v value) {
 	switch x := lhs.(type) {
 	case *ast.Ident:
@@ -862,8 +1019,23 @@ func (g *gen) assignTo(lhs ast.Expr, v value) {
 		if !ok {
 			g.die(x.Pos(), "assignment to non-local %s", x.Name)
 		}
+		if g.addressed[obj] {
+			for j := 0; j < dst.size && j < v.slot.size; j++ {
+				g.load(dst, 0)
+				if j != 0 {
+					g.emit(opADDI, 0, j, 0, 0)
+				}
+				g.load(slot{base: v.slot.base + j, size: 1}, 1)
+				g.emit(opSTOREA, 0, 0, 1, g.gsize())
+			}
+			break
+		}
 		g.copyVal(dst, v)
 	case *ast.IndexExpr:
+		if _, _, ok := g.mapInfo(g.c.typeOf(x.X), x.Pos()); ok {
+			g.evalMapSet(x, v)
+			break
+		}
 		addr, ew := g.indexAddr(x)
 		if v.slot.size != ew {
 			g.die(x.Pos(), "element size mismatch")
@@ -875,6 +1047,16 @@ func (g *gen) assignTo(lhs ast.Expr, v value) {
 			}
 			g.load(slot{base: v.slot.base + j, size: 1}, 0)
 			g.emit(opSTOREA, 0, 1, 0, g.gsize())
+		}
+	case *ast.StarExpr:
+		p := g.evalExpr(x.X)
+		for j := 0; j < v.slot.size; j++ {
+			g.load(p.slot, 0)
+			if j != 0 {
+				g.emit(opADDI, 0, j, 0, 0)
+			}
+			g.load(slot{base: v.slot.base + j, size: 1}, 1)
+			g.emit(opSTOREA, 0, 0, 1, g.gsize())
 		}
 	case *ast.SelectorExpr:
 		sel := g.c.info.Selections[x]
@@ -909,17 +1091,49 @@ func (g *gen) assignTo(lhs ast.Expr, v value) {
 			}
 			break
 		}
-		base := g.evalExpr(x.X)
-		st := g.structOf(g.c.typeOf(x.X))
-		if st == nil {
-			g.die(x.Pos(), "bad struct field assignment")
+		// pointer base or an addressable struct value
+		{
+			var ptr slot
+			var st *types.Struct
+			useHeap := false
+			if pt, ok := g.c.typeOf(x.X).Underlying().(*types.Pointer); ok {
+				st, _ = pt.Elem().Underlying().(*types.Struct)
+				if st == nil {
+					g.die(x.Pos(), "pointer field is not a struct")
+				}
+				ptr = g.evalExpr(x.X).slot
+				useHeap = true
+			} else {
+				st = g.structOf(g.c.typeOf(x.X))
+				if st == nil {
+					g.die(x.Pos(), "bad struct field assignment")
+				}
+				if a, ok := g.addressOf(x.X); ok {
+					ptr = a
+					useHeap = true
+				}
+			}
+			lay := g.structLayout(st)
+			fs, ok := lay.fields[f]
+			if !ok {
+				g.die(x.Pos(), "no layout for field")
+			}
+			if useHeap {
+				for j := 0; j < fs.size; j++ {
+					g.load(ptr, 1)
+					off := fs.off + j
+					if off != 0 {
+						g.emit(opADDI, 1, off, 0, 1)
+					}
+					g.load(slot{base: v.slot.base + j, size: 1}, 0)
+					g.emit(opSTOREA, 0, 1, 0, g.gsize())
+				}
+				break
+			}
+			base := g.evalExpr(x.X)
+			g.copyVal(slot{base: base.slot.base + fs.off, size: fs.size}, v)
+			break
 		}
-		lay := g.structLayout(st)
-		fs, ok := lay.fields[f]
-		if !ok {
-			g.die(x.Pos(), "no layout for field")
-		}
-		g.copyVal(slot{base: base.slot.base + fs.off, size: fs.size}, v)
 	default:
 		g.die(lhs.Pos(), "unsupported assignment target %T", lhs)
 	}
@@ -969,11 +1183,16 @@ func (g *gen) evalExpr(e ast.Expr) value {
 		return g.evalIdent(x)
 	case *ast.UnaryExpr:
 		return g.evalUnary(x)
+	case *ast.StarExpr:
+		return g.evalStar(x)
 	case *ast.BinaryExpr:
 		return g.evalBinary(x)
 	case *ast.CallExpr:
 		return g.evalCall(x)
 	case *ast.IndexExpr:
+		if _, _, ok := g.mapInfo(g.c.typeOf(x.X), x.Pos()); ok {
+			return g.evalMapGet(x)
+		}
 		if g.isString(g.c.typeOf(x.X)) {
 			sv := g.evalExpr(x.X)
 			iv := g.evalExpr(x.Index)
@@ -1055,6 +1274,19 @@ func (g *gen) evalIdent(x *ast.Ident) value {
 	switch o := obj.(type) {
 	case *types.Var:
 		if s, ok := g.vars[o]; ok {
+			if g.addressed[o] {
+				sz := g.words(o.Type(), x.Pos())
+				dst := g.alloc(sz)
+				for j := 0; j < sz; j++ {
+					g.load(s, 0)
+					if j != 0 {
+						g.emit(opADDI, 0, j, 0, 0)
+					}
+					g.emit(opLOADA, 0, 0, g.gsize(), 1)
+					g.store(1, slot{base: dst.base + j, size: 1})
+				}
+				return value{slot: dst, typ: o.Type()}
+			}
 			return value{slot: s, typ: o.Type()}
 		}
 		if gs, ok := g.c.globals[o]; ok {
@@ -1066,6 +1298,8 @@ func (g *gen) evalIdent(x *ast.Ident) value {
 			return value{slot: s, typ: o.Type()}
 		}
 		g.die(x.Pos(), "variable %s has no slot", x.Name)
+	case *types.Nil:
+		return g.constVal(0)
 	case *types.Const:
 		cv := o.Val()
 		if cv.Kind() == constant.String {
@@ -1094,7 +1328,147 @@ func (g *gen) evalIdent(x *ast.Ident) value {
 	return value{}
 }
 
+func (g *gen) addressOf(e ast.Expr) (slot, bool) {
+	switch x := e.(type) {
+	case *ast.ParenExpr:
+		return g.addressOf(x.X)
+	case *ast.Ident:
+		obj := g.c.objOf(x)
+		if gs, ok := g.c.globals[obj]; ok {
+			return g.constVal(int32(gs.base)).slot, true
+		}
+		if g.addressed[obj] {
+			return g.vars[obj], true
+		}
+		return slot{}, false
+	case *ast.StarExpr:
+		v := g.evalExpr(x.X)
+		return v.slot, true
+	case *ast.SelectorExpr:
+		sel := g.c.info.Selections[x]
+		if sel == nil || sel.Kind() != types.FieldVal {
+			return slot{}, false
+		}
+		f, ok := sel.Obj().(*types.Var)
+		if !ok {
+			return slot{}, false
+		}
+		var base slot
+		bt := g.c.typeOf(x.X)
+		if pt, ok := bt.Underlying().(*types.Pointer); ok {
+			if st, ok := pt.Elem().Underlying().(*types.Struct); ok {
+				base = g.evalExpr(x.X).slot
+				lay := g.structLayout(st)
+				fs, ok := lay.fields[f]
+				if !ok {
+					return slot{}, false
+				}
+				return g.addToSlot(base, fs.off), true
+			}
+			return slot{}, false
+		}
+		st := g.structOf(bt)
+		if st == nil {
+			return slot{}, false
+		}
+		b, ok := g.addressOf(x.X)
+		if !ok {
+			return slot{}, false
+		}
+		lay := g.structLayout(st)
+		fs, ok := lay.fields[f]
+		if !ok {
+			return slot{}, false
+		}
+		return g.addToSlot(b, fs.off), true
+	case *ast.IndexExpr:
+		addr, _ := g.indexAddr(x)
+		return addr, true
+	case *ast.CompositeLit:
+		v := g.evalComposite(x)
+		n := g.words(v.typ, x.Pos())
+		p := g.alloc(1)
+		// allocate the heap cell and copy the literal words
+		g.emit(opCONST, n, 0, 0, 0)
+		g.emit(opALLOC, 0, 0, 0, 0)
+		okl := g.label()
+		g.jneImm(0, 0, okl)
+		g.emit(opCONST, 6, 0, 0, 0)
+		g.emit(opPANIC, 0, 0, 0, 0)
+		g.mark(okl)
+		g.store(0, p)
+		for j := 0; j < n; j++ {
+			g.load(p, 1)
+			if j != 0 {
+				g.emit(opADDI, 1, j, 0, 1)
+			}
+			g.load(slot{base: v.slot.base + j, size: 1}, 2)
+			g.emit(opSTOREA, 0, 1, 2, g.gsize())
+		}
+		return p, true
+	}
+	return slot{}, false
+}
+
+func (g *gen) addToSlot(s slot, off int) slot {
+	if off == 0 {
+		return s
+	}
+	dst := g.alloc(1)
+	g.load(s, 0)
+	g.emit(opADDI, 0, off, 0, 0)
+	g.store(0, dst)
+	return dst
+}
+
+func (g *gen) evalStar(x *ast.StarExpr) value {
+	pt, ok := g.c.typeOf(x.X).Underlying().(*types.Pointer)
+	if !ok {
+		g.die(x.Pos(), "* of a non-pointer")
+	}
+	v := g.evalExpr(x.X)
+	n := g.words(pt.Elem(), x.Pos())
+	dst := g.alloc(n)
+	for j := 0; j < n; j++ {
+		g.load(v.slot, 0)
+		if j != 0 {
+			g.emit(opADDI, 0, j, 0, 0)
+		}
+		g.emit(opLOADA, 0, 0, g.gsize(), 1)
+		g.store(1, slot{base: dst.base + j, size: 1})
+	}
+	return value{slot: dst, typ: pt.Elem()}
+}
+
 func (g *gen) evalUnary(x *ast.UnaryExpr) value {
+	if x.Op == token.AND {
+		p, ok := g.addressOf(x.X)
+		if !ok {
+			g.die(x.Pos(), "expression is not addressable")
+		}
+		dst := g.alloc(1)
+		g.load(p, 0)
+		g.store(0, dst)
+		return value{slot: dst, typ: g.c.typeOf(x)}
+	}
+	if x.Op == token.MUL {
+		pt, ok := g.c.typeOf(x.X).Underlying().(*types.Pointer)
+		if !ok {
+			g.die(x.Pos(), "* of a non-pointer")
+		}
+		v := g.evalExpr(x.X)
+		n := g.words(pt.Elem(), x.Pos())
+		dst := g.alloc(n)
+		for j := 0; j < n; j++ {
+			g.load(v.slot, 0)
+			if j != 0 {
+				g.emit(opADDI, 0, j, 0, 0)
+			}
+			g.emit(opLOADA, 0, 0, g.gsize(), 1)
+			g.store(1, slot{base: dst.base + j, size: 1})
+		}
+		return value{slot: dst, typ: pt.Elem()}
+	}
 	v := g.evalExpr(x.X)
 	if v.slot.size != 1 {
 		g.die(x.Pos(), "unary operator needs a word")
@@ -1259,7 +1633,29 @@ func (g *gen) evalCall(x *ast.CallExpr) value {
 			if !ok {
 				g.die(x.Pos(), "bad method selector")
 			}
-			vals := []value{g.evalExpr(sel.X)}
+			var vals []value
+			rsig := fn.Type().(*types.Signature)
+			if r := rsig.Recv(); r != nil {
+				if _, isPtr := r.Type().Underlying().(*types.Pointer); isPtr {
+					if _, isPtrExpr := g.c.typeOf(sel.X).Underlying().(*types.Pointer); isPtrExpr {
+						vals = []value{g.evalExpr(sel.X)}
+					} else {
+						p, ok := g.addressOf(sel.X)
+						if !ok {
+							g.die(sel.X.Pos(), "method receiver is not addressable")
+						}
+						vals = []value{{slot: p, typ: r.Type()}}
+					}
+				} else {
+					if _, isPtrExpr := g.c.typeOf(sel.X).Underlying().(*types.Pointer); isPtrExpr {
+						vals = []value{g.evalStar(&ast.StarExpr{X: sel.X})}
+					} else {
+						vals = []value{g.evalExpr(sel.X)}
+					}
+				}
+			} else {
+				vals = []value{g.evalExpr(sel.X)}
+			}
 			for _, a := range x.Args {
 				vals = append(vals, g.evalExpr(a))
 			}
@@ -1433,6 +1829,25 @@ func (g *gen) evalBuiltin(x *ast.CallExpr, name string) value {
 			g.store(1, s)
 			return value{slot: s, typ: types.Typ[types.Int]}
 		}
+		if _, _, ok := g.mapInfo(t, x.Pos()); ok {
+			if name == "cap" {
+				g.die(x.Pos(), "cap(map) is not valid")
+			}
+			v := g.evalExpr(x.Args[0])
+			s := g.alloc(1)
+			zero := g.label()
+			done := g.label()
+			g.load(v.slot, 0)
+			g.jz(0, zero)
+			g.emit(opLOADA, 0, 0, g.gsize(), 1)
+			g.store(1, s)
+			g.jmp(done)
+			g.mark(zero)
+			g.emit(opCONST, 0, 0, 0, 0)
+			g.store(0, s)
+			g.mark(done)
+			return value{slot: s, typ: types.Typ[types.Int]}
+		}
 		if _, _, ok := g.sliceInfo(t, x.Pos()); !ok {
 			g.die(x.Pos(), "%s is only supported on slices and string", name)
 		}
@@ -1451,6 +1866,24 @@ func (g *gen) evalBuiltin(x *ast.CallExpr, name string) value {
 		return g.evalAppend(x)
 	case "copy":
 		return g.evalCopy(x)
+	case "delete":
+		return g.evalMapDelete(x)
+	case "new":
+		pt, ok := g.c.typeOf(x).Underlying().(*types.Pointer)
+		if !ok {
+			g.die(x.Pos(), "new result is not a pointer")
+		}
+		n := g.words(pt.Elem(), x.Pos())
+		g.emit(opCONST, n, 0, 0, 0)
+		g.emit(opALLOC, 0, 0, 0, 0)
+		okl := g.label()
+		g.jneImm(0, 0, okl)
+		g.emit(opCONST, 6, 0, 0, 0)
+		g.emit(opPANIC, 0, 0, 0, 0)
+		g.mark(okl)
+		s := g.alloc(1)
+		g.store(0, s)
+		return value{slot: s, typ: pt}
 	default:
 		g.die(x.Pos(), "builtin %s is not supported", name)
 	}
@@ -1459,6 +1892,9 @@ func (g *gen) evalBuiltin(x *ast.CallExpr, name string) value {
 
 func (g *gen) evalMake(x *ast.CallExpr) value {
 	t := g.c.typeOf(x)
+	if vw, ew, ok := g.mapInfo(t, x.Pos()); ok {
+		return g.evalMakeMap(x, vw, ew)
+	}
 	_, ew, ok := g.sliceInfo(t, x.Pos())
 	if !ok {
 		g.die(x.Pos(), "make is only supported for slices")
@@ -1499,6 +1935,165 @@ func (g *gen) jlt(a, b, l int) {
 	g.fix(at, 2, l)
 }
 
+func (g *gen) mapAddr(i slot, ew int) slot {
+	// entry address = ptr + 2 + i*ew
+	g.load(i, 0)
+	if ew != 1 {
+		g.emit(opCONST, ew, 0, 0, 1)
+		g.emit(opMUL, 0, 1, 0, 0)
+	}
+	g.emit(opADDI, 0, 2, 0, 0)
+	g.load(g.mapPtrSlot, 1)
+	g.emit(opADD, 1, 0, 0, 0)
+	s := g.alloc(1)
+	g.store(0, s)
+	return s
+}
+
+func (g *gen) evalMapGet(x *ast.IndexExpr) value {
+	vw, ew, ok := g.mapInfo(g.c.typeOf(x.X), x.Pos())
+	if !ok {
+		g.die(x.Pos(), "only map[string]T maps are supported")
+	}
+	m := g.evalExpr(x.X)
+	k := g.evalExpr(x.Index)
+	res := g.alloc(vw)
+	g.zero(res)
+	ptrSlot := m.slot
+	keySlot := k.slot
+	g.mapPtrSlot = ptrSlot
+	i := g.alloc(1)
+	g.emit(opCONST, 0, 0, 0, 0)
+	g.store(0, i)
+	done := g.label()
+	loop := g.label()
+	next := g.label()
+	g.load(ptrSlot, 0)
+	g.jz(0, done)
+	g.mark(loop)
+	g.load(i, 2)
+	g.load(ptrSlot, 0)
+	g.emit(opADDI, 0, 1, 0, 1)
+	g.emit(opLOADA, 0, 1, g.gsize(), 1) // cap
+	g.jge(2, 1, done)
+	entry := g.mapAddr(i, ew)
+	g.load(entry, 4)
+	g.emit(opLOADA, 0, 4, g.gsize(), 5) // used
+	g.jz(5, next)
+	g.emit(opADDI, 4, 1, 0, 5)
+	g.emit(opLOADA, 0, 5, g.gsize(), 6) // entry key
+	g.load(keySlot, 1)
+	g.emit(opSTRCMP, 6, 1, 0, 6)
+	g.jneImm(6, 0, next)
+	g.emit(opADDI, 4, 2, 0, 5)
+	for j := 0; j < vw; j++ {
+		g.emit(opMOV, 5, 0, 0, 1)
+		if j != 0 {
+			g.emit(opADDI, 1, j, 0, 1)
+		}
+		g.emit(opLOADA, 0, 1, g.gsize(), 2)
+		g.store(2, slot{base: res.base + j, size: 1})
+	}
+	g.jmp(done)
+	g.mark(next)
+	g.load(i, 0)
+	g.emit(opADDI, 0, 1, 0, 0)
+	g.store(0, i)
+	g.jmp(loop)
+	g.mark(done)
+	return value{slot: res, typ: g.c.typeOf(x)}
+}
+
+func (g *gen) evalMapSet(x *ast.IndexExpr, v value) {
+	vw, ew, ok := g.mapInfo(g.c.typeOf(x.X), x.Pos())
+	if !ok {
+		g.die(x.Pos(), "only map[string]T maps are supported")
+	}
+	m := g.evalExpr(x.X)
+	k := g.evalExpr(x.Index)
+	ptrSlot := m.slot
+	keySlot := k.slot
+	g.mapPtrSlot = ptrSlot
+	i := g.alloc(1)
+	firstFree := g.alloc(1)
+	g.emit(opCONST, 0, 0, 0, 0)
+	g.store(0, i)
+	g.store(0, firstFree)
+	loop := g.label()
+	after := g.label()
+	next := g.label()
+	free := g.label()
+	done := g.label()
+	panicL := g.label()
+	g.load(ptrSlot, 0)
+	g.jz(0, panicL)
+	g.mark(loop)
+	g.load(i, 2)
+	g.load(ptrSlot, 0)
+	g.emit(opADDI, 0, 1, 0, 1)
+	g.emit(opLOADA, 0, 1, g.gsize(), 1)
+	g.jge(2, 1, after)
+	entry := g.mapAddr(i, ew)
+	g.load(entry, 4)
+	g.emit(opLOADA, 0, 4, g.gsize(), 5)
+	g.jz(5, free)
+	g.emit(opADDI, 4, 1, 0, 5)
+	g.emit(opLOADA, 0, 5, g.gsize(), 6)
+	g.load(keySlot, 1)
+	g.emit(opSTRCMP, 6, 1, 0, 6)
+	g.jneImm(6, 0, next)
+	// found: store value
+	g.emit(opADDI, 4, 2, 0, 5)
+	for j := 0; j < vw; j++ {
+		g.emit(opMOV, 5, 0, 0, 1)
+		if j != 0 {
+			g.emit(opADDI, 1, j, 0, 1)
+		}
+		g.load(slot{base: v.slot.base + j, size: 1}, 2)
+		g.emit(opSTOREA, 0, 1, 2, g.gsize())
+	}
+	g.jmp(done)
+	g.mark(free)
+	g.load(firstFree, 0)
+	okl := g.label()
+	g.jneImm(0, 0, okl)
+	g.load(entry, 0)
+	g.store(0, firstFree)
+	g.mark(okl)
+	g.mark(next)
+	g.load(i, 0)
+	g.emit(opADDI, 0, 1, 0, 0)
+	g.store(0, i)
+	g.jmp(loop)
+	g.mark(after)
+	g.load(firstFree, 4)
+	g.jz(4, panicL)
+	// insert at firstFree
+	g.emit(opCONST, 1, 0, 0, 5)
+	g.emit(opSTOREA, 0, 4, 5, g.gsize())
+	g.emit(opADDI, 4, 1, 0, 5)
+	g.load(keySlot, 6)
+	g.emit(opSTOREA, 0, 5, 6, g.gsize())
+	g.emit(opADDI, 4, 2, 0, 5)
+	for j := 0; j < vw; j++ {
+		g.emit(opMOV, 5, 0, 0, 1)
+		if j != 0 {
+			g.emit(opADDI, 1, j, 0, 1)
+		}
+		g.load(slot{base: v.slot.base + j, size: 1}, 2)
+		g.emit(opSTOREA, 0, 1, 2, g.gsize())
+	}
+	g.load(ptrSlot, 0)
+	g.emit(opLOADA, 0, 0, g.gsize(), 1)
+	g.emit(opADDI, 1, 1, 0, 1)
+	g.emit(opSTOREA, 0, 0, 1, g.gsize())
+	g.jmp(done)
+	g.mark(panicL)
+	g.emit(opCONST, 7, 0, 0, 0)
+	g.emit(opPANIC, 0, 0, 0, 0)
+	g.mark(done)
+}
+
 func (g *gen) evalCopy(x *ast.CallExpr) value {
 	if len(x.Args) != 2 {
 		g.die(x.Pos(), "copy takes two slices")
@@ -1532,6 +2127,128 @@ func (g *gen) evalCopy(x *ast.CallExpr) value {
 	res := g.alloc(1)
 	g.store(3, res)
 	return value{slot: res, typ: types.Typ[types.Int]}
+}
+
+func (g *gen) evalMakeMap(x *ast.CallExpr, vw, ew int) value {
+	const capn = 8
+	words := 2 + capn*ew
+	g.emit(opCONST, words, 0, 0, 0)
+	g.emit(opALLOC, 0, 0, 0, 0)
+	okl := g.label()
+	g.jneImm(0, 0, okl)
+	g.emit(opCONST, 8, 0, 0, 0)
+	g.emit(opPANIC, 0, 0, 0, 0)
+	g.mark(okl)
+	s := g.alloc(1)
+	g.store(0, s)
+	g.load(s, 0)
+	g.emit(opADDI, 0, 1, 0, 1)
+	g.emit(opCONST, capn, 0, 0, 2)
+	g.emit(opSTOREA, 0, 1, 2, g.gsize())
+	return value{slot: s, typ: g.c.typeOf(x)}
+}
+
+func (g *gen) evalMapLit(x *ast.CompositeLit, vw, ew int) value {
+	n := len(x.Elts)
+	capn := 8
+	if n*2 > capn {
+		capn = n * 2
+	}
+	words := 2 + capn*ew
+	g.emit(opCONST, words, 0, 0, 0)
+	g.emit(opALLOC, 0, 0, 0, 0)
+	okl := g.label()
+	g.jneImm(0, 0, okl)
+	g.emit(opCONST, 8, 0, 0, 0)
+	g.emit(opPANIC, 0, 0, 0, 0)
+	g.mark(okl)
+	ptr := g.alloc(1)
+	g.store(0, ptr)
+	for i, e := range x.Elts {
+		kv := e.(*ast.KeyValueExpr)
+		kvKey := g.evalExpr(kv.Key)
+		kvVal := g.evalExpr(kv.Value)
+		g.load(ptr, 0)
+		off := 2 + i*ew
+		if off != 0 {
+			g.emit(opADDI, 0, off, 0, 0)
+		}
+		entry := g.alloc(1)
+		g.store(0, entry)
+		g.emit(opCONST, 1, 0, 0, 1)
+		g.emit(opSTOREA, 0, 0, 1, g.gsize())
+		g.load(entry, 0)
+		g.emit(opADDI, 0, 1, 0, 1)
+		g.load(kvKey.slot, 2)
+		g.emit(opSTOREA, 0, 1, 2, g.gsize())
+		g.load(entry, 0)
+		g.emit(opADDI, 0, 2, 0, 1)
+		for j := 0; j < vw; j++ {
+			g.emit(opADDI, 1, j, 0, 2)
+			g.load(slot{base: kvVal.slot.base + j, size: 1}, 3)
+			g.emit(opSTOREA, 0, 2, 3, g.gsize())
+		}
+	}
+	g.load(ptr, 0)
+	g.emit(opCONST, n, 0, 0, 1)
+	g.emit(opSTOREA, 0, 0, 1, g.gsize())
+	g.load(ptr, 0)
+	g.emit(opADDI, 0, 1, 0, 0)
+	g.emit(opCONST, capn, 0, 0, 1)
+	g.emit(opSTOREA, 0, 0, 1, g.gsize())
+	return value{slot: ptr, typ: g.c.typeOf(x)}
+}
+
+func (g *gen) evalMapDelete(x *ast.CallExpr) value {
+	if len(x.Args) != 2 {
+		g.die(x.Pos(), "delete takes a map and a key")
+	}
+	_, ew, ok := g.mapInfo(g.c.typeOf(x.Args[0]), x.Pos())
+	if !ok {
+		g.die(x.Pos(), "delete is only supported on map[string]T")
+	}
+	m := g.evalExpr(x.Args[0])
+	k := g.evalExpr(x.Args[1])
+	ptrSlot := m.slot
+	keySlot := k.slot
+	g.mapPtrSlot = ptrSlot
+	i := g.alloc(1)
+	g.emit(opCONST, 0, 0, 0, 0)
+	g.store(0, i)
+	done := g.label()
+	loop := g.label()
+	next := g.label()
+	g.load(ptrSlot, 0)
+	g.jz(0, done)
+	g.mark(loop)
+	g.load(i, 2)
+	g.load(ptrSlot, 0)
+	g.emit(opADDI, 0, 1, 0, 1)
+	g.emit(opLOADA, 0, 1, g.gsize(), 1)
+	g.jge(2, 1, done)
+	entry := g.mapAddr(i, ew)
+	g.load(entry, 4)
+	g.emit(opLOADA, 0, 4, g.gsize(), 5)
+	g.jz(5, next)
+	g.emit(opADDI, 4, 1, 0, 5)
+	g.emit(opLOADA, 0, 5, g.gsize(), 6)
+	g.load(keySlot, 1)
+	g.emit(opSTRCMP, 6, 1, 0, 6)
+	g.jneImm(6, 0, next)
+	g.emit(opCONST, 0, 0, 0, 5)
+	g.emit(opSTOREA, 0, 4, 5, g.gsize())
+	g.load(ptrSlot, 0)
+	g.emit(opLOADA, 0, 0, g.gsize(), 1)
+	g.emit(opADDI, 1, -1, 0, 1)
+	g.emit(opSTOREA, 0, 0, 1, g.gsize())
+	g.jmp(done)
+	g.mark(next)
+	g.load(i, 0)
+	g.emit(opADDI, 0, 1, 0, 0)
+	g.store(0, i)
+	g.jmp(loop)
+	g.mark(done)
+	return value{}
 }
 
 func (g *gen) evalAppend(x *ast.CallExpr) value {
@@ -1608,20 +2325,49 @@ func (g *gen) evalSelector(x *ast.SelectorExpr) value {
 	if sel == nil || sel.Kind() != types.FieldVal {
 		g.die(x.Pos(), "only struct field selectors are values")
 	}
-	base := g.evalExpr(x.X)
-	st := g.structOf(g.c.typeOf(x.X))
-	if st == nil {
-		g.die(x.Pos(), "selector base is not a struct")
-	}
 	f, ok := sel.Obj().(*types.Var)
 	if !ok {
 		g.die(x.Pos(), "selector is not a field")
+	}
+	var st *types.Struct
+	var ptr slot
+	useHeap := false
+	if pt, ok := g.c.typeOf(x.X).Underlying().(*types.Pointer); ok {
+		st, _ = pt.Elem().Underlying().(*types.Struct)
+		if st == nil {
+			g.die(x.Pos(), "pointer selector is not a struct")
+		}
+		ptr = g.evalExpr(x.X).slot
+		useHeap = true
+	} else {
+		st = g.structOf(g.c.typeOf(x.X))
+		if st == nil {
+			g.die(x.Pos(), "selector base is not a struct")
+		}
+		if a, ok := g.addressOf(x.X); ok {
+			ptr = a
+			useHeap = true
+		}
 	}
 	lay := g.structLayout(st)
 	fs, ok := lay.fields[f]
 	if !ok {
 		g.die(x.Pos(), "no layout for field %s", x.Sel.Name)
 	}
+	if useHeap {
+		dst := g.alloc(fs.size)
+		for j := 0; j < fs.size; j++ {
+			g.load(ptr, 0)
+			off := fs.off + j
+			if off != 0 {
+				g.emit(opADDI, 0, off, 0, 0)
+			}
+			g.emit(opLOADA, 0, 0, g.gsize(), 1)
+			g.store(1, slot{base: dst.base + j, size: 1})
+		}
+		return value{slot: dst, typ: f.Type()}
+	}
+	base := g.evalExpr(x.X)
 	return value{
 		slot: slot{base: base.slot.base + fs.off, size: fs.size},
 		typ:  f.Type(),
@@ -1630,6 +2376,9 @@ func (g *gen) evalSelector(x *ast.SelectorExpr) value {
 
 func (g *gen) evalComposite(x *ast.CompositeLit) value {
 	t := g.c.typeOf(x)
+	if vw, ew, ok := g.mapInfo(t, x.Pos()); ok {
+		return g.evalMapLit(x, vw, ew)
+	}
 	if st := g.structOf(t); st != nil {
 		return g.evalStructLit(x, st)
 	}
