@@ -707,26 +707,43 @@ func (g *gen) sliceInfo(t types.Type, pos token.Pos) (types.Type, int, bool) {
 	return s.Elem(), g.words(s.Elem(), pos), true
 }
 
-func (g *gen) mapKeyOK(t types.Type) bool {
+func (g *gen) mapKeyShape(t types.Type) bool {
 	switch u := t.Underlying().(type) {
 	case *types.Basic:
-		return u.Info()&(types.IsInteger|types.IsBoolean|types.IsString) != 0
+		return u.Info()&(types.IsInteger|types.IsBoolean) != 0
 	case *types.Pointer:
 		return true
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if !g.mapKeyShape(u.Field(i).Type()) {
+				return false
+			}
+		}
+		return true
+	case *types.Array:
+		return g.mapKeyShape(u.Elem())
 	}
 	return false
 }
 
-func (g *gen) mapInfo(t types.Type, pos token.Pos) (int, int, bool) {
+func (g *gen) mapKeyOK(t types.Type) bool {
+	if g.isString(t) {
+		return true
+	}
+	return g.mapKeyShape(t)
+}
+
+func (g *gen) mapInfo(t types.Type, pos token.Pos) (int, int, int, bool) {
 	m, ok := t.Underlying().(*types.Map)
 	if !ok {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	if !g.mapKeyOK(m.Key()) {
-		g.die(pos, "map keys must be a single-word basic or pointer type, not %s", m.Key())
+		g.die(pos, "map keys must be comparable words without string fields, not %s", m.Key())
 	}
+	kw := g.words(m.Key(), pos)
 	vw := g.words(m.Elem(), pos)
-	return vw, 2 + vw, true
+	return kw, vw, 1 + kw + vw, true
 }
 
 func (g *gen) mapKeyIsString(t types.Type) bool {
@@ -740,6 +757,30 @@ func (g *gen) mapKeyMismatch(keyStr bool, next int) {
 	if keyStr {
 		g.jneImm(6, 0, next)
 	} else {
+		g.jz(6, next)
+	}
+}
+
+// emitKeyCompare compares the probe key with the entry key; r4 must hold the
+// entry address.  It jumps to next on the first mismatching word.
+func (g *gen) emitKeyCompare(keySlot slot, kw int, keyStr bool, next int) {
+	if kw == 1 {
+		g.emit(opADDI, 4, 1, 0, 5)
+		g.emit(opLOADA, 0, 5, g.gsize(), 6)
+		g.load(keySlot, 1)
+		if keyStr {
+			g.emit(opSTRCMP, 6, 1, 0, 6)
+		} else {
+			g.emit(opEQ, 6, 1, 0, 6)
+		}
+		g.mapKeyMismatch(keyStr, next)
+		return
+	}
+	for j := 0; j < kw; j++ {
+		g.emit(opADDI, 4, 1+j, 0, 5)
+		g.emit(opLOADA, 0, 5, g.gsize(), 6)
+		g.load(slot{base: keySlot.base + j, size: 1}, 1)
+		g.emit(opEQ, 6, 1, 0, 6)
 		g.jz(6, next)
 	}
 }
@@ -915,7 +956,7 @@ func (g *gen) compileAssign(st *ast.AssignStmt) {
 		var vals []value
 		if len(st.Rhs) == 1 {
 			if idx, ok := st.Rhs[0].(*ast.IndexExpr); ok {
-				if _, _, isMap := g.mapInfo(g.c.typeOf(idx.X), idx.Pos()); isMap {
+				if _, _, _, isMap := g.mapInfo(g.c.typeOf(idx.X), idx.Pos()); isMap {
 					v, found := g.evalMapGet(idx, true)
 					vals = []value{v, {slot: found, typ: types.Typ[types.Bool]}}
 				}
@@ -1114,8 +1155,8 @@ func (g *gen) compileRange(st *ast.RangeStmt) {
 
 	t := g.c.typeOf(st.X)
 	x := g.evalExpr(st.X)
-	if vw, ew, ok := g.mapInfo(t, st.Pos()); ok {
-		g.compileMapRange(st, x, vw, ew, idx)
+	if kw, vw, ew, ok := g.mapInfo(t, st.Pos()); ok {
+		g.compileMapRange(st, x, kw, vw, ew, idx)
 		return
 	}
 	isString := g.isString(t)
@@ -1249,7 +1290,7 @@ func (g *gen) compileRange(st *ast.RangeStmt) {
 	g.breakStack = g.breakStack[:len(g.breakStack)-1]
 }
 
-func (g *gen) compileMapRange(st *ast.RangeStmt, x value, vw, ew int, idx slot) {
+func (g *gen) compileMapRange(st *ast.RangeStmt, x value, kw, vw, ew int, idx slot) {
 	// Promote the map pointer and its capacity below the scratch area, like
 	// the slice range does, so statement boundaries cannot clear them.
 	src := slot{base: g.localTop, size: 1}
@@ -1292,17 +1333,19 @@ func (g *gen) compileMapRange(st *ast.RangeStmt, x value, vw, ew int, idx slot) 
 	g.emit(opLOADA, 0, 4, g.gsize(), 5)
 	g.jz(5, post)
 
-	keyDst := g.alloc(1)
-	g.emit(opADDI, 4, 1, 0, 5)
-	g.emit(opLOADA, 0, 5, g.gsize(), 6)
-	g.store(6, keyDst)
-	g.parseRangeTarget(st, st.Key, value{slot: keyDst, typ: types.Typ[types.String]})
+	m := g.c.typeOf(st.X).Underlying().(*types.Map)
+	keyDst := g.alloc(kw)
+	for j := 0; j < kw; j++ {
+		g.emit(opADDI, 4, 1+j, 0, 5)
+		g.emit(opLOADA, 0, 5, g.gsize(), 6)
+		g.store(6, slot{base: keyDst.base + j, size: 1})
+	}
+	g.parseRangeTarget(st, st.Key, value{slot: keyDst, typ: m.Key()})
 
 	if st.Value != nil {
-		m := g.c.typeOf(st.X).Underlying().(*types.Map)
 		dst := g.alloc(vw)
 		for j := 0; j < vw; j++ {
-			g.emit(opADDI, 4, 2+j, 0, 5)
+			g.emit(opADDI, 4, 1+kw+j, 0, 5)
 			g.emit(opLOADA, 0, 5, g.gsize(), 6)
 			g.store(6, slot{base: dst.base + j, size: 1})
 		}
@@ -1676,7 +1719,7 @@ func (g *gen) assignTo(lhs ast.Expr, v value) {
 		}
 		g.copyVal(dst, v)
 	case *ast.IndexExpr:
-		if _, _, ok := g.mapInfo(g.c.typeOf(x.X), x.Pos()); ok {
+		if _, _, _, ok := g.mapInfo(g.c.typeOf(x.X), x.Pos()); ok {
 			g.evalMapSet(x, v)
 			break
 		}
@@ -2001,7 +2044,7 @@ func (g *gen) evalExpr(e ast.Expr) value {
 	case *ast.SliceExpr:
 		return g.evalSliceExpr(x)
 	case *ast.IndexExpr:
-		if _, _, ok := g.mapInfo(g.c.typeOf(x.X), x.Pos()); ok {
+		if _, _, _, ok := g.mapInfo(g.c.typeOf(x.X), x.Pos()); ok {
 			v, _ := g.evalMapGet(x, false)
 			return v
 		}
@@ -2927,7 +2970,7 @@ func (g *gen) evalBuiltin(x *ast.CallExpr, name string) value {
 			g.store(0, s)
 			return value{slot: s, typ: types.Typ[types.Int]}
 		}
-		if _, _, ok := g.mapInfo(t, x.Pos()); ok {
+		if _, _, _, ok := g.mapInfo(t, x.Pos()); ok {
 			if name == "cap" {
 				g.die(x.Pos(), "cap(map) is not valid")
 			}
@@ -2990,7 +3033,7 @@ func (g *gen) evalBuiltin(x *ast.CallExpr, name string) value {
 
 func (g *gen) evalMake(x *ast.CallExpr) value {
 	t := g.c.typeOf(x)
-	if vw, ew, ok := g.mapInfo(t, x.Pos()); ok {
+	if _, vw, ew, ok := g.mapInfo(t, x.Pos()); ok {
 		return g.evalMakeMap(x, vw, ew)
 	}
 	_, ew, ok := g.sliceInfo(t, x.Pos())
@@ -3049,7 +3092,7 @@ func (g *gen) mapAddr(i slot, ew int) slot {
 }
 
 func (g *gen) evalMapGet(x *ast.IndexExpr, wantOK bool) (value, slot) {
-	vw, ew, ok := g.mapInfo(g.c.typeOf(x.X), x.Pos())
+	kw, vw, ew, ok := g.mapInfo(g.c.typeOf(x.X), x.Pos())
 	if !ok {
 		g.die(x.Pos(), "map index needs a map value")
 	}
@@ -3085,16 +3128,8 @@ func (g *gen) evalMapGet(x *ast.IndexExpr, wantOK bool) (value, slot) {
 	g.load(entry, 4)
 	g.emit(opLOADA, 0, 4, g.gsize(), 5) // used
 	g.jz(5, next)
-	g.emit(opADDI, 4, 1, 0, 5)
-	g.emit(opLOADA, 0, 5, g.gsize(), 6) // entry key
-	g.load(keySlot, 1)
-	if keyStr {
-		g.emit(opSTRCMP, 6, 1, 0, 6)
-	} else {
-		g.emit(opEQ, 6, 1, 0, 6)
-	}
-	g.mapKeyMismatch(keyStr, next)
-	g.emit(opADDI, 4, 2, 0, 5)
+	g.emitKeyCompare(keySlot, kw, keyStr, next)
+	g.emit(opADDI, 4, 1+kw, 0, 5)
 	for j := 0; j < vw; j++ {
 		g.emit(opMOV, 5, 0, 0, 1)
 		if j != 0 {
@@ -3118,7 +3153,7 @@ func (g *gen) evalMapGet(x *ast.IndexExpr, wantOK bool) (value, slot) {
 }
 
 func (g *gen) evalMapSet(x *ast.IndexExpr, v value) {
-	vw, ew, ok := g.mapInfo(g.c.typeOf(x.X), x.Pos())
+	kw, vw, ew, ok := g.mapInfo(g.c.typeOf(x.X), x.Pos())
 	if !ok {
 		g.die(x.Pos(), "map index needs a map value")
 	}
@@ -3151,17 +3186,9 @@ func (g *gen) evalMapSet(x *ast.IndexExpr, v value) {
 	g.load(entry, 4)
 	g.emit(opLOADA, 0, 4, g.gsize(), 5)
 	g.jz(5, free)
-	g.emit(opADDI, 4, 1, 0, 5)
-	g.emit(opLOADA, 0, 5, g.gsize(), 6)
-	g.load(keySlot, 1)
-	if keyStr {
-		g.emit(opSTRCMP, 6, 1, 0, 6)
-	} else {
-		g.emit(opEQ, 6, 1, 0, 6)
-	}
-	g.mapKeyMismatch(keyStr, next)
+	g.emitKeyCompare(keySlot, kw, keyStr, next)
 	// found: store value
-	g.emit(opADDI, 4, 2, 0, 5)
+	g.emit(opADDI, 4, 1+kw, 0, 5)
 	for j := 0; j < vw; j++ {
 		g.emit(opMOV, 5, 0, 0, 1)
 		if j != 0 {
@@ -3189,10 +3216,12 @@ func (g *gen) evalMapSet(x *ast.IndexExpr, v value) {
 	// insert at firstFree
 	g.emit(opCONST, 1, 0, 0, 5)
 	g.emit(opSTOREA, 0, 4, 5, g.gsize())
-	g.emit(opADDI, 4, 1, 0, 5)
-	g.load(keySlot, 6)
-	g.emit(opSTOREA, 0, 5, 6, g.gsize())
-	g.emit(opADDI, 4, 2, 0, 5)
+	for j := 0; j < kw; j++ {
+		g.emit(opADDI, 4, 1+j, 0, 5)
+		g.load(slot{base: keySlot.base + j, size: 1}, 6)
+		g.emit(opSTOREA, 0, 5, 6, g.gsize())
+	}
+	g.emit(opADDI, 4, 1+kw, 0, 5)
 	for j := 0; j < vw; j++ {
 		g.emit(opMOV, 5, 0, 0, 1)
 		if j != 0 {
@@ -3266,7 +3295,7 @@ func (g *gen) evalMakeMap(x *ast.CallExpr, vw, ew int) value {
 	return value{slot: s, typ: g.c.typeOf(x)}
 }
 
-func (g *gen) evalMapLit(x *ast.CompositeLit, vw, ew int) value {
+func (g *gen) evalMapLit(x *ast.CompositeLit, kw, vw, ew int) value {
 	n := len(x.Elts)
 	capn := 8
 	if n*2 > capn {
@@ -3296,11 +3325,13 @@ func (g *gen) evalMapLit(x *ast.CompositeLit, vw, ew int) value {
 		g.emit(opCONST, 1, 0, 0, 1)
 		g.emit(opSTOREA, 0, 0, 1, g.gsize())
 		g.load(entry, 0)
-		g.emit(opADDI, 0, 1, 0, 1)
-		g.load(kvKey.slot, 2)
-		g.emit(opSTOREA, 0, 1, 2, g.gsize())
-		g.load(entry, 0)
-		g.emit(opADDI, 0, 2, 0, 1)
+		for j := 0; j < kw; j++ {
+			g.emit(opADDI, 0, 1+j, 0, 1)
+			g.load(slot{base: kvKey.slot.base + j, size: 1}, 2)
+			g.emit(opSTOREA, 0, 1, 2, g.gsize())
+			g.load(entry, 0)
+		}
+		g.emit(opADDI, 0, 1+kw, 0, 1)
 		for j := 0; j < vw; j++ {
 			g.emit(opADDI, 1, j, 0, 2)
 			g.load(slot{base: kvVal.slot.base + j, size: 1}, 3)
@@ -3321,7 +3352,7 @@ func (g *gen) evalMapDelete(x *ast.CallExpr) value {
 	if len(x.Args) != 2 {
 		g.die(x.Pos(), "delete takes a map and a key")
 	}
-	_, ew, ok := g.mapInfo(g.c.typeOf(x.Args[0]), x.Pos())
+	kw, _, ew, ok := g.mapInfo(g.c.typeOf(x.Args[0]), x.Pos())
 	if !ok {
 		g.die(x.Pos(), "delete needs a map value")
 	}
@@ -3349,15 +3380,7 @@ func (g *gen) evalMapDelete(x *ast.CallExpr) value {
 	g.load(entry, 4)
 	g.emit(opLOADA, 0, 4, g.gsize(), 5)
 	g.jz(5, next)
-	g.emit(opADDI, 4, 1, 0, 5)
-	g.emit(opLOADA, 0, 5, g.gsize(), 6)
-	g.load(keySlot, 1)
-	if keyStr {
-		g.emit(opSTRCMP, 6, 1, 0, 6)
-	} else {
-		g.emit(opEQ, 6, 1, 0, 6)
-	}
-	g.mapKeyMismatch(keyStr, next)
+	g.emitKeyCompare(keySlot, kw, keyStr, next)
 	g.emit(opCONST, 0, 0, 0, 5)
 	g.emit(opSTOREA, 0, 4, 5, g.gsize())
 	g.load(ptrSlot, 0)
@@ -3559,8 +3582,8 @@ func (g *gen) evalSelector(x *ast.SelectorExpr) value {
 
 func (g *gen) evalComposite(x *ast.CompositeLit) value {
 	t := g.c.typeOf(x)
-	if vw, ew, ok := g.mapInfo(t, x.Pos()); ok {
-		return g.evalMapLit(x, vw, ew)
+	if kw, vw, ew, ok := g.mapInfo(t, x.Pos()); ok {
+		return g.evalMapLit(x, kw, vw, ew)
 	}
 	if arr, ok := t.Underlying().(*types.Array); ok {
 		return g.evalArrayLit(x, arr)

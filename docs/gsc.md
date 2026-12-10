@@ -35,11 +35,11 @@ source.go --gsc--> RIR3 --rvm--> run
   cover arrays, slices and maps; `cap(a[:])` is the array length.
 - `map[K]T` for any supported value type: `make`, literals, indexing,
   two-result lookup (`v, ok := m[k]`), assignment (including compound
-  assignment), `delete`, `len`, and `range` over keys and values.  `K` must
-  be a single-word basic type (string, integer, bool) or a pointer; string
-  keys compare by contents, all other keys by word equality.  The table has
-  a fixed eight-slot capacity per map; inserting into a full map panics with
-  code 7.
+  assignment), `delete`, `len`, and `range` over keys and values.  `K` may be
+  a string, integer, bool, pointer, or a struct/array built only from those
+  (no string fields).  String keys compare by contents, all other keys
+  word-by-word.  The table has a fixed eight-slot capacity per map; inserting
+  into a full map panics with code 7.
 - Package-level `var`s, `init()` functions, multiple return values, named
   results (bare `return`, zero initialization, and `defer` can update them
   before they are copied out), struct parameters/returns, value-receiver
@@ -69,7 +69,7 @@ rules as `fmt.Print`/`fmt.Println`.
 
 ## Not supported yet
 
-Maps with struct/array keys, promoted fields through pointer embedding,
+Map keys containing strings, promoted fields through pointer embedding,
 interfaces/error, function values/closures, goroutines, channels,
 `panic`/`recover`, type switches, floats, `int64` and imports other than
 `fmt` are not supported.  Pointer arithmetic is not
@@ -147,8 +147,9 @@ Generated RV32 native images (LZ4TOS, stored):
 | `embed` | 14 796 | 15 667 |
 | `fmtwidth` | 12 864 | 13 867 |
 | `variadic` | 17 060 | 17 968 |
+| `mapkey` | 18 364 | 19 249 |
 
-All thirty-seven were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All thirty-eight were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test
