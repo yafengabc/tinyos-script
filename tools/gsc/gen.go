@@ -427,6 +427,37 @@ func (g *gen) compile() {
 			g.vars[d.obj] = s
 		}
 	}
+	for node, obj := range g.c.info.Implicits {
+		cc, ok := node.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		v, ok := obj.(*types.Var)
+		if !ok {
+			continue
+		}
+		if cc.Pos() < g.fd.Body.Pos() || cc.End() > g.fd.Body.End() {
+			continue
+		}
+		if inLit(cc.Pos()) {
+			continue
+		}
+		if _, exists := g.vars[v]; exists {
+			continue
+		}
+		size := g.words(v.Type(), v.Pos())
+		if size < 1 {
+			size = 1
+		}
+		if g.cellObject(v) {
+			g.vars[v] = slot{base: g.localTop, size: 1}
+			g.localTop++
+			g.addrLocals = append(g.addrLocals, v)
+		} else {
+			g.vars[v] = slot{base: g.localTop, size: size}
+			g.localTop += size
+		}
+	}
 	g.defers = make(map[*ast.DeferStmt]*deferInfo)
 	ast.Inspect(g.fd.Body, func(n ast.Node) bool {
 		if ds, ok := n.(*ast.DeferStmt); ok {
@@ -1049,6 +1080,8 @@ func (g *gen) compileStmt(s ast.Stmt) {
 		g.compileRange(st)
 	case *ast.SwitchStmt:
 		g.compileSwitch(st)
+	case *ast.TypeSwitchStmt:
+		g.compileTypeSwitch(st)
 	case *ast.ReturnStmt:
 		if len(g.namedResults) > 0 {
 			g.compileNamedReturn(st)
@@ -1764,6 +1797,181 @@ func (g *gen) compileSwitch(st *ast.SwitchStmt) {
 	}
 	g.breakStack = g.breakStack[:len(g.breakStack)-1]
 	g.mark(end)
+}
+
+func (g *gen) compileTypeSwitch(st *ast.TypeSwitchStmt) {
+	if st.Init != nil {
+		g.compileStmt(st.Init)
+	}
+	var ta *ast.TypeAssertExpr
+	switch as := st.Assign.(type) {
+	case *ast.ExprStmt:
+		ta, _ = as.X.(*ast.TypeAssertExpr)
+	case *ast.AssignStmt:
+		if len(as.Rhs) == 1 {
+			ta, _ = as.Rhs[0].(*ast.TypeAssertExpr)
+		}
+	}
+	if ta == nil || ta.Type != nil {
+		g.die(st.Pos(), "type switch needs x.(type)")
+	}
+	src := g.c.typeOf(ta.X)
+	if !g.isIfaceValue(src) {
+		if g.c.isErrorType(src) {
+			g.die(st.Pos(), "type switches on error are not supported")
+		}
+		g.die(st.Pos(), "type switch needs an interface value")
+	}
+	tag := g.evalExpr(ta.X)
+	if tag.slot.size != 2 {
+		g.die(st.Pos(), "internal: interface value is not two words")
+	}
+	tagSlot := slot{base: g.localTop, size: 2}
+	g.localTop += 2
+	if g.tempTop < g.localTop {
+		g.tempTop = g.localTop
+	}
+	if g.localTop > maxSlots {
+		g.die(st.Pos(), "type switch needs more than %d slots", maxSlots)
+	}
+	g.load(slot{base: tag.slot.base, size: 1}, 0)
+	g.store(0, slot{base: tagSlot.base, size: 1})
+	g.load(slot{base: tag.slot.base + 1, size: 1}, 0)
+	g.store(0, slot{base: tagSlot.base + 1, size: 1})
+
+	end := g.label()
+	defaultL := end
+	type item struct {
+		cl   *ast.CaseClause
+		body int
+	}
+	var items []item
+	var defaultClause *ast.CaseClause
+	for _, c := range st.Body.List {
+		cl := c.(*ast.CaseClause)
+		l := g.label()
+		items = append(items, item{cl, l})
+		if len(cl.List) == 0 {
+			defaultClause = cl
+			defaultL = l
+		}
+	}
+	g.breakStack = append(g.breakStack, end)
+
+	for _, it := range items {
+		if len(it.cl.List) == 0 {
+			continue
+		}
+		next := g.label()
+		match := it.body
+		for _, e := range it.cl.List {
+			t := g.c.info.TypeOf(e)
+			if t == nil {
+				g.die(e.Pos(), "internal: no case type")
+			}
+			if isUntypedNilType(t) {
+				g.load(tagSlot, 0)
+				g.jz(0, match)
+				continue
+			}
+			if _, ok := t.Underlying().(*types.Interface); ok {
+				if g.c.isErrorType(t) {
+					g.die(e.Pos(), "error cases in type switches are not supported")
+				}
+				if len(ifaceMethods(t)) != 0 {
+					g.die(e.Pos(), "interface cases other than any are not supported")
+				}
+				g.load(tagSlot, 0)
+				g.jneImm(0, 0, match)
+				continue
+			}
+			g.load(tagSlot, 0)
+			g.jz(0, next)
+			g.load(tagSlot, 0)
+			g.emit(opLOADA, 0, 0, g.gsize(), 1)
+			g.emit(opCONST, g.c.typeID(t), 0, 0, 2)
+			at := g.emit(opJEQ, 1, 2, 0, 0)
+			g.fix(at, 2, match)
+		}
+		g.jmp(next)
+		g.mark(match)
+
+		var obj *types.Var
+		if v, ok := g.c.info.Implicits[it.cl].(*types.Var); ok {
+			if _, ok := g.vars[v]; ok {
+				obj = v
+			}
+		}
+		if obj != nil {
+			if len(it.cl.List) == 1 {
+				t := g.c.info.TypeOf(it.cl.List[0])
+				if isUntypedNilType(t) {
+					g.zeroObject(obj)
+				} else if _, isIface := t.Underlying().(*types.Interface); isIface {
+					g.storeRawObject(obj, tagSlot)
+				} else {
+					n := g.words(t, it.cl.Pos())
+					tmp := g.alloc(n)
+					for j := 0; j < n; j++ {
+						g.load(slot{base: tagSlot.base + 1, size: 1}, 0)
+						if j != 0 {
+							g.emit(opADDI, 0, j, 0, 0)
+						}
+						g.emit(opLOADA, 0, 0, g.gsize(), 1)
+						g.store(1, slot{base: tmp.base + j, size: 1})
+					}
+					g.storeRawObject(obj, tmp)
+				}
+			} else {
+				g.storeRawObject(obj, tagSlot)
+			}
+		}
+
+		g.compileStmt(&ast.BlockStmt{List: it.cl.Body, Lbrace: it.cl.Pos()})
+		g.jmp(end)
+		g.mark(next)
+	}
+
+	g.jmp(defaultL)
+	if defaultClause != nil {
+		g.mark(defaultL)
+		if v, ok := g.c.info.Implicits[defaultClause].(*types.Var); ok {
+			if _, ok := g.vars[v]; ok {
+				g.storeRawObject(v, tagSlot)
+			}
+		}
+		g.compileStmt(&ast.BlockStmt{List: defaultClause.Body, Lbrace: defaultClause.Pos()})
+		g.jmp(end)
+	}
+	g.breakStack = g.breakStack[:len(g.breakStack)-1]
+	g.mark(end)
+}
+
+// storeRawObject writes words into a variable without converting them.
+func (g *gen) storeRawObject(obj types.Object, src slot) {
+	dst, ok := g.vars[obj]
+	if !ok {
+		return
+	}
+	if g.cellObject(obj) {
+		for j := 0; j < src.size; j++ {
+			g.load(slot{base: src.base + j, size: 1}, 1)
+			g.load(dst, 0)
+			if j != 0 {
+				g.emit(opADDI, 0, j, 0, 0)
+			}
+			g.emit(opSTOREA, 0, 0, 1, g.gsize())
+		}
+		return
+	}
+	n := src.size
+	if dst.size < n {
+		n = dst.size
+	}
+	for j := 0; j < n; j++ {
+		g.load(slot{base: src.base + j, size: 1}, 0)
+		g.store(0, slot{base: dst.base + j, size: 1})
+	}
 }
 
 func (g *gen) compileDefer(st *ast.DeferStmt) {

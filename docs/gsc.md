@@ -72,7 +72,9 @@ source.go --gsc--> RIR3 --rvm--> run
   Interface-to-interface assignment works when the destination's methods are
   all exposed by the source.  Type assertions to concrete types and to `any`
   support the comma-ok form; a failed single-value assertion panics with code
-  10.  Interface values can be compared to `nil`.
+  10.  Type switches (`switch v := x.(type)`) support `nil`, concrete types,
+  `any`, and several types in one case; each case gets its own typed variable.
+  Interface values can be compared to `nil`.
 - `import "fmt"` with `fmt.Print/Println/Printf`.  `Printf` supports
   `%d %x %X %c %s %v %t %%`, a `-`/`0` flag and a decimal width (for example
   `%08x`, `%-4d`, `%6s`).  `%x` prints the 32-bit two's complement, so a
@@ -104,9 +106,9 @@ rules as `fmt.Print`/`fmt.Println`.
 Map keys containing strings, promoted fields through pointer embedding,
 value-receiver error types, promoted methods in interface values, interface
 method values, non-nil interface equality, assertions to non-empty
-interfaces, type switches, printing interface values, method expressions,
-goroutines, channels, floats, `int64` and imports other than `fmt`/`errors`
-are not supported.  Pointer arithmetic is not
+interfaces, non-empty interface cases and `error` in type switches, printing
+interface values, method expressions, goroutines, channels, floats, `int64`
+and imports other than `fmt`/`errors` are not supported.  Pointer arithmetic is not
 available; pointers only address variables, fields, slice elements and `new`
 cells.  The frontend rejects unsupported constructs with a source position
 instead of miscompiling.  A function may use at most 48 spill words (RIR3);
@@ -191,9 +193,10 @@ Generated RV32 native images (LZ4TOS, stored):
 | `strings` | 12 996 | 13 928 |
 | `struct` | 7 492 | 8 342 |
 | `switch` | 7 948 | 8 796 |
+| `typeswitch` | 40 972 | 42 074 |
 | `variadic` | 17 984 | 18 883 |
 
-All forty-eight were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All forty-nine were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test
@@ -239,6 +242,6 @@ a **64 KiB window** instead of 32 KiB.  C3/RP2350 have room; the RP2040's
 ## Next steps
 
 1. RIR3 in the two Thumb backends, then measure the 64K window on RP2040/M33.
-2. Type switches and `fmt.Errorf` / `%w`.
+2. `fmt.Errorf` / `%w`.
 3. Port `gsc` to C only if the on-board edit/compile workflow is required;
    the RIR/VM split means TinyOS already runs the output.
