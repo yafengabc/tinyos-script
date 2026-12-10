@@ -67,11 +67,16 @@ rules as `fmt.Print`/`fmt.Println`.
 - Variadic functions and methods (`func f(xs ...T)`), called either with
   separate arguments or with `s...`; the callee sees a normal slice.  A
   deferred variadic call captures the packed slice when the `defer` runs.
+- Function values for top-level functions (no closures): assignment, `nil`
+  comparison, parameters/results, struct fields, slices and maps, variadic
+  function values, deferred calls through a value, and immediate calls such
+  as `pick(0)(1, 2)`.  Calling a nil function panics with code 9.  Method
+  values (`x.M`) and builtins as values are rejected.
 
 ## Not supported yet
 
 Map keys containing strings, promoted fields through pointer embedding,
-interfaces/error, function values/closures, goroutines, channels,
+interfaces/error, closures and method values, goroutines, channels,
 `panic`/`recover`, type switches, floats, `int64` and imports other than
 `fmt` are not supported.  Pointer arithmetic is not
 available; pointers only address variables, fields, slice elements and `new`
@@ -150,9 +155,10 @@ Generated RV32 native images (LZ4TOS, stored):
 | `variadic` | 17 060 | 17 968 |
 | `mapkey` | 18 364 | 19 249 |
 | `rangeint` | 6 968 | 7 812 |
+| `fnval` | 15 148 | 16 044 |
 
-All thirty-nine were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
-etc.) and matched `rvm`.
+All forty were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello` etc.)
+and matched `rvm`.
 
 ## Build and test
 
@@ -184,7 +190,7 @@ python tools/check_target_build.py --tos ../TinyOS
 
 | | RIR2 rvm | RIR3 rvm |
 |---|---:|---:|
-| `.text` | 5 152 | 7 866 |
+| `.text` | 5 152 | 8 046 |
 | `.rodata` | 664 | 824 |
 | `.bss` | 19 812 | 35 200 |
 

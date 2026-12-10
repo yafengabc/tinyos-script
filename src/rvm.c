@@ -21,7 +21,7 @@ enum {
     /* RIR3: used only by gsc images.  RIR2 numbers stay put. */
     R_ALLOC, R_MEMCPY, R_MEMSET, R_PANIC,
     R_AND, R_OR, R_XOR, R_ANDNOT, R_SHL, R_SHR,
-    R_STRJOIN, R_STRSLICE, R_PUTCHAR
+    R_STRJOIN, R_STRSLICE, R_PUTCHAR, R_CALLR
 };
 
 enum {
@@ -791,6 +791,21 @@ int main(int argc, char **argv)
                     frames[nframe].r[k] = argbuf[k];
                 pc = func_pc[q.a];
                 break;
+            case R_CALLR: {
+                int id = r[q.a] - 1;
+
+                if (id < 0 || id >= nfunc) { puts("rvm: bad indirect call\n"); return 1; }
+                if (nframe + 1 >= NFRAME) { puts("rvm: call depth\n"); return 1; }
+                nframe++;
+                regs = frames[nframe].r;
+                spillp = frames[nframe].spill;
+                frames[nframe].ret_pc = pc;
+                frames[nframe].dst = q.b;
+                for (int k = 0; k < q.c && k < 16; k++)
+                    frames[nframe].r[k] = argbuf[k];
+                pc = func_pc[id];
+                break;
+            }
             case R_LOADL:
                 if ((unsigned)q.a >= (unsigned)spill_limit) { puts("spill load out of range\n"); return 1; }
                 r[q.d] = spillp[q.a];

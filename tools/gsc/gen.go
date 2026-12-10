@@ -26,11 +26,13 @@ type fix struct {
 }
 
 type deferInfo struct {
-	flag   slot
-	args   []slot
-	retBuf slot
-	fn     *types.Func
-	w      int
+	flag     slot
+	args     []slot
+	retBuf   slot
+	callee   slot
+	indirect bool
+	fn       *types.Func
+	w        int
 }
 
 type gen struct {
@@ -376,6 +378,9 @@ func (c *compiler) words(t types.Type, pos token.Pos) int {
 		return 1
 	}
 	if _, ok := u.(*types.Map); ok {
+		return 1
+	}
+	if _, ok := u.(*types.Signature); ok {
 		return 1
 	}
 	if a, ok := u.(*types.Array); ok {
@@ -1478,19 +1483,46 @@ func (g *gen) compileDefer(st *ast.DeferStmt) {
 	}
 	call := st.Call
 	var fn *types.Func
+	var sig *types.Signature
 	var vals []value
-	switch fun := call.Fun.(type) {
-	case *ast.Ident:
-		f, ok := g.c.info.Uses[fun].(*types.Func)
+	indirect := func() {
+		t := g.c.typeOf(call.Fun)
+		if t == nil {
+			g.die(call.Pos(), "defer needs a function or method call")
+		}
+		s, ok := t.Underlying().(*types.Signature)
 		if !ok {
 			g.die(call.Pos(), "defer needs a function or method call")
 		}
-		fn = f
-		vals = g.callArgs(call, fn.Type().(*types.Signature))
+		callee := g.evalExpr(call.Fun)
+		if callee.slot.size != 1 {
+			g.die(call.Fun.Pos(), "function value must be one word")
+		}
+		info.callee = slot{base: g.localTop, size: 1}
+		g.localTop++
+		g.load(callee.slot, 0)
+		g.store(0, info.callee)
+		if g.tempTop < g.localTop {
+			g.tempTop = g.localTop
+		}
+		info.indirect = true
+		sig = s
+		vals = g.callArgs(call, s)
+	}
+	switch fun := call.Fun.(type) {
+	case *ast.Ident:
+		if f, ok := g.c.info.Uses[fun].(*types.Func); ok {
+			fn = f
+			sig = f.Type().(*types.Signature)
+			vals = g.callArgs(call, sig)
+		} else {
+			indirect()
+		}
 	case *ast.SelectorExpr:
 		sel := g.c.info.Selections[fun]
 		if sel == nil || sel.Kind() != types.MethodVal {
-			g.die(call.Pos(), "defer needs a function or method call")
+			indirect()
+			break
 		}
 		f, ok := sel.Obj().(*types.Func)
 		if !ok {
@@ -1506,10 +1538,13 @@ func (g *gen) compileDefer(st *ast.DeferStmt) {
 			vals = []value{rv}
 		}
 		vals = append(vals, g.callArgs(call, rsig)...)
+		sig = rsig
 	default:
+		indirect()
+	}
+	if sig == nil {
 		g.die(call.Pos(), "defer needs a function or method call")
 	}
-	sig := fn.Type().(*types.Signature)
 	resWords := 0
 	for i := 0; i < sig.Results().Len(); i++ {
 		resWords += g.words(sig.Results().At(i).Type(), call.Pos())
@@ -1566,6 +1601,17 @@ func (g *gen) emitDefers() {
 			g.load(d.retBuf, w)
 			g.emit(opARG, w, w, 0, 0)
 			w++
+		}
+		if d.indirect {
+			g.load(d.callee, 15)
+			okl := g.label()
+			g.jneImm(15, 0, okl)
+			g.emit(opCONST, 9, 0, 0, 0)
+			g.emit(opPANIC, 0, 0, 0, 0)
+			g.mark(okl)
+			g.emit(opCALLR, 15, 0, w, 0)
+			g.mark(skip)
+			continue
 		}
 		id, ok := g.c.fid[d.fn]
 		if !ok {
@@ -2217,6 +2263,18 @@ func (g *gen) evalIdent(x *ast.Ident) value {
 			return value{slot: g.constVal(int32(i)).slot, typ: o.Type()}
 		}
 		g.die(x.Pos(), "unsupported constant %s", x.Name)
+	case *types.Func:
+		sig := o.Type().(*types.Signature)
+		if sig.Recv() != nil {
+			g.die(x.Pos(), "method values are not supported")
+		}
+		id, ok := g.c.fid[o]
+		if !ok {
+			g.die(x.Pos(), "function %s cannot be used as a value", o.Name())
+		}
+		return value{slot: g.constVal(int32(id + 1)).slot, typ: o.Type()}
+	case *types.Builtin:
+		g.die(x.Pos(), "builtin %s cannot be used as a value", o.Name())
 	}
 	g.die(x.Pos(), "unsupported identifier %s", x.Name)
 	return value{}
@@ -2533,6 +2591,11 @@ func (g *gen) evalCall(x *ast.CallExpr) value {
 				return g.evalFmt(x, fn.Name())
 			}
 			g.die(x.Pos(), "package function %s is not supported yet", fn.Name())
+		}
+	}
+	if t := g.c.typeOf(x.Fun); t != nil {
+		if sig, ok := t.Underlying().(*types.Signature); ok {
+			return g.evalIndirectCall(x, sig)
 		}
 	}
 	g.die(x.Pos(), "unsupported call")
@@ -3592,6 +3655,9 @@ func (g *gen) evalAppend(x *ast.CallExpr) value {
 func (g *gen) evalSelector(x *ast.SelectorExpr) value {
 	sel := g.c.info.Selections[x]
 	if sel == nil || sel.Kind() != types.FieldVal {
+		if sel != nil && sel.Kind() == types.MethodVal {
+			g.die(x.Pos(), "method values are not supported")
+		}
 		g.die(x.Pos(), "only struct field selectors are values")
 	}
 	bt := g.c.typeOf(x.X)
@@ -3860,6 +3926,100 @@ func (g *gen) callWords(x *ast.CallExpr, fn *types.Func, vals []value) value {
 		w++
 	}
 	g.emit(opCALL, id, 0, w, 0)
+	if resWords == 0 {
+		return value{}
+	}
+	if resWords == 1 {
+		if g.words(sig.Results().At(0).Type(), x.Pos()) != 1 {
+			g.die(x.Pos(), "internal: one-word result has the wrong size")
+		}
+		s := g.alloc(1)
+		g.store(0, s)
+		return value{slot: s, typ: sig.Results().At(0).Type()}
+	}
+	if sig.Results().Len() == 1 {
+		t := sig.Results().At(0).Type()
+		n := g.words(t, x.Pos())
+		s := g.alloc(n)
+		for j := 0; j < n; j++ {
+			g.load(ptrSlot, 0)
+			g.emit(opADDI, 0, j, 0, 1)
+			g.emit(opLOADA, 0, 1, g.gsize(), 2)
+			g.store(2, slot{base: s.base + j, size: 1})
+		}
+		return value{slot: s, typ: t}
+	}
+	var out []value
+	off := 0
+	for i := 0; i < sig.Results().Len(); i++ {
+		t := sig.Results().At(i).Type()
+		n := g.words(t, x.Pos())
+		s := g.alloc(n)
+		for j := 0; j < n; j++ {
+			g.load(ptrSlot, 0)
+			g.emit(opADDI, 0, off+j, 0, 1)
+			g.emit(opLOADA, 0, 1, g.gsize(), 2)
+			g.store(2, slot{base: s.base + j, size: 1})
+		}
+		out = append(out, value{slot: s, typ: t})
+		off += n
+	}
+	return value{multi: out}
+}
+
+func (g *gen) evalIndirectCall(x *ast.CallExpr, sig *types.Signature) value {
+	callee := g.evalExpr(x.Fun)
+	if callee.slot.size != 1 {
+		g.die(x.Fun.Pos(), "function value must be one word")
+	}
+	vals := g.callArgs(x, sig)
+	return g.callIndirect(x, sig, callee.slot, vals)
+}
+
+func (g *gen) callIndirect(x *ast.CallExpr, sig *types.Signature, callee slot, vals []value) value {
+	resWords := 0
+	for i := 0; i < sig.Results().Len(); i++ {
+		resWords += g.words(sig.Results().At(i).Type(), x.Pos())
+	}
+	argWords := 0
+	for _, v := range vals {
+		argWords += v.slot.size
+	}
+	if argWords > 15 || (resWords > 1 && argWords > 14) {
+		g.die(x.Pos(), "indirect call needs more than 15 argument words")
+	}
+	var ptrSlot slot
+	if resWords > 1 {
+		g.emit(opCONST, resWords, 0, 0, 0)
+		g.emit(opALLOC, 0, 0, 0, 0)
+		okl := g.label()
+		g.jneImm(0, 0, okl)
+		g.emit(opCONST, 4, 0, 0, 0)
+		g.emit(opPANIC, 0, 0, 0, 0)
+		g.mark(okl)
+		ptrSlot = g.alloc(1)
+		g.store(0, ptrSlot)
+	}
+	w := 0
+	for _, v := range vals {
+		for j := 0; j < v.slot.size; j++ {
+			g.load(slot{base: v.slot.base + j, size: 1}, w)
+			g.emit(opARG, w, w, 0, 0)
+			w++
+		}
+	}
+	if resWords > 1 {
+		g.load(ptrSlot, w)
+		g.emit(opARG, w, w, 0, 0)
+		w++
+	}
+	g.load(callee, 15)
+	okl := g.label()
+	g.jneImm(15, 0, okl)
+	g.emit(opCONST, 9, 0, 0, 0)
+	g.emit(opPANIC, 0, 0, 0, 0)
+	g.mark(okl)
+	g.emit(opCALLR, 15, 0, w, 0)
 	if resWords == 0 {
 		return value{}
 	}

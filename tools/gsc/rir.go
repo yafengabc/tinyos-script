@@ -91,6 +91,7 @@ const (
 	opSTRJOIN
 	opSTRSLICE
 	opPUTCHAR
+	opCALLR
 )
 
 type ins struct {

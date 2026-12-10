@@ -212,7 +212,7 @@ static void cond_jump_zero(int rs, int target)
 
 static int L_bounds, L_pi, L_pin, L_picommon, L_par, L_capture, L_gc;
 static int L_scmp, L_slen, L_scpy, L_scat, L_atoi;
-static int L_join, L_slice, L_salloc, L_bcopy, L_pchar;
+static int L_join, L_slice, L_salloc, L_bcopy, L_pchar, L_functab;
 static int L_fmul, L_fdiv, L_fix, L_fixn0, L_fixn;
 static int rodata_msg, rodata_p10, rodata_empty;
 static int data_bss_size;
@@ -664,6 +664,31 @@ static void emit_insn(int fid, int pc)
         e_call(func_label_for(a));
         e_mv(rreg(b), X_A0);
         break;
+    case R_CALLR: {
+        int bad = new_label(), ok = new_label();
+
+        e_mv(X_A3, rreg(a));              /* function value = id + 1 */
+        e_addi(X_T0, X_A3, -1);
+        e_li(X_T3, nfunc);
+        e_branch_to(7, X_T0, X_T3, bad);  /* idx >= nfunc (unsigned) */
+        e_la(X_T1, L_functab);
+        e_slli(X_T2, X_T0, 2);
+        e_add(X_T1, X_T1, X_T2);
+        e_lw(X_T2, 0, X_T1);
+        e_la(X_T1, L_functab);
+        e_add(X_T2, X_T1, X_T2);
+        e32(enc_i(0, X_RA, X_T2, 0, 0x67));
+        e_mv(rreg(b), X_A0);
+        e_j(ok);
+        bind_label(bad);
+        e_li(X_A0, 9);
+        e_call(L_pi);
+        e_li(X_A0, 1);
+        e_li(X_A7, 0);
+        e_ecall();
+        bind_label(ok);
+        break;
+    }
     case R_LOADL:
         e_lw(rreg(d), 56 + 4 * a, X_SP);
         break;
@@ -2070,6 +2095,16 @@ void rcc_arch_emit_body(void)
     for (i = 0; i < nfunc; i++)
         emit_function(func_order[i]);
     emit_helpers();
+    while (text_len & 3)
+        e32(0);
+    bind_label(L_functab);
+    for (i = 0; i < nfunc; i++) {
+        int fl = func_label_for(i);
+        if (emit_pass == 2)
+            e32((uint32_t)(label_off[fl] - label_off[L_functab]));
+        else
+            e32(0);
+    }
     emit_rodata();
 }
 void rcc_arch_init_labels(void)
@@ -2089,6 +2124,7 @@ void rcc_arch_init_labels(void)
     L_salloc = new_label();
     L_bcopy = new_label();
     L_pchar = new_label();
+    L_functab = new_label();
     L_fmul = new_label();
     L_fdiv = new_label();
     L_fix = new_label();
