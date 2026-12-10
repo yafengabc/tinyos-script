@@ -21,8 +21,8 @@ source.go --gsc--> RIR3 --rvm--> run
   operators `& | ^ &^ << >>` (including `^x`, variable shift counts and the
   compound forms `&= |= ^= &^= <<= >>=`).
 - `[]T` for any supported element type (`int`, `string`, `byte`, structs,
-  nested slices), with `make`, `append`, `copy`, indexing, `len`, `cap`,
-  literals and `range`.
+  nested slices), with `make`, `append` (several elements or `t...`),
+  `copy`, indexing, `len`, `cap`, literals and `range`.
 - Pointers: `&x`, `*p`, `new(T)`, `nil` comparison, pointers to locals,
   struct fields and slice elements, and pointer receivers (value receivers
   auto-dereference when called through a pointer).
@@ -117,9 +117,10 @@ Generated RV32 native images (LZ4TOS, stored):
 | `bitops` | 7 032 | 7 354 |
 | `defer` | 15 384 | 15 739 |
 | `decls` | 5 712 | 6 037 |
+| `appends` | 27 484 | 27 882 |
 
-All twenty-nine were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
-etc.) and matched `rvm`.
+All thirty were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello` etc.)
+and matched `rvm`.
 
 ## Build and test
 

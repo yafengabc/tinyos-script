@@ -2810,29 +2810,14 @@ func (g *gen) evalMapDelete(x *ast.CallExpr) value {
 	return value{}
 }
 
-func (g *gen) evalAppend(x *ast.CallExpr) value {
-	if len(x.Args) != 2 {
-		g.die(x.Pos(), "append takes two arguments")
-	}
-	elem, ew, ok := g.sliceInfo(g.c.typeOf(x.Args[0]), x.Pos())
-	if !ok {
-		g.die(x.Pos(), "append's first argument must be a slice")
-	}
-	if !types.AssignableTo(g.c.typeOf(x.Args[1]), elem) {
-		g.die(x.Args[1].Pos(), "append element type mismatch")
-	}
-	s := g.evalExpr(x.Args[0])
-	e := g.evalExpr(x.Args[1])
-	if e.slot.size != ew {
-		g.die(x.Args[1].Pos(), "append element size mismatch")
-	}
+func (g *gen) appendOne(s slot, e value, ew int) slot {
 	res := g.alloc(3)
 	inPlace := g.label()
 	done := g.label()
 
-	g.load(s.slot, 0)                               // ptr
-	g.load(slot{base: s.slot.base + 1, size: 1}, 1) // len
-	g.load(slot{base: s.slot.base + 2, size: 1}, 2) // cap
+	g.load(s, 0)                               // ptr
+	g.load(slot{base: s.base + 1, size: 1}, 1) // len
+	g.load(slot{base: s.base + 2, size: 1}, 2) // cap
 	g.jlt(1, 2, inPlace)
 
 	// grow: newcap = max(4, cap*2) elements
@@ -2856,7 +2841,10 @@ func (g *gen) evalAppend(x *ast.CallExpr) value {
 	g.emit(opADD, 3, 8, 0, 4) // new ptr + len*ew
 	for j := 0; j < ew; j++ {
 		g.load(slot{base: e.slot.base + j, size: 1}, 5)
-		g.emit(opSTOREA, 0, 4+j, 5, g.gsize())
+		g.emit(opSTOREA, 0, 4, 5, g.gsize())
+		if j != ew-1 {
+			g.emit(opADDI, 4, 1, 0, 4)
+		}
 	}
 	g.emit(opADDI, 1, 1, 0, 5) // new length
 	g.store(3, slot{base: res.base, size: 1})
@@ -2869,14 +2857,110 @@ func (g *gen) evalAppend(x *ast.CallExpr) value {
 	g.emit(opADD, 0, 3, 0, 4)
 	for j := 0; j < ew; j++ {
 		g.load(slot{base: e.slot.base + j, size: 1}, 5)
-		g.emit(opSTOREA, 0, 4+j, 5, g.gsize())
+		g.emit(opSTOREA, 0, 4, 5, g.gsize())
+		if j != ew-1 {
+			g.emit(opADDI, 4, 1, 0, 4)
+		}
 	}
 	g.emit(opADDI, 1, 1, 0, 5)
 	g.store(0, slot{base: res.base, size: 1})
 	g.store(5, slot{base: res.base + 1, size: 1})
 	g.store(2, slot{base: res.base + 2, size: 1})
 	g.mark(done)
+	return res
+}
+
+func (g *gen) appendSpread(x *ast.CallExpr, dest slot, ew int, elem types.Type) value {
+	srcT := g.c.typeOf(x.Args[1])
+	selem, sew, ok := g.sliceInfo(srcT, x.Pos())
+	if !ok || sew != ew || !types.AssignableTo(selem, elem) {
+		g.die(x.Args[1].Pos(), "append ... needs a slice with the same element type")
+	}
+	src := g.evalExpr(x.Args[1])
+	res := g.alloc(3)
+	inPlace := g.label()
+	growLoop := g.label()
+	capOK := g.label()
+	done := g.label()
+
+	g.load(dest, 0)                                   // r0 = ptr
+	g.load(slot{base: dest.base + 1, size: 1}, 1)     // r1 = len
+	g.load(slot{base: dest.base + 2, size: 1}, 2)     // r2 = cap
+	g.load(slot{base: src.slot.base + 1, size: 1}, 3) // r3 = src len
+	g.load(src.slot, 4)                               // r4 = src ptr
+	g.emit(opADD, 1, 3, 0, 5)                         // r5 = need
+	g.jge(2, 5, inPlace)
+
+	g.emit(opMOV, 2, 0, 0, 6)
+	g.emit(opCONST, 4, 0, 0, 7)
+	haveMin := g.label()
+	g.jge(6, 7, haveMin)
+	g.emit(opMOV, 7, 0, 0, 6)
+	g.mark(haveMin)
+	g.mark(growLoop)
+	g.jge(6, 5, capOK)
+	g.emit(opMULI, 6, 2, 0, 6)
+	g.jmp(growLoop)
+	g.mark(capOK)
+	g.emit(opMULI, 6, ew, 0, 7)
+	g.emit(opALLOC, 7, 0, 0, 7)
+	okl := g.label()
+	g.jneImm(7, 0, okl)
+	g.emit(opCONST, 3, 0, 0, 0)
+	g.emit(opPANIC, 0, 0, 0, 0)
+	g.mark(okl)
+	g.emit(opMULI, 1, ew, 0, 8)
+	g.emit(opMEMCPY, 7, 0, 8, 0)
+	g.emit(opADD, 7, 8, 0, 8)
+	g.emit(opMULI, 3, ew, 0, 9)
+	g.emit(opMEMCPY, 8, 4, 9, 0)
+	g.store(7, slot{base: res.base, size: 1})
+	g.store(5, slot{base: res.base + 1, size: 1})
+	g.store(6, slot{base: res.base + 2, size: 1})
+	g.jmp(done)
+
+	g.mark(inPlace)
+	g.emit(opMULI, 1, ew, 0, 8)
+	g.emit(opADD, 0, 8, 0, 8)
+	g.emit(opMULI, 3, ew, 0, 9)
+	g.emit(opMEMCPY, 8, 4, 9, 0)
+	g.store(0, slot{base: res.base, size: 1})
+	g.store(5, slot{base: res.base + 1, size: 1})
+	g.store(2, slot{base: res.base + 2, size: 1})
+	g.mark(done)
 	return value{slot: res, typ: g.c.typeOf(x)}
+}
+
+func (g *gen) evalAppend(x *ast.CallExpr) value {
+	if len(x.Args) < 1 {
+		g.die(x.Pos(), "append needs a slice")
+	}
+	elem, ew, ok := g.sliceInfo(g.c.typeOf(x.Args[0]), x.Pos())
+	if !ok {
+		g.die(x.Pos(), "append's first argument must be a slice")
+	}
+	sVal := g.evalExpr(x.Args[0])
+	if len(x.Args) == 1 {
+		return sVal
+	}
+	if x.Ellipsis.IsValid() {
+		if len(x.Args) != 2 {
+			g.die(x.Pos(), "append ... takes one source slice")
+		}
+		return g.appendSpread(x, sVal.slot, ew, elem)
+	}
+	s := sVal.slot
+	for _, arg := range x.Args[1:] {
+		if !types.AssignableTo(g.c.typeOf(arg), elem) {
+			g.die(arg.Pos(), "append element type mismatch")
+		}
+		e := g.evalExpr(arg)
+		if e.slot.size != ew {
+			g.die(arg.Pos(), "append element size mismatch")
+		}
+		s = g.appendOne(s, e, ew)
+	}
+	return value{slot: s, typ: g.c.typeOf(x)}
 }
 
 func (g *gen) evalSelector(x *ast.SelectorExpr) value {
