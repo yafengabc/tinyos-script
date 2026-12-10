@@ -783,6 +783,10 @@ func (g *gen) compileRange(st *ast.RangeStmt) {
 
 	t := g.c.typeOf(st.X)
 	x := g.evalExpr(st.X)
+	if vw, ew, ok := g.mapInfo(t, st.Pos()); ok {
+		g.compileMapRange(st, x, vw, ew, idx)
+		return
+	}
 	isString := g.isString(t)
 	ew := 1
 	if !isString {
@@ -868,6 +872,77 @@ func (g *gen) compileRange(st *ast.RangeStmt) {
 	g.load(idx, 0)
 	g.emit(opCONST, 1, 0, 0, 1)
 	g.emit(opADD, 0, 1, 0, 0)
+	g.store(0, idx)
+	g.jmp(cond)
+	g.mark(done)
+	g.loops = g.loops[:len(g.loops)-1]
+	g.breakStack = g.breakStack[:len(g.breakStack)-1]
+}
+
+func (g *gen) compileMapRange(st *ast.RangeStmt, x value, vw, ew int, idx slot) {
+	// Promote the map pointer and its capacity below the scratch area, like
+	// the slice range does, so statement boundaries cannot clear them.
+	src := slot{base: g.localTop, size: 1}
+	g.localTop++
+	capSlot := slot{base: g.localTop, size: 1}
+	g.localTop++
+	if g.localTop > maxSlots {
+		g.die(st.Pos(), "locals need more than %d slots", maxSlots)
+	}
+	g.copyVal(src, x)
+	g.tempTop = g.localTop
+	g.tempHigh = g.localTop
+
+	g.emit(opCONST, 0, 0, 0, 0)
+	g.store(0, idx)
+	g.store(0, capSlot)
+	notNil := g.label()
+	cond := g.label()
+	post := g.label()
+	done := g.label()
+	g.load(src, 0)
+	g.jneImm(0, 0, notNil)
+	g.jmp(cond)
+	g.mark(notNil)
+	g.load(src, 0)
+	g.emit(opADDI, 0, 1, 0, 1)
+	g.emit(opLOADA, 0, 1, g.gsize(), 1)
+	g.store(1, capSlot)
+
+	g.loops = append(g.loops, loopCtx{breakL: done, contL: post})
+	g.breakStack = append(g.breakStack, done)
+
+	g.mark(cond)
+	g.load(idx, 0)
+	g.load(capSlot, 1)
+	g.jge(0, 1, done)
+	g.mapPtrSlot = src
+	entry := g.mapAddr(idx, ew)
+	g.load(entry, 4)
+	g.emit(opLOADA, 0, 4, g.gsize(), 5)
+	g.jz(5, post)
+
+	keyDst := g.alloc(1)
+	g.emit(opADDI, 4, 1, 0, 5)
+	g.emit(opLOADA, 0, 5, g.gsize(), 6)
+	g.store(6, keyDst)
+	g.parseRangeTarget(st, st.Key, value{slot: keyDst, typ: types.Typ[types.String]})
+
+	if st.Value != nil {
+		m := g.c.typeOf(st.X).Underlying().(*types.Map)
+		dst := g.alloc(vw)
+		for j := 0; j < vw; j++ {
+			g.emit(opADDI, 4, 2+j, 0, 5)
+			g.emit(opLOADA, 0, 5, g.gsize(), 6)
+			g.store(6, slot{base: dst.base + j, size: 1})
+		}
+		g.parseRangeTarget(st, st.Value, value{slot: dst, typ: m.Elem()})
+	}
+	g.compileStmt(st.Body)
+
+	g.mark(post)
+	g.load(idx, 0)
+	g.emit(opADDI, 0, 1, 0, 0)
 	g.store(0, idx)
 	g.jmp(cond)
 	g.mark(done)

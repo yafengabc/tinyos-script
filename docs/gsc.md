@@ -24,8 +24,8 @@ source.go --gsc--> RIR3 --rvm--> run
   struct fields and slice elements, and pointer receivers (value receivers
   auto-dereference when called through a pointer).
 - `map[string]T` for any supported value type: `make`, literals, indexing,
-  assignment (including compound assignment), `delete`, `len`.  `range` over
-  maps is not provided.  The table has a fixed eight-slot capacity per map;
+  assignment (including compound assignment), `delete`, `len`, and `range`
+  over keys and values.  The table has a fixed eight-slot capacity per map;
   inserting into a full map panics with code 7.
 - Package-level `var`s, `init()` functions, multiple return values, struct
   parameters/returns, value-receiver methods, struct field writes through
@@ -94,8 +94,9 @@ Generated RV32 native images (LZ4TOS, stored):
 | `maplit` | 5 272 | 5 591 |
 | `mapk` | 5 652 | 5 977 |
 | `mapval` | 10 192 | 10 534 |
+| `maprange` | 10 476 | 10 820 |
 
-All twenty-three were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All twenty-four were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test
@@ -141,6 +142,6 @@ of 32 KiB.  C3/RP2350 have room; the RP2040's 136 KiB user area also fits.
 
 1. RIR3 in the two Thumb backends, then measure the 64K window on RP2040/M33.
 2. Interfaces/error and function values; then `defer`/`panic` if scripts
-   need them, plus `range` over maps and non-string keys.
+   need them, plus non-string map keys and larger/dynamic maps.
 3. Port `gsc` to C only if the on-board edit/compile workflow is required;
    the RIR/VM split means TinyOS already runs the output.
