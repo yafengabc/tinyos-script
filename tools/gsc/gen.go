@@ -102,6 +102,11 @@ func (g *gen) jltImm(a, imm, l int) {
 	g.fix(at, 2, l)
 }
 
+func (g *gen) jgeImm(a, imm, l int) {
+	at := g.emit(opJGE_I, a, imm, 0, 0)
+	g.fix(at, 2, l)
+}
+
 func (g *gen) patch() {
 	for _, f := range g.fixups {
 		target, ok := g.labels[f.label]
@@ -175,16 +180,23 @@ func (g *gen) compile() {
 	// The receiver of a method is its first argument.
 	if recv := sig.Recv(); recv != nil {
 		size := g.words(recv.Type(), recv.Pos())
-		s := slot{base: g.localTop, size: size}
-		g.localTop += size
-		g.vars[recv] = s
+		if g.addressed[recv] || g.containsArray(recv.Type()) {
+			g.paramStage[recv] = slot{base: g.localTop, size: size}
+			g.localTop += size
+			g.vars[recv] = slot{base: g.localTop, size: 1}
+			g.localTop++
+		} else {
+			s := slot{base: g.localTop, size: size}
+			g.localTop += size
+			g.vars[recv] = s
+		}
 		g.params = append(g.params, recv)
 	}
 	// Parameters occupy the next slots, in order; CALL delivered them in r0..
 	for i := 0; i < sig.Params().Len(); i++ {
 		p := sig.Params().At(i)
 		size := g.words(p.Type(), p.Pos())
-		if g.addressed[p] {
+		if g.addressed[p] || g.containsArray(p.Type()) {
 			g.paramStage[p] = slot{base: g.localTop, size: size}
 			g.localTop += size
 			g.vars[p] = slot{base: g.localTop, size: 1}
@@ -227,7 +239,7 @@ func (g *gen) compile() {
 			continue
 		}
 		size := g.words(d.obj.Type(), d.obj.Pos())
-		if g.addressed[d.obj] {
+		if g.addressed[d.obj] || g.containsArray(d.obj.Type()) {
 			g.vars[d.obj] = slot{base: g.localTop, size: 1}
 			g.localTop++
 			g.addrLocals = append(g.addrLocals, d.obj)
@@ -319,6 +331,13 @@ func (c *compiler) words(t types.Type, pos token.Pos) int {
 	if _, ok := u.(*types.Map); ok {
 		return 1
 	}
+	if a, ok := u.(*types.Array); ok {
+		ew := c.words(a.Elem(), pos)
+		if ew < 1 {
+			return 0
+		}
+		return int(a.Len()) * ew
+	}
 	if _, ok := u.(*types.Slice); ok {
 		return 3
 	}
@@ -406,6 +425,28 @@ func (g *gen) analyzeAddresses() {
 }
 
 func (g *gen) words(t types.Type, pos token.Pos) int { return g.c.words(t, pos) }
+
+func (g *gen) isArrayType(t types.Type) bool {
+	_, ok := t.Underlying().(*types.Array)
+	return ok
+}
+
+// containsArray reports whether a value of this type has an array anywhere in
+// it.  Such locals live in heap cells so array elements can be indexed and
+// sliced through an address.
+func (g *gen) containsArray(t types.Type) bool {
+	switch u := t.Underlying().(type) {
+	case *types.Array:
+		return true
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if g.containsArray(u.Field(i).Type()) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 type sfield struct {
 	off  int
@@ -816,12 +857,20 @@ func (g *gen) compileRange(st *ast.RangeStmt) {
 		return
 	}
 	isString := g.isString(t)
+	isArray := false
+	var arr *types.Array
 	ew := 1
 	if !isString {
-		var ok bool
-		_, ew, ok = g.sliceInfo(t, st.Pos())
-		if !ok {
-			g.die(st.Pos(), "range is only supported on slices and string")
+		if a, ok := t.Underlying().(*types.Array); ok {
+			isArray = true
+			arr = a
+			ew = g.words(a.Elem(), st.Pos())
+		} else {
+			var ok bool
+			_, ew, ok = g.sliceInfo(t, st.Pos())
+			if !ok {
+				g.die(st.Pos(), "range is only supported on slices, arrays, maps and string")
+			}
 		}
 	}
 	// Promote the iterated value and its length below the scratch area: the
@@ -837,6 +886,35 @@ func (g *gen) compileRange(st *ast.RangeStmt) {
 		g.load(src, 0)
 		g.emit(opSTRLEN, 0, 0, 0, 1)
 		g.store(1, lenSlot)
+	} else if isArray {
+		n := int(arr.Len()) * ew
+		src = slot{base: g.localTop, size: 3}
+		g.localTop += 3
+		// Copy the array into a heap cell before src reuses the first temp
+		// words; the loop body may clear temporaries, the cell survives.
+		g.emit(opCONST, n, 0, 0, 0)
+		g.emit(opALLOC, 0, 0, 0, 0)
+		okl := g.label()
+		g.jneImm(0, 0, okl)
+		g.emit(opCONST, 6, 0, 0, 0)
+		g.emit(opPANIC, 0, 0, 0, 0)
+		g.mark(okl)
+		cell := g.alloc(1)
+		g.store(0, cell)
+		for j := 0; j < n; j++ {
+			g.load(cell, 1)
+			if j != 0 {
+				g.emit(opADDI, 1, j, 0, 1)
+			}
+			g.load(slot{base: x.slot.base + j, size: 1}, 2)
+			g.emit(opSTOREA, 0, 1, 2, g.gsize())
+		}
+		g.load(cell, 0)
+		g.store(0, slot{base: src.base, size: 1})
+		g.emit(opCONST, int(arr.Len()), 0, 0, 0)
+		g.store(0, slot{base: src.base + 1, size: 1})
+		g.store(0, slot{base: src.base + 2, size: 1})
+		lenSlot = slot{base: src.base + 1, size: 1}
 	} else {
 		src = slot{base: g.localTop, size: 3}
 		g.localTop += 3
@@ -890,7 +968,9 @@ func (g *gen) compileRange(st *ast.RangeStmt) {
 			}
 		}
 		var vt types.Type = types.Typ[types.Byte]
-		if !isString {
+		if isArray {
+			vt = arr.Elem()
+		} else if !isString {
 			vt = g.c.typeOf(st.X).Underlying().(*types.Slice).Elem()
 		}
 		g.parseRangeTarget(st, st.Value, value{slot: dst, typ: vt})
@@ -1058,6 +1138,15 @@ func (g *gen) compileBranch(st *ast.BranchStmt) {
 	g.jmp(l)
 }
 
+// cellObject reports whether a variable lives behind a heap cell: either its
+// address was taken, or it holds an array (which must be indexable).
+func (g *gen) cellObject(obj types.Object) bool {
+	if obj == nil || obj.Type() == nil {
+		return false
+	}
+	return g.addressed[obj] || g.containsArray(obj.Type())
+}
+
 func (g *gen) zeroObject(obj types.Object) {
 	if gs, ok := g.c.globals[obj]; ok {
 		g.emit(opCONST, 0, 0, 0, 0)
@@ -1066,7 +1155,7 @@ func (g *gen) zeroObject(obj types.Object) {
 		}
 		return
 	}
-	if g.addressed[obj] {
+	if g.cellObject(obj) {
 		p := g.vars[obj]
 		g.emit(opCONST, 0, 0, 0, 0)
 		for j := 0; j < g.words(obj.Type(), g.fd.Pos()); j++ {
@@ -1093,7 +1182,7 @@ func (g *gen) storeObject(obj types.Object, v value) {
 	if !ok {
 		g.die(g.fd.Pos(), "internal: no slot for variable")
 	}
-	if g.addressed[obj] {
+	if g.cellObject(obj) {
 		for j := 0; j < v.slot.size; j++ {
 			g.load(dst, 0)
 			if j != 0 {
@@ -1125,8 +1214,8 @@ func (g *gen) assignTo(lhs ast.Expr, v value) {
 		if !ok {
 			g.die(x.Pos(), "assignment to non-local %s", x.Name)
 		}
-		if g.addressed[obj] {
-			for j := 0; j < dst.size && j < v.slot.size; j++ {
+		if g.cellObject(obj) {
+			for j := 0; j < v.slot.size; j++ {
 				g.load(dst, 0)
 				if j != 0 {
 					g.emit(opADDI, 0, j, 0, 0)
@@ -1247,8 +1336,185 @@ func (g *gen) assignTo(lhs ast.Expr, v value) {
 
 func (g *gen) gsize() int { return g.c.im.hbase + 1 + g.c.im.heapWords }
 
+func (g *gen) arrayPtr(e ast.Expr, arr *types.Array) slot {
+	if a, ok := g.addressOf(e); ok {
+		return a
+	}
+	v := g.evalExpr(e)
+	n := g.words(arr, e.Pos())
+	p := g.alloc(1)
+	g.emit(opCONST, n, 0, 0, 0)
+	g.emit(opALLOC, 0, 0, 0, 0)
+	okl := g.label()
+	g.jneImm(0, 0, okl)
+	g.emit(opCONST, 6, 0, 0, 0)
+	g.emit(opPANIC, 0, 0, 0, 0)
+	g.mark(okl)
+	g.store(0, p)
+	for j := 0; j < n; j++ {
+		g.load(p, 1)
+		if j != 0 {
+			g.emit(opADDI, 1, j, 0, 1)
+		}
+		g.load(slot{base: v.slot.base + j, size: 1}, 2)
+		g.emit(opSTOREA, 0, 1, 2, g.gsize())
+	}
+	return p
+}
+
+func (g *gen) evalSliceExpr(x *ast.SliceExpr) value {
+	t := g.c.typeOf(x.X)
+	if g.isString(t) {
+		if x.Low == nil && x.High == nil && x.Max == nil {
+			return g.evalExpr(x.X)
+		}
+		g.die(x.Pos(), "substring slicing is not supported yet")
+	}
+	var elem types.Type
+	var ew int
+	var ptr slot
+	var baseLen, baseCap slot
+	if arr, ok := t.Underlying().(*types.Array); ok {
+		elem = arr.Elem()
+		ew = g.words(elem, x.Pos())
+		ptr = g.arrayPtr(x.X, arr)
+		s := g.constVal(int32(arr.Len())).slot
+		baseLen, baseCap = s, s
+	} else if pt, ok := t.Underlying().(*types.Pointer); ok {
+		arr, ok := pt.Elem().Underlying().(*types.Array)
+		if !ok {
+			g.die(x.Pos(), "slice base must be a slice or an array pointer")
+		}
+		elem = arr.Elem()
+		ew = g.words(elem, x.Pos())
+		ptr = g.evalExpr(x.X).slot
+		s := g.constVal(int32(arr.Len())).slot
+		baseLen, baseCap = s, s
+	} else {
+		s, ok := t.Underlying().(*types.Slice)
+		if !ok {
+			g.die(x.Pos(), "slice base must be a slice or an array")
+		}
+		elem = s.Elem()
+		ew = g.words(elem, x.Pos())
+		v := g.evalExpr(x.X)
+		ptr = slot{base: v.slot.base, size: 1}
+		baseLen = slot{base: v.slot.base + 1, size: 1}
+		baseCap = slot{base: v.slot.base + 2, size: 1}
+	}
+	_ = elem
+
+	lo := g.constVal(0).slot
+	if x.Low != nil {
+		lo = g.evalExpr(x.Low).slot
+	}
+	hi := baseLen
+	if x.High != nil {
+		hi = g.evalExpr(x.High).slot
+	}
+	maxv := baseCap
+	if x.Max != nil {
+		maxv = g.evalExpr(x.Max).slot
+	}
+
+	bad := g.label()
+	okl := g.label()
+	g.load(lo, 0)
+	g.jltImm(0, 0, bad)
+	g.load(hi, 1)
+	g.jltImm(1, 0, bad)
+	g.load(maxv, 2)
+	g.jltImm(2, 0, bad)
+	g.load(baseCap, 3)
+	g.jlt(3, 0, bad) // cap < lo
+	g.jlt(3, 1, bad) // cap < hi
+	g.jlt(1, 0, bad) // hi < lo
+	g.jlt(2, 1, bad) // max < hi
+	g.jmp(okl)
+	g.mark(bad)
+	g.emit(opCONST, 4, 0, 0, 0)
+	g.emit(opPANIC, 0, 0, 0, 0)
+	g.mark(okl)
+
+	res := g.alloc(3)
+	g.load(ptr, 0)
+	g.load(lo, 1)
+	if ew != 1 {
+		g.emit(opCONST, ew, 0, 0, 2)
+		g.emit(opMUL, 1, 2, 0, 1)
+	}
+	g.emit(opADD, 0, 1, 0, 0)
+	g.store(0, slot{base: res.base, size: 1})
+	g.load(hi, 0)
+	g.load(lo, 1)
+	g.emit(opSUB, 0, 1, 0, 0)
+	g.store(0, slot{base: res.base + 1, size: 1})
+	g.load(maxv, 0)
+	g.load(lo, 1)
+	g.emit(opSUB, 0, 1, 0, 0)
+	g.store(0, slot{base: res.base + 2, size: 1})
+	return value{slot: res, typ: g.c.typeOf(x)}
+}
+
 func (g *gen) indexAddr(x *ast.IndexExpr) (slot, int) {
-	_, ew, ok := g.sliceInfo(g.c.typeOf(x.X), x.Pos())
+	t := g.c.typeOf(x.X)
+	if arr, ok := t.Underlying().(*types.Array); ok {
+		ew := g.words(arr.Elem(), x.Pos())
+		idx := g.evalExpr(x.Index)
+		if idx.slot.size != 1 || !g.isInt(g.c.typeOf(x.Index)) {
+			g.die(x.Index.Pos(), "index must be an integer")
+		}
+		g.load(idx.slot, 1)
+		bad := g.label()
+		okl := g.label()
+		g.jltImm(1, 0, bad)
+		g.jgeImm(1, int(arr.Len()), bad)
+		g.jmp(okl)
+		g.mark(bad)
+		g.emit(opCONST, 4, 0, 0, 0)
+		g.emit(opPANIC, 0, 0, 0, 0)
+		g.mark(okl)
+		if ew != 1 {
+			g.emit(opCONST, ew, 0, 0, 3)
+			g.emit(opMUL, 1, 3, 0, 1)
+		}
+		g.load(g.arrayPtr(x.X, arr), 0)
+		g.emit(opADD, 0, 1, 0, 3)
+		addr := g.alloc(1)
+		g.store(3, addr)
+		return addr, ew
+	}
+	if pt, ok := t.Underlying().(*types.Pointer); ok {
+		if arr, ok := pt.Elem().Underlying().(*types.Array); ok {
+			ew := g.words(arr.Elem(), x.Pos())
+			idx := g.evalExpr(x.Index)
+			if idx.slot.size != 1 || !g.isInt(g.c.typeOf(x.Index)) {
+				g.die(x.Index.Pos(), "index must be an integer")
+			}
+			base := g.evalExpr(x.X)
+			g.load(idx.slot, 1)
+			bad := g.label()
+			okl := g.label()
+			g.jltImm(1, 0, bad)
+			g.jgeImm(1, int(arr.Len()), bad)
+			g.jmp(okl)
+			g.mark(bad)
+			g.emit(opCONST, 4, 0, 0, 0)
+			g.emit(opPANIC, 0, 0, 0, 0)
+			g.mark(okl)
+			if ew != 1 {
+				g.emit(opCONST, ew, 0, 0, 3)
+				g.emit(opMUL, 1, 3, 0, 1)
+			}
+			g.load(base.slot, 0)
+			g.emit(opADD, 0, 1, 0, 3)
+			addr := g.alloc(1)
+			g.store(3, addr)
+			return addr, ew
+		}
+		g.die(x.Pos(), "only slices, arrays and array pointers can be indexed")
+	}
+	_, ew, ok := g.sliceInfo(t, x.Pos())
 	if !ok {
 		g.die(x.Pos(), "indexing is only supported on slices")
 	}
@@ -1295,6 +1561,8 @@ func (g *gen) evalExpr(e ast.Expr) value {
 		return g.evalBinary(x)
 	case *ast.CallExpr:
 		return g.evalCall(x)
+	case *ast.SliceExpr:
+		return g.evalSliceExpr(x)
 	case *ast.IndexExpr:
 		if _, _, ok := g.mapInfo(g.c.typeOf(x.X), x.Pos()); ok {
 			v, _ := g.evalMapGet(x, false)
@@ -1381,7 +1649,7 @@ func (g *gen) evalIdent(x *ast.Ident) value {
 	switch o := obj.(type) {
 	case *types.Var:
 		if s, ok := g.vars[o]; ok {
-			if g.addressed[o] {
+			if g.cellObject(o) {
 				sz := g.words(o.Type(), x.Pos())
 				dst := g.alloc(sz)
 				for j := 0; j < sz; j++ {
@@ -1444,7 +1712,7 @@ func (g *gen) addressOf(e ast.Expr) (slot, bool) {
 		if gs, ok := g.c.globals[obj]; ok {
 			return g.constVal(int32(gs.base)).slot, true
 		}
-		if g.addressed[obj] {
+		if g.cellObject(obj) {
 			return g.vars[obj], true
 		}
 		return slot{}, false
@@ -1934,6 +2202,12 @@ func (g *gen) evalBuiltin(x *ast.CallExpr, name string) value {
 			g.load(v.slot, 0)
 			g.emit(opSTRLEN, 0, 0, 0, 1)
 			g.store(1, s)
+			return value{slot: s, typ: types.Typ[types.Int]}
+		}
+		if arr, ok := t.Underlying().(*types.Array); ok {
+			s := g.alloc(1)
+			g.emit(opCONST, int(arr.Len()), 0, 0, 0)
+			g.store(0, s)
 			return value{slot: s, typ: types.Typ[types.Int]}
 		}
 		if _, _, ok := g.mapInfo(t, x.Pos()); ok {
@@ -2496,10 +2770,44 @@ func (g *gen) evalComposite(x *ast.CompositeLit) value {
 	if vw, ew, ok := g.mapInfo(t, x.Pos()); ok {
 		return g.evalMapLit(x, vw, ew)
 	}
+	if arr, ok := t.Underlying().(*types.Array); ok {
+		return g.evalArrayLit(x, arr)
+	}
 	if st := g.structOf(t); st != nil {
 		return g.evalStructLit(x, st)
 	}
 	return g.evalSliceLit(x)
+}
+
+func (g *gen) evalArrayLit(x *ast.CompositeLit, arr *types.Array) value {
+	n := int(arr.Len())
+	ew := g.words(arr.Elem(), x.Pos())
+	res := g.alloc(n * ew)
+	g.zero(res)
+	next := 0
+	for _, e := range x.Elts {
+		idx := next
+		val := e
+		if kv, ok := e.(*ast.KeyValueExpr); ok {
+			tv := g.c.info.Types[kv.Key]
+			if tv.Value == nil {
+				g.die(kv.Key.Pos(), "array literal index must be constant")
+			}
+			i, ok := constant.Int64Val(tv.Value)
+			if !ok {
+				g.die(kv.Key.Pos(), "bad array literal index")
+			}
+			idx = int(i)
+			val = kv.Value
+		}
+		if idx < 0 || idx >= n {
+			g.die(val.Pos(), "array literal index out of range")
+		}
+		v := g.evalExpr(val)
+		g.copyVal(slot{base: res.base + idx*ew, size: ew}, v)
+		next = idx + 1
+	}
+	return value{slot: res, typ: g.c.typeOf(x)}
 }
 
 func (g *gen) evalStructLit(x *ast.CompositeLit, st *types.Struct) value {

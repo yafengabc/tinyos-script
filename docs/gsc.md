@@ -23,6 +23,13 @@ source.go --gsc--> RIR3 --rvm--> run
 - Pointers: `&x`, `*p`, `new(T)`, `nil` comparison, pointers to locals,
   struct fields and slice elements, and pointer receivers (value receivers
   auto-dereference when called through a pointer).
+- Fixed arrays `[N]T`, including array fields in structs, `[...]T` literals
+  and keyed elements.  Arrays are values: assignment, parameters and results
+  copy them.  Indexing and slicing go through an address, so a local array
+  lives in a heap cell.
+- Slice expressions `s[lo:hi]`, `s[lo:]`, `s[:hi]` and `s[lo:hi:max]` on
+  slices and arrays, with runtime bounds checks.  `len`/`cap` and `range`
+  cover arrays, slices and maps; `cap(a[:])` is the array length.
 - `map[string]T` for any supported value type: `make`, literals, indexing,
   two-result lookup (`v, ok := m[k]`), assignment (including compound
   assignment), `delete`, `len`, and `range` over keys and values.  The table
@@ -40,12 +47,13 @@ source.go --gsc--> RIR3 --rvm--> run
 ## Not supported yet
 
 Maps with non-string keys, interfaces/error, function values/closures,
-goroutines, channels, `defer`, `panic`/`recover`, type switches, fixed arrays,
-floats, `int64`, bitwise operators, variable shifts, string concatenation and
-imports other than `fmt` are not supported.  Pointer arithmetic is not
-available; pointers only address variables, fields, slice elements and `new`
-cells.  The frontend rejects unsupported constructs with a source position
-instead of miscompiling.
+goroutines, channels, `defer`, `panic`/`recover`, type switches, floats,
+`int64`, bitwise operators, variable shifts, string concatenation, substring
+slicing (`s[lo:hi]`) and imports other than `fmt` are not supported.  Pointer
+arithmetic is not available; pointers only address variables, fields, slice
+elements and `new` cells.  The frontend rejects unsupported constructs with a
+source position instead of miscompiling.  A function may use at most 48 spill
+words (RIR3); very large bodies must be split into helper functions.
 
 `append` grows in place while capacity allows and allocates a new block when
 it does not.  `gsc` clears temporaries and registers between statements so the
@@ -97,8 +105,9 @@ Generated RV32 native images (LZ4TOS, stored):
 | `mapval` | 10 192 | 10 534 |
 | `maprange` | 10 476 | 10 820 |
 | `mapok` | 8 360 | 8 699 |
+| `array` | 28 548 | 28 958 |
 
-All twenty-five were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All twenty-six were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test
@@ -144,6 +153,7 @@ of 32 KiB.  C3/RP2350 have room; the RP2040's 136 KiB user area also fits.
 
 1. RIR3 in the two Thumb backends, then measure the 64K window on RP2040/M33.
 2. Interfaces/error and function values; then `defer`/`panic` if scripts
-   need them, plus non-string map keys and larger/dynamic maps.
+   need them, plus string concatenation, substring slicing and non-string
+   map keys.
 3. Port `gsc` to C only if the on-board edit/compile workflow is required;
    the RIR/VM split means TinyOS already runs the output.
