@@ -82,7 +82,7 @@ func main() {
 	}
 	conf := types.Config{
 		Sizes:     types.SizesFor("gc", "386"),
-		GoVersion: "go1.21",
+		GoVersion: "go1.22",
 		Importer:  &fmtImporter{},
 	}
 	if _, err := conf.Check("main", fset, []*ast.File{file}, info); err != nil {

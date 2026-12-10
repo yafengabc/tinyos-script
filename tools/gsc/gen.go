@@ -1159,6 +1159,10 @@ func (g *gen) compileRange(st *ast.RangeStmt) {
 		g.compileMapRange(st, x, kw, vw, ew, idx)
 		return
 	}
+	if g.isInt(t) {
+		g.compileIntRange(st, x, idx, t)
+		return
+	}
 	isString := g.isString(t)
 	isArray := false
 	var arr *types.Array
@@ -1356,6 +1360,41 @@ func (g *gen) compileMapRange(st *ast.RangeStmt, x value, kw, vw, ew int, idx sl
 	g.mark(post)
 	g.load(idx, 0)
 	g.emit(opADDI, 0, 1, 0, 0)
+	g.store(0, idx)
+	g.jmp(cond)
+	g.mark(done)
+	g.loops = g.loops[:len(g.loops)-1]
+	g.breakStack = g.breakStack[:len(g.breakStack)-1]
+}
+
+func (g *gen) compileIntRange(st *ast.RangeStmt, x value, idx slot, t types.Type) {
+	limit := slot{base: g.localTop, size: 1}
+	g.localTop++
+	if g.localTop > maxSlots {
+		g.die(st.Pos(), "locals need more than %d slots", maxSlots)
+	}
+	g.copyVal(limit, x)
+	g.tempTop = g.localTop
+	g.tempHigh = g.localTop
+
+	g.emit(opCONST, 0, 0, 0, 0)
+	g.store(0, idx)
+	cond := g.label()
+	post := g.label()
+	done := g.label()
+	g.loops = append(g.loops, loopCtx{breakL: done, contL: post})
+	g.breakStack = append(g.breakStack, done)
+
+	g.mark(cond)
+	g.load(idx, 0)
+	g.load(limit, 1)
+	g.jge(0, 1, done)
+	g.parseRangeTarget(st, st.Key, value{slot: idx, typ: t})
+	g.compileStmt(st.Body)
+	g.mark(post)
+	g.load(idx, 0)
+	g.emit(opCONST, 1, 0, 0, 1)
+	g.emit(opADD, 0, 1, 0, 0)
 	g.store(0, idx)
 	g.jmp(cond)
 	g.mark(done)

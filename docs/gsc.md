@@ -16,7 +16,8 @@ source.go --gsc--> RIR3 --rvm--> run
   declarations, `:=`, single and multiple assignment, compound assignment,
   `_`, `x, err :=` redeclaring an existing name, and `++`/`--`.
 - `if`/`else`, all `for` forms, `range` over slices, arrays, maps and
-  `string`, `switch` (including `fallthrough`), `break`/`continue`.
+  `string`, integer ranges (`for i := range n`, Go 1.22), `switch` (including
+  `fallthrough`), `break`/`continue`.
 - `+ - * / %`, comparisons, `&&`/`||`, `!`, unary `-`, and the bitwise
   operators `& | ^ &^ << >>` (including `^x`, variable shift counts and the
   compound forms `&= |= ^= &^= <<= >>=`).
@@ -148,8 +149,9 @@ Generated RV32 native images (LZ4TOS, stored):
 | `fmtwidth` | 12 864 | 13 867 |
 | `variadic` | 17 060 | 17 968 |
 | `mapkey` | 18 364 | 19 249 |
+| `rangeint` | 6 968 | 7 812 |
 
-All thirty-eight were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All thirty-nine were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test
