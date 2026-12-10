@@ -78,19 +78,22 @@ rules as `fmt.Print`/`fmt.Println`.
 - Variadic functions and methods (`func f(xs ...T)`), called either with
   separate arguments or with `s...`; the callee sees a normal slice.  A
   deferred variadic call captures the packed slice when the `defer` runs.
-- Function values for top-level functions (no closures): assignment, `nil`
-  comparison, parameters/results, struct fields, slices and maps, variadic
-  function values, deferred calls through a value, and immediate calls such
-  as `pick(0)(1, 2)`.  Calling a nil function panics with code 9.  Method
-  values (`x.M`) and builtins as values are rejected.
+- Function values and closures: assignment, `nil` comparison,
+  parameters/results, struct fields, slices and maps, variadic function
+  values, deferred calls through a value, and immediate calls such as
+  `pick(0)(1, 2)`.  Function values are two words `{code, env}`; every call
+  carries a hidden environment word (0 for top-level functions).  Closures
+  capture variables by reference from the enclosing function.  Nested
+  function literals and capturing `for`/`range` loop variables are rejected,
+  as are method values (`x.M`) and builtins as values.  Calling a nil
+  function panics with code 9.
 
 ## Not supported yet
 
 Map keys containing strings, promoted fields through pointer embedding,
-general interfaces and type assertions, value-receiver error types,
-closures and method values, goroutines, channels, type switches, floats,
-`int64` and imports other than `fmt`/`errors` are not supported.  Pointer
-arithmetic is not
+general interfaces and type assertions, value-receiver error types, method
+values, goroutines, channels, type switches, floats, `int64` and imports
+other than `fmt`/`errors` are not supported.  Pointer arithmetic is not
 available; pointers only address variables, fields, slice elements and `new`
 cells.  The frontend rejects unsupported constructs with a source position
 instead of miscompiling.  A function may use at most 48 spill words (RIR3);
@@ -128,51 +131,52 @@ Generated RV32 native images (LZ4TOS, stored):
 
 | case | text | .tos |
 |---|---:|---:|
-| `hello` | 3 916 | 4 234 |
-| `arith` | 5 892 | 6 214 |
-| `slice` | 8 772 | 9 105 |
-| `append` | 6 492 | 6 808 |
-| `gc` | 5 804 | 6 117 |
-| `gc2` | 9 376 | 9 699 |
-| `gcappend` | 7 092 | 7 418 |
-| `struct` | 6 348 | 6 663 |
-| `range` | 6 252 | 6 571 |
-| `switch` | 7 008 | 7 330 |
-| `fmt` | 4 388 | 4 716 |
-| `multi` | 8 772 | 9 109 |
-| `genslice` | 13 724 | 14 076 |
-| `global` | 4 552 | 4 876 |
-| `stridx` | 5 124 | 5 447 |
-| `globalgc` | 6 868 | 7 193 |
-| `alloc` | 5 712 | 6 021 |
-| `lang` | 5 556 | 5 888 |
-| `ptr` | 12 204 | 12 542 |
-| `map` | 12 164 | 12 538 |
-| `maplit` | 5 272 | 5 591 |
-| `mapk` | 5 652 | 5 977 |
-| `mapval` | 10 192 | 10 534 |
-| `maprange` | 10 476 | 10 820 |
-| `mapok` | 8 360 | 8 699 |
-| `array` | 28 548 | 28 958 |
-| `bitops` | 7 032 | 7 354 |
-| `defer` | 15 384 | 15 739 |
-| `decls` | 5 712 | 6 037 |
-| `appends` | 27 484 | 27 882 |
-| `fallthrough` | 5 280 | 5 587 |
-| `strings` | 12 724 | 13 655 |
-| `mapint` | 15 532 | 16 409 |
-| `named` | 12 836 | 13 707 |
-| `embed` | 14 796 | 15 667 |
-| `fmtwidth` | 12 864 | 13 867 |
-| `variadic` | 17 060 | 17 968 |
-| `mapkey` | 18 364 | 19 249 |
-| `rangeint` | 6 968 | 7 812 |
-| `fnval` | 15 148 | 16 044 |
-| `panic` | 7 688 | 8 595 |
-| `errors` | 7 348 | 8 213 |
-| `errors2` | 16 896 | 17 783 |
+| `alloc` | 6 456 | 7 298 |
+| `append` | 7 240 | 8 085 |
+| `appends` | 28 156 | 29 079 |
+| `arith` | 6 752 | 7 587 |
+| `array` | 30 260 | 31 199 |
+| `bitops` | 8 136 | 8 984 |
+| `closure` | 16 644 | 17 530 |
+| `decls` | 6 384 | 7 230 |
+| `defer` | 18 292 | 19 184 |
+| `embed` | 15 488 | 16 357 |
+| `errors` | 10 076 | 10 944 |
+| `errors2` | 16 936 | 17 831 |
+| `fallthrough` | 5 952 | 6 784 |
+| `fmt` | 5 180 | 6 021 |
+| `fmtwidth` | 13 000 | 14 012 |
+| `fnval` | 18 436 | 19 353 |
+| `gc` | 6 504 | 7 346 |
+| `gc2` | 10 076 | 10 928 |
+| `gcappend` | 7 840 | 8 679 |
+| `genslice` | 14 636 | 15 510 |
+| `global` | 5 492 | 6 342 |
+| `globalgc` | 7 588 | 8 438 |
+| `hello` | 4 592 | 5 427 |
+| `lang` | 6 464 | 7 310 |
+| `map` | 13 076 | 13 976 |
+| `mapint` | 15 712 | 16 586 |
+| `mapk` | 6 348 | 7 185 |
+| `mapkey` | 18 500 | 19 393 |
+| `maplit` | 5 992 | 6 836 |
+| `mapok` | 9 272 | 10 137 |
+| `maprange` | 11 316 | 12 189 |
+| `mapval` | 10 912 | 11 775 |
+| `multi` | 10 460 | 11 314 |
+| `named` | 14 428 | 15 297 |
+| `panic` | 7 916 | 8 820 |
+| `ptr` | 13 356 | 14 221 |
+| `range` | 6 992 | 7 832 |
+| `rangeint` | 7 104 | 7 940 |
+| `slice` | 9 656 | 10 510 |
+| `stridx` | 5 868 | 6 708 |
+| `strings` | 12 996 | 13 928 |
+| `struct` | 7 492 | 8 342 |
+| `switch` | 7 948 | 8 796 |
+| `variadic` | 17 984 | 18 883 |
 
-All forty-two were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All forty-four were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test

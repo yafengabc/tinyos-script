@@ -55,6 +55,9 @@ type gen struct {
 	namedResults []types.Object
 	sig          *types.Signature
 	panicL       int
+	isLit        bool
+	captures     []types.Object
+	envSlot      slot
 
 	defers    map[*ast.DeferStmt]*deferInfo
 	deferList []*deferInfo
@@ -185,11 +188,18 @@ func (g *gen) zero(dst slot) {
 }
 
 func (g *gen) compile() {
-	sig, _ := g.c.info.Defs[g.fd.Name].Type().(*types.Signature)
+	sig := g.c.sigOf[g.fd]
+	if sig == nil {
+		sig, _ = g.c.info.Defs[g.fd.Name].Type().(*types.Signature)
+	}
 	if sig == nil {
 		g.die(g.fd.Pos(), "internal: no signature")
 	}
 	g.sig = sig
+	if lit := g.c.litDecl[g.fd]; lit != nil {
+		g.isLit = true
+		g.captures = g.c.litCaptures[lit]
+	}
 	g.vars = make(map[types.Object]slot)
 	g.labels = make(map[int]int)
 	g.panicL = g.label()
@@ -200,7 +210,7 @@ func (g *gen) compile() {
 	// The receiver of a method is its first argument.
 	if recv := sig.Recv(); recv != nil {
 		size := g.words(recv.Type(), recv.Pos())
-		if g.addressed[recv] || g.containsArray(recv.Type()) {
+		if g.cellObject(recv) {
 			g.paramStage[recv] = slot{base: g.localTop, size: size}
 			g.localTop += size
 			g.vars[recv] = slot{base: g.localTop, size: 1}
@@ -216,7 +226,7 @@ func (g *gen) compile() {
 	for i := 0; i < sig.Params().Len(); i++ {
 		p := sig.Params().At(i)
 		size := g.words(p.Type(), p.Pos())
-		if g.addressed[p] || g.containsArray(p.Type()) {
+		if g.cellObject(p) {
 			g.paramStage[p] = slot{base: g.localTop, size: size}
 			g.localTop += size
 			g.vars[p] = slot{base: g.localTop, size: 1}
@@ -235,11 +245,15 @@ func (g *gen) compile() {
 		g.retPtr = slot{base: g.localTop, size: 1}
 		g.localTop++
 	}
+	if g.isLit {
+		g.envSlot = slot{base: g.localTop, size: 1}
+		g.localTop++
+	}
 	if sig.Results().Len() > 0 && sig.Results().At(0).Name() != "" {
 		for i := 0; i < sig.Results().Len(); i++ {
 			o := sig.Results().At(i)
 			size := g.words(o.Type(), o.Pos())
-			if g.addressed[o] || g.containsArray(o.Type()) {
+			if g.cellObject(o) {
 				g.vars[o] = slot{base: g.localTop, size: 1}
 				g.localTop++
 				g.addrLocals = append(g.addrLocals, o)
@@ -258,12 +272,30 @@ func (g *gen) compile() {
 		obj *types.Var
 	}
 	var defs []def
+	var litSpans [][2]token.Pos
+	ast.Inspect(g.fd.Body, func(n ast.Node) bool {
+		if lit, ok := n.(*ast.FuncLit); ok {
+			litSpans = append(litSpans, [2]token.Pos{lit.Pos(), lit.End()})
+		}
+		return true
+	})
+	inLit := func(p token.Pos) bool {
+		for _, s := range litSpans {
+			if p >= s[0] && p <= s[1] {
+				return true
+			}
+		}
+		return false
+	}
 	for id, obj := range g.c.info.Defs {
 		v, ok := obj.(*types.Var)
 		if !ok {
 			continue
 		}
 		if id.Pos() < g.fd.Body.Pos() || id.Pos() > g.fd.Body.End() {
+			continue
+		}
+		if inLit(id.Pos()) {
 			continue
 		}
 		defs = append(defs, def{id.Pos(), v})
@@ -274,7 +306,7 @@ func (g *gen) compile() {
 			continue
 		}
 		size := g.words(d.obj.Type(), d.obj.Pos())
-		if g.addressed[d.obj] || g.containsArray(d.obj.Type()) {
+		if g.cellObject(d.obj) {
 			g.vars[d.obj] = slot{base: g.localTop, size: 1}
 			g.localTop++
 			g.addrLocals = append(g.addrLocals, d.obj)
@@ -317,6 +349,11 @@ func (g *gen) compile() {
 		}
 		if g.retWords > 1 {
 			g.emit(opSTOREL, w, g.retPtr.base, 0, 0)
+			w++
+		}
+		if g.isLit {
+			g.emit(opSTOREL, w, g.envSlot.base, 0, 0)
+			w++
 		}
 		for _, p := range g.params {
 			st, ok := g.paramStage[p]
@@ -343,6 +380,23 @@ func (g *gen) compile() {
 		for _, d := range g.deferList {
 			g.emit(opCONST, 0, 0, 0, 0)
 			g.store(0, d.flag)
+		}
+	}
+	if g.isLit {
+		for i, o := range g.captures {
+			cs := slot{base: g.localTop, size: 1}
+			g.localTop++
+			g.load(g.envSlot, 0)
+			if i != 0 {
+				g.emit(opADDI, 0, i, 0, 0)
+			}
+			g.emit(opLOADA, 0, 0, g.gsize(), 1)
+			g.store(1, cs)
+			g.vars[o] = cs
+			g.addressed[o] = true
+		}
+		if g.localTop > maxSlots {
+			g.die(g.fd.Pos(), "locals need more than %d slots", maxSlots)
 		}
 	}
 
@@ -408,7 +462,7 @@ func (c *compiler) words(t types.Type, pos token.Pos) int {
 		return 1
 	}
 	if _, ok := u.(*types.Signature); ok {
-		return 1
+		return 2
 	}
 	if iface, ok := u.(*types.Interface); ok {
 		if c.isErrorType(t) || iface.NumMethods() == 0 {
@@ -727,6 +781,11 @@ func (g *gen) isBool(t types.Type) bool {
 func (g *gen) isString(t types.Type) bool {
 	b, ok := t.Underlying().(*types.Basic)
 	return ok && b.Info()&types.IsString != 0
+}
+
+func (g *gen) isFuncType(t types.Type) bool {
+	_, ok := t.Underlying().(*types.Signature)
+	return ok
 }
 
 func (g *gen) isIntSlice(t types.Type) bool {
@@ -1532,13 +1591,15 @@ func (g *gen) compileDefer(st *ast.DeferStmt) {
 			g.die(call.Pos(), "defer needs a function or method call")
 		}
 		callee := g.evalExpr(call.Fun)
-		if callee.slot.size != 1 {
-			g.die(call.Fun.Pos(), "function value must be one word")
+		if callee.slot.size != 2 {
+			g.die(call.Fun.Pos(), "function value must be two words")
 		}
-		info.callee = slot{base: g.localTop, size: 1}
-		g.localTop++
-		g.load(callee.slot, 0)
-		g.store(0, info.callee)
+		info.callee = slot{base: g.localTop, size: 2}
+		g.localTop += 2
+		g.load(slot{base: callee.slot.base, size: 1}, 0)
+		g.store(0, slot{base: info.callee.base, size: 1})
+		g.load(slot{base: callee.slot.base + 1, size: 1}, 0)
+		g.store(0, slot{base: info.callee.base + 1, size: 1})
 		if g.tempTop < g.localTop {
 			g.tempTop = g.localTop
 		}
@@ -1610,8 +1671,8 @@ func (g *gen) compileDefer(st *ast.DeferStmt) {
 		g.store(0, info.retBuf)
 		w++
 	}
-	if w > 16 {
-		g.die(call.Pos(), "deferred call needs more than 16 argument words")
+	if w > 15 {
+		g.die(call.Pos(), "deferred call needs more than 15 argument words")
 	}
 	info.fn = fn
 	info.w = w
@@ -1640,7 +1701,10 @@ func (g *gen) emitDefers() {
 			w++
 		}
 		if d.indirect {
-			g.load(d.callee, 15)
+			g.load(slot{base: d.callee.base + 1, size: 1}, w)
+			g.emit(opARG, w, w, 0, 0)
+			w++
+			g.load(slot{base: d.callee.base, size: 1}, 15)
 			okl := g.label()
 			g.jneImm(15, 0, okl)
 			g.emit(opCONST, 9, 0, 0, 0)
@@ -1650,6 +1714,9 @@ func (g *gen) emitDefers() {
 			g.mark(skip)
 			continue
 		}
+		g.emit(opCONST, 0, 0, 0, w)
+		g.emit(opARG, w, w, 0, 0)
+		w++
 		id, ok := g.c.fid[d.fn]
 		if !ok {
 			g.die(g.fd.Pos(), "internal: no id for deferred function")
@@ -1689,7 +1756,7 @@ func (g *gen) cellObject(obj types.Object) bool {
 	if obj == nil || obj.Type() == nil {
 		return false
 	}
-	return g.addressed[obj] || g.containsArray(obj.Type())
+	return g.addressed[obj] || g.containsArray(obj.Type()) || g.c.captured[obj]
 }
 
 func (g *gen) zeroObject(obj types.Object) {
@@ -1812,6 +1879,19 @@ func (g *gen) jmpIfPanic() {
 func (g *gen) convertFor(dst types.Type, v value, pos token.Pos) value {
 	if dst == nil {
 		return v
+	}
+	if _, ok := dst.Underlying().(*types.Signature); ok {
+		if v.typ == nil {
+			s := g.alloc(2)
+			g.emit(opCONST, 0, 0, 0, 0)
+			g.store(0, slot{base: s.base, size: 1})
+			g.store(0, slot{base: s.base + 1, size: 1})
+			return value{slot: s, typ: dst}
+		}
+		if _, ok := v.typ.Underlying().(*types.Signature); ok {
+			return v
+		}
+		g.die(pos, "only function values can be assigned to a func")
 	}
 	if g.c.isErrorType(dst) {
 		if v.typ == nil || g.c.isErrorType(v.typ) {
@@ -2266,6 +2346,8 @@ func (g *gen) evalExpr(e ast.Expr) value {
 		return g.evalBinary(x)
 	case *ast.CallExpr:
 		return g.evalCall(x)
+	case *ast.FuncLit:
+		return g.evalFuncLit(x)
 	case *ast.SliceExpr:
 		return g.evalSliceExpr(x)
 	case *ast.IndexExpr:
@@ -2412,7 +2494,12 @@ func (g *gen) evalIdent(x *ast.Ident) value {
 		if !ok {
 			g.die(x.Pos(), "function %s cannot be used as a value", o.Name())
 		}
-		return value{slot: g.constVal(int32(id + 1)).slot, typ: o.Type()}
+		s := g.alloc(2)
+		g.emit(opCONST, int(id+1), 0, 0, 0)
+		g.store(0, slot{base: s.base, size: 1})
+		g.emit(opCONST, 0, 0, 0, 0)
+		g.store(0, slot{base: s.base + 1, size: 1})
+		return value{slot: s, typ: o.Type()}
 	case *types.Builtin:
 		g.die(x.Pos(), "builtin %s cannot be used as a value", o.Name())
 	}
@@ -2571,6 +2658,23 @@ func (g *gen) evalBinary(x *ast.BinaryExpr) value {
 	if x.Op == token.LAND || x.Op == token.LOR {
 		return g.evalShortCircuit(x)
 	}
+	if g.isFuncType(g.c.typeOf(x.X)) || g.isFuncType(g.c.typeOf(x.Y)) {
+		if x.Op != token.EQL && x.Op != token.NEQ {
+			g.die(x.Pos(), "functions can only be compared to nil")
+		}
+		a := g.evalExpr(x.X)
+		b := g.evalExpr(x.Y)
+		s := g.alloc(1)
+		g.load(a.slot, 0)
+		g.load(b.slot, 1)
+		if x.Op == token.EQL {
+			g.emit(opEQ, 0, 1, 0, 0)
+		} else {
+			g.emit(opNE, 0, 1, 0, 0)
+		}
+		g.store(0, s)
+		return value{slot: s, typ: types.Typ[types.Bool]}
+	}
 	if g.isString(g.c.typeOf(x.X)) {
 		if x.Op == token.ADD {
 			a := g.evalExpr(x.X)
@@ -2681,6 +2785,50 @@ func (g *gen) evalStringCmp(x *ast.BinaryExpr) value {
 	}
 	g.store(0, s)
 	return value{slot: s, typ: g.c.typeOf(x)}
+}
+
+func (g *gen) evalFuncLit(lit *ast.FuncLit) value {
+	id, ok := g.c.litFid[lit]
+	if !ok {
+		g.die(lit.Pos(), "function literals are only supported inside a function")
+	}
+	caps := g.c.litCaptures[lit]
+	env := g.alloc(1)
+	if len(caps) == 0 {
+		g.emit(opCONST, 0, 0, 0, 0)
+		g.store(0, env)
+	} else {
+		g.emit(opCONST, len(caps), 0, 0, 0)
+		g.emit(opALLOC, 0, 0, 0, 0)
+		okl := g.label()
+		g.jneImm(0, 0, okl)
+		g.emit(opCONST, 3, 0, 0, 0)
+		g.emit(opPANIC, 0, 0, 0, 0)
+		g.mark(okl)
+		g.store(0, env)
+		for i, o := range caps {
+			var p slot
+			if gs, ok := g.c.globals[o]; ok {
+				p = g.constVal(int32(gs.base)).slot
+			} else if g.cellObject(o) {
+				p = g.vars[o]
+			} else {
+				g.die(lit.Pos(), "closure capture is not addressable")
+			}
+			g.load(env, 0)
+			if i != 0 {
+				g.emit(opADDI, 0, i, 0, 0)
+			}
+			g.load(p, 1)
+			g.emit(opSTOREA, 0, 0, 1, g.gsize())
+		}
+	}
+	fv := g.alloc(2)
+	g.emit(opCONST, int(id+1), 0, 0, 0)
+	g.store(0, slot{base: fv.base, size: 1})
+	g.load(env, 0)
+	g.store(0, slot{base: fv.base + 1, size: 1})
+	return value{slot: fv, typ: g.c.typeOf(lit)}
 }
 
 func (g *gen) evalCall(x *ast.CallExpr) value {
@@ -4153,8 +4301,8 @@ func (g *gen) callWords(x *ast.CallExpr, fn *types.Func, vals []value) value {
 	for _, v := range vals {
 		argWords += v.slot.size
 	}
-	if argWords+1 > 16 {
-		g.die(x.Pos(), "call needs more than 16 argument words")
+	if argWords > 15 || (resWords > 1 && argWords > 14) {
+		g.die(x.Pos(), "call needs more than 15 argument words")
 	}
 	var ptrSlot slot
 	if resWords > 1 {
@@ -4181,6 +4329,9 @@ func (g *gen) callWords(x *ast.CallExpr, fn *types.Func, vals []value) value {
 		g.emit(opARG, w, w, 0, 0)
 		w++
 	}
+	g.emit(opCONST, 0, 0, 0, w)
+	g.emit(opARG, w, w, 0, 0)
+	w++
 	g.emit(opCALL, id, 0, w, 0)
 	g.jmpIfPanic()
 	if resWords == 0 {
@@ -4226,8 +4377,8 @@ func (g *gen) callWords(x *ast.CallExpr, fn *types.Func, vals []value) value {
 
 func (g *gen) evalIndirectCall(x *ast.CallExpr, sig *types.Signature) value {
 	callee := g.evalExpr(x.Fun)
-	if callee.slot.size != 1 {
-		g.die(x.Fun.Pos(), "function value must be one word")
+	if callee.slot.size != 2 {
+		g.die(x.Fun.Pos(), "function value must be two words")
 	}
 	vals := g.callArgs(x, sig)
 	for i, v := range vals {
@@ -4275,7 +4426,10 @@ func (g *gen) callIndirect(x *ast.CallExpr, sig *types.Signature, callee slot, v
 		g.emit(opARG, w, w, 0, 0)
 		w++
 	}
-	g.load(callee, 15)
+	g.load(slot{base: callee.base + 1, size: 1}, w)
+	g.emit(opARG, w, w, 0, 0)
+	w++
+	g.load(slot{base: callee.base, size: 1}, 15)
 	okl := g.label()
 	g.jneImm(15, 0, okl)
 	g.emit(opCONST, 9, 0, 0, 0)

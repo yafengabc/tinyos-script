@@ -31,6 +31,13 @@ type compiler struct {
 	inits []*types.Func
 	main  int
 
+	litFid      map[*ast.FuncLit]int
+	litDecl     map[*ast.FuncDecl]*ast.FuncLit
+	litCaptures map[*ast.FuncLit][]types.Object
+	sigOf       map[*ast.FuncDecl]*types.Signature
+	captured    map[types.Object]bool
+	loopVars    map[types.Object]bool
+
 	globals     map[types.Object]slot
 	globalWords int
 	globalInits []globalInit
@@ -157,6 +164,71 @@ func main() {
 	if len(c.funcs) == 0 {
 		c.die(file.Pos(), "no functions")
 	}
+	c.litFid = make(map[*ast.FuncLit]int)
+	c.litDecl = make(map[*ast.FuncDecl]*ast.FuncLit)
+	c.litCaptures = make(map[*ast.FuncLit][]types.Object)
+	c.sigOf = make(map[*ast.FuncDecl]*types.Signature)
+	c.captured = make(map[types.Object]bool)
+	c.loopVars = make(map[types.Object]bool)
+	named := len(c.funcs)
+	for _, fd := range c.funcs[:named] {
+		if fd.Body == nil {
+			continue
+		}
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			switch s := n.(type) {
+			case *ast.ForStmt:
+				if as, ok := s.Init.(*ast.AssignStmt); ok && as.Tok == token.DEFINE {
+					for _, l := range as.Lhs {
+						if id, ok := l.(*ast.Ident); ok {
+							if o := c.info.Defs[id]; o != nil {
+								c.loopVars[o] = true
+							}
+						}
+					}
+				}
+			case *ast.RangeStmt:
+				if s.Tok == token.DEFINE {
+					for _, e := range []ast.Expr{s.Key, s.Value} {
+						if id, ok := e.(*ast.Ident); ok {
+							if o := c.info.Defs[id]; o != nil {
+								c.loopVars[o] = true
+							}
+						}
+					}
+				}
+			}
+			return true
+		})
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			lit, ok := n.(*ast.FuncLit)
+			if !ok {
+				return true
+			}
+			ast.Inspect(lit.Body, func(m ast.Node) bool {
+				if _, nested := m.(*ast.FuncLit); nested {
+					c.die(lit.Pos(), "nested function literals are not supported")
+				}
+				return true
+			})
+			name := fmt.Sprintf("$lit%d", len(c.funcs))
+			sfd := &ast.FuncDecl{Name: ast.NewIdent(name), Type: lit.Type, Body: lit.Body}
+			id := len(c.funcs)
+			c.funcs = append(c.funcs, sfd)
+			c.litFid[lit] = id
+			c.litDecl[sfd] = lit
+			c.sigOf[sfd] = c.info.TypeOf(lit).(*types.Signature)
+			caps := c.freeVars(lit)
+			c.litCaptures[lit] = caps
+			for _, o := range caps {
+				if c.loopVars[o] {
+					c.die(lit.Pos(), "closures over loop variables are not supported")
+				}
+				c.captured[o] = true
+			}
+			return false
+		})
+	}
 	c.main = -1
 	for i, fd := range c.funcs {
 		if fd.Name.Name == "main" && fd.Recv == nil {
@@ -273,6 +345,46 @@ func (c *compiler) objOf(id *ast.Ident) types.Object {
 		return o
 	}
 	return c.info.Uses[id]
+}
+
+func (c *compiler) freeVars(lit *ast.FuncLit) []types.Object {
+	defined := make(map[types.Object]bool)
+	if sig, ok := c.info.TypeOf(lit).(*types.Signature); ok {
+		for i := 0; i < sig.Params().Len(); i++ {
+			defined[sig.Params().At(i)] = true
+		}
+		for i := 0; i < sig.Results().Len(); i++ {
+			defined[sig.Results().At(i)] = true
+		}
+	}
+	ast.Inspect(lit.Body, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok {
+			if o := c.info.Defs[id]; o != nil {
+				defined[o] = true
+			}
+		}
+		return true
+	})
+	var out []types.Object
+	seen := make(map[types.Object]bool)
+	ast.Inspect(lit.Body, func(n ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		o := c.info.Uses[id]
+		v, ok := o.(*types.Var)
+		if !ok || v.IsField() || defined[o] || seen[o] {
+			return true
+		}
+		if _, global := c.globals[o]; global {
+			return true
+		}
+		seen[o] = true
+		out = append(out, o)
+		return true
+	})
+	return out
 }
 
 // fmtImporter exposes fake fmt/errors packages with only the calls gsc lowers.
