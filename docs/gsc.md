@@ -12,7 +12,8 @@ source.go --gsc--> RIR3 --rvm--> run
 
 - `package main`, `func main()`, ordinary functions, recursion.
 - `int` (32-bit), `bool`, `byte`, `string` (NUL-terminated bytes).
-- `var`, `const`, `:=`, single and multiple assignment, compound assignment,
+- `var`, `const` (package and local, including `iota`), local `type`
+  declarations, `:=`, single and multiple assignment, compound assignment,
   `_`, `x, err :=` redeclaring an existing name, and `++`/`--`.
 - `if`/`else`, all `for` forms, `range` over `[]int` and `string`, `switch`,
   `break`/`continue`.
@@ -48,7 +49,8 @@ source.go --gsc--> RIR3 --rvm--> run
 - String indexing (`s[i]`), `len(string)`, `==`/`!=` on strings, and numeric
   `int`-family conversions.
 - Function results of any supported word size, including multiple return
-  values; `println`/`print` with one argument.
+  values; `println`/`print` with any number of arguments and the same spacing
+rules as `fmt.Print`/`fmt.Println`.
 
 ## Not supported yet
 
@@ -114,8 +116,9 @@ Generated RV32 native images (LZ4TOS, stored):
 | `array` | 28 548 | 28 958 |
 | `bitops` | 7 032 | 7 354 |
 | `defer` | 15 384 | 15 739 |
+| `decls` | 5 712 | 6 037 |
 
-All twenty-eight were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All twenty-nine were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test

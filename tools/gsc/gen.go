@@ -779,7 +779,16 @@ func (g *gen) compileAssign(st *ast.AssignStmt) {
 
 func (g *gen) compileDecl(st *ast.DeclStmt) {
 	gd, ok := st.Decl.(*ast.GenDecl)
-	if !ok || gd.Tok != token.VAR {
+	if !ok {
+		g.die(st.Pos(), "only var declarations are supported")
+	}
+	switch gd.Tok {
+	case token.CONST, token.TYPE:
+		// Constants and local type declarations exist only for the type
+		// checker; uses are folded into values or share the representation.
+		return
+	case token.VAR:
+	default:
 		g.die(st.Pos(), "only var declarations are supported")
 	}
 	for _, sp := range gd.Specs {
@@ -2337,24 +2346,16 @@ func (g *gen) evalFmt(x *ast.CallExpr, name string) value {
 func (g *gen) evalBuiltin(x *ast.CallExpr, name string) value {
 	switch name {
 	case "println", "print":
-		if len(x.Args) != 1 {
-			g.die(x.Pos(), "%s takes one argument in gsc", name)
-		}
-		v := g.evalExpr(x.Args[0])
-		g.load(v.slot, 0)
-		if g.isString(g.c.typeOf(x.Args[0])) {
-			g.emit(opPRINTSTR, 0, 0, 0, 0)
+		if len(x.Args) == 0 {
 			if name == "println" {
-				g.emit(opPRINTS, 0, 0, 0, 0) // strpool[0] = "\n\0"
+				g.emit(opPRINTS, 0, 0, 0, 0)
 			}
-		} else {
-			if name == "println" {
-				g.emit(opPRINT, 0, 0, 0, 0)
-			} else {
-				g.emit(opPRINTV, 0, 0, 0, 0)
-			}
+			return value{}
 		}
-		return value{}
+		if name == "println" {
+			return g.evalFmt(x, "Println")
+		}
+		return g.evalFmt(x, "Print")
 	case "len", "cap":
 		if len(x.Args) != 1 {
 			g.die(x.Pos(), "%s takes one argument", name)
