@@ -620,11 +620,19 @@ func (g *gen) compileAssign(st *ast.AssignStmt) {
 	if len(st.Lhs) > 1 {
 		var vals []value
 		if len(st.Rhs) == 1 {
-			v := g.evalExpr(st.Rhs[0])
-			if v.multi != nil {
-				vals = v.multi
-			} else {
-				vals = []value{v}
+			if idx, ok := st.Rhs[0].(*ast.IndexExpr); ok {
+				if _, _, isMap := g.mapInfo(g.c.typeOf(idx.X), idx.Pos()); isMap {
+					v, found := g.evalMapGet(idx, true)
+					vals = []value{v, {slot: found, typ: types.Typ[types.Bool]}}
+				}
+			}
+			if vals == nil {
+				v := g.evalExpr(st.Rhs[0])
+				if v.multi != nil {
+					vals = v.multi
+				} else {
+					vals = []value{v}
+				}
 			}
 		} else {
 			for _, rhs := range st.Rhs {
@@ -640,8 +648,16 @@ func (g *gen) compileAssign(st *ast.AssignStmt) {
 				if !ok {
 					g.die(lhs.Pos(), ":= needs an identifier")
 				}
+				if id.Name == "_" {
+					continue
+				}
 				obj := g.c.info.Defs[id]
-				g.storeObject(obj, vals[i])
+				if obj == nil {
+					// At least one name was already declared in this scope.
+					g.assignTo(lhs, vals[i])
+				} else {
+					g.storeObject(obj, vals[i])
+				}
 			} else {
 				g.assignTo(lhs, vals[i])
 			}
@@ -655,12 +671,18 @@ func (g *gen) compileAssign(st *ast.AssignStmt) {
 			if !ok {
 				g.die(lhs.Pos(), ":= needs an identifier")
 			}
-			obj := g.c.info.Defs[id]
 			v := g.evalExpr(rhs)
 			if v.multi != nil {
 				g.die(rhs.Pos(), "multi-value call in a single-value assignment")
 			}
-			g.storeObject(obj, v)
+			if id.Name == "_" {
+				continue
+			}
+			if obj := g.c.info.Defs[id]; obj != nil {
+				g.storeObject(obj, v)
+			} else {
+				g.assignTo(lhs, v)
+			}
 			continue
 		}
 		v := g.evalExpr(rhs)
@@ -680,6 +702,12 @@ func (g *gen) compileDecl(st *ast.DeclStmt) {
 		vs := sp.(*ast.ValueSpec)
 		for i, id := range vs.Names {
 			obj := g.c.info.Defs[id]
+			if id.Name == "_" {
+				if i < len(vs.Values) {
+					g.evalExpr(vs.Values[i])
+				}
+				continue
+			}
 			if i < len(vs.Values) {
 				v := g.evalExpr(vs.Values[i])
 				g.storeObject(obj, v)
@@ -1082,6 +1110,9 @@ func (g *gen) storeObject(obj types.Object, v value) {
 func (g *gen) assignTo(lhs ast.Expr, v value) {
 	switch x := lhs.(type) {
 	case *ast.Ident:
+		if x.Name == "_" {
+			return
+		}
 		obj := g.c.objOf(x)
 		if gs, ok := g.c.globals[obj]; ok {
 			for j := 0; j < gs.size; j++ {
@@ -1266,7 +1297,8 @@ func (g *gen) evalExpr(e ast.Expr) value {
 		return g.evalCall(x)
 	case *ast.IndexExpr:
 		if _, _, ok := g.mapInfo(g.c.typeOf(x.X), x.Pos()); ok {
-			return g.evalMapGet(x)
+			v, _ := g.evalMapGet(x, false)
+			return v
 		}
 		if g.isString(g.c.typeOf(x.X)) {
 			sv := g.evalExpr(x.X)
@@ -2025,7 +2057,7 @@ func (g *gen) mapAddr(i slot, ew int) slot {
 	return s
 }
 
-func (g *gen) evalMapGet(x *ast.IndexExpr) value {
+func (g *gen) evalMapGet(x *ast.IndexExpr, wantOK bool) (value, slot) {
 	vw, ew, ok := g.mapInfo(g.c.typeOf(x.X), x.Pos())
 	if !ok {
 		g.die(x.Pos(), "only map[string]T maps are supported")
@@ -2034,6 +2066,12 @@ func (g *gen) evalMapGet(x *ast.IndexExpr) value {
 	k := g.evalExpr(x.Index)
 	res := g.alloc(vw)
 	g.zero(res)
+	var found slot
+	if wantOK {
+		found = g.alloc(1)
+		g.emit(opCONST, 0, 0, 0, 0)
+		g.store(0, found)
+	}
 	ptrSlot := m.slot
 	keySlot := k.slot
 	g.mapPtrSlot = ptrSlot
@@ -2069,6 +2107,10 @@ func (g *gen) evalMapGet(x *ast.IndexExpr) value {
 		g.emit(opLOADA, 0, 1, g.gsize(), 2)
 		g.store(2, slot{base: res.base + j, size: 1})
 	}
+	if wantOK {
+		g.emit(opCONST, 1, 0, 0, 0)
+		g.store(0, found)
+	}
 	g.jmp(done)
 	g.mark(next)
 	g.load(i, 0)
@@ -2076,7 +2118,7 @@ func (g *gen) evalMapGet(x *ast.IndexExpr) value {
 	g.store(0, i)
 	g.jmp(loop)
 	g.mark(done)
-	return value{slot: res, typ: g.c.typeOf(x)}
+	return value{slot: res, typ: g.c.typeOf(x)}, found
 }
 
 func (g *gen) evalMapSet(x *ast.IndexExpr, v value) {

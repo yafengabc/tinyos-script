@@ -13,7 +13,7 @@ source.go --gsc--> RIR3 --rvm--> run
 - `package main`, `func main()`, ordinary functions, recursion.
 - `int` (32-bit), `bool`, `byte`, `string` (NUL-terminated bytes).
 - `var`, `const`, `:=`, single and multiple assignment, compound assignment,
-  `++`/`--`.
+  `_`, `x, err :=` redeclaring an existing name, and `++`/`--`.
 - `if`/`else`, all `for` forms, `range` over `[]int` and `string`, `switch`,
   `break`/`continue`.
 - `+ - * / %`, comparisons, `&&`/`||`, `!`, unary `-`.
@@ -24,9 +24,10 @@ source.go --gsc--> RIR3 --rvm--> run
   struct fields and slice elements, and pointer receivers (value receivers
   auto-dereference when called through a pointer).
 - `map[string]T` for any supported value type: `make`, literals, indexing,
-  assignment (including compound assignment), `delete`, `len`, and `range`
-  over keys and values.  The table has a fixed eight-slot capacity per map;
-  inserting into a full map panics with code 7.
+  two-result lookup (`v, ok := m[k]`), assignment (including compound
+  assignment), `delete`, `len`, and `range` over keys and values.  The table
+  has a fixed eight-slot capacity per map; inserting into a full map panics
+  with code 7.
 - Package-level `var`s, `init()` functions, multiple return values, struct
   parameters/returns, value-receiver methods, struct field writes through
   slice elements.
@@ -95,8 +96,9 @@ Generated RV32 native images (LZ4TOS, stored):
 | `mapk` | 5 652 | 5 977 |
 | `mapval` | 10 192 | 10 534 |
 | `maprange` | 10 476 | 10 820 |
+| `mapok` | 8 360 | 8 699 |
 
-All twenty-four were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All twenty-five were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test
