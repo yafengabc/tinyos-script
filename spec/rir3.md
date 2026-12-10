@@ -68,7 +68,18 @@ STRJOIN a, b -> d            ; concatenate two arena strings
 STRSLICE s, lo, hi -> d      ; substring, bounds already checked by gsc
 PUTCHAR a                    ; write the low byte of a register
 CALLR   fn_reg, dst, argc    ; indirect call; fn_reg holds function index+1
+PANICSET val, tag            ; set the panic (tag 1 = int, 2 = string)
+PANICJ  target               ; branch when a panic is active
+RECOVER dst                  ; dst = 1 and clear the panic when active
+PANICEND                     ; print "panic: <value>" and exit
 ```
+
+`gsc` compiles panic/recover cooperatively: a `PANICSET` is followed by a
+jump to the function's defer epilogue, and every user call is followed by
+`PANICJ` to the same epilogue.  Deferred calls run there; `RECOVER` in one
+of them clears the flag and the function returns normally, otherwise the
+caller's `PANICJ` continues the unwind.  `main` ends with `PANICEND` when the
+flag survives.
 
 `gsc` images use the mutable arena for strings.  Offset 0 is the empty
 string, literals follow, and the last four arena bytes hold a little-endian

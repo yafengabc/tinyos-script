@@ -43,7 +43,8 @@ enum {
     R_NE, R_LE, R_GE, R_NATIVEC,
     R_ALLOC, R_MEMCPY, R_MEMSET, R_PANIC,
     R_AND, R_OR, R_XOR, R_ANDNOT, R_SHL, R_SHR,
-    R_STRJOIN, R_STRSLICE, R_PUTCHAR, R_CALLR
+    R_STRJOIN, R_STRSLICE, R_PUTCHAR, R_CALLR,
+    R_PANICSET, R_PANICJ, R_RECOVER, R_PANICEND
 };
 
 /* The RIR2 image is read in 4 KiB blocks.  Both passes scan the instruction
@@ -209,7 +210,7 @@ static void bind_label(int l)
 }
 
 static int data_strpool, data_arena, data_g, data_argbuf, data_pwmreq;
-static int data_statbuf;
+static int data_statbuf, data_panic;
 static int data_va;
 
 /* ---- RIR program analysis ------------------------------------------- */
@@ -492,6 +493,7 @@ static void generate(void)
     data_argbuf = new_label();
     data_pwmreq = new_label();
     data_statbuf = new_label();
+    data_panic = new_label();
     analyze();
     rcc_arch_init_labels();
     label_base = label_next;
@@ -514,13 +516,15 @@ static void generate(void)
     /* RIR3: heap metadata (gc_sp/failed/stack top + mark stack) after g[]. */
     argbuf_off = (g_bytes + GC_META_BYTES + 3) & ~3;
     pwm_off = argbuf_off + 64;
-    bss = pwm_off + 12 + 8;
+    int panic_off = pwm_off + 12 + 8;
+    bss = panic_off + 12;
 
     label_off[data_arena] = data_va;
     label_off[data_g] = data_va + arena_bytes;
     label_off[data_argbuf] = data_va + arena_bytes + argbuf_off;
     label_off[data_pwmreq] = data_va + arena_bytes + pwm_off;
     label_off[data_statbuf] = data_va + arena_bytes + pwm_off + 12;
+    label_off[data_panic] = data_va + arena_bytes + panic_off;
     data_bss_size = bss;
 
     out_len = data_off + data_filesz;

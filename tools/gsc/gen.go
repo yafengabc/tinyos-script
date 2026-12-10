@@ -53,6 +53,8 @@ type gen struct {
 	mapPtrSlot slot
 
 	namedResults []types.Object
+	sig          *types.Signature
+	panicL       int
 
 	defers    map[*ast.DeferStmt]*deferInfo
 	deferList []*deferInfo
@@ -187,8 +189,10 @@ func (g *gen) compile() {
 	if sig == nil {
 		g.die(g.fd.Pos(), "internal: no signature")
 	}
+	g.sig = sig
 	g.vars = make(map[types.Object]slot)
 	g.labels = make(map[int]int)
+	g.panicL = g.label()
 	g.addressed = make(map[types.Object]bool)
 	g.paramStage = make(map[types.Object]slot)
 	g.analyzeAddresses()
@@ -367,8 +371,30 @@ func (g *gen) compile() {
 	}
 	g.compileStmt(g.fd.Body)
 	g.emitDefers()
-	g.emit(opCONST, 0, 0, 0, 0)
+	g.emitZeroResults()
 	g.emit(opRET, 0, 0, 0, 0)
+
+	g.mark(g.panicL)
+	g.emitDefers()
+	if g.fd.Recv == nil && g.fd.Name.Name == "main" {
+		abort := g.label()
+		g.jmpIfPanicTo(abort)
+		if len(g.namedResults) > 0 {
+			g.emitResultValues()
+		} else {
+			g.emitZeroResults()
+		}
+		g.emit(opRET, 0, 0, 0, 0)
+		g.mark(abort)
+		g.emit(opPANICEND, 0, 0, 0, 0)
+	} else {
+		if len(g.namedResults) > 0 {
+			g.emitResultValues()
+		} else {
+			g.emitZeroResults()
+		}
+		g.emit(opRET, 0, 0, 0, 0)
+	}
 	g.patch()
 }
 
@@ -382,6 +408,12 @@ func (c *compiler) words(t types.Type, pos token.Pos) int {
 	}
 	if _, ok := u.(*types.Signature); ok {
 		return 1
+	}
+	if iface, ok := u.(*types.Interface); ok {
+		if c.isErrorType(t) || iface.NumMethods() == 0 {
+			return 1
+		}
+		return 0
 	}
 	if a, ok := u.(*types.Array); ok {
 		ew := c.words(a.Elem(), pos)
@@ -849,7 +881,10 @@ func (g *gen) compileStmt(s ast.Stmt) {
 				}
 			}
 			off := 0
-			for _, v := range vals {
+			for i, v := range vals {
+				if i < g.sig.Results().Len() {
+					g.checkDestType(g.sig.Results().At(i).Type(), v, st.Pos())
+				}
 				if v.multi != nil {
 					g.die(st.Pos(), "nested multi-value return is not supported")
 				}
@@ -880,6 +915,7 @@ func (g *gen) compileStmt(s ast.Stmt) {
 			if v.slot.size != 1 {
 				g.die(st.Pos(), "only single-word returns are supported")
 			}
+			g.checkDestType(g.sig.Results().At(0).Type(), v, st.Pos())
 			g.emitDefers()
 			g.load(v.slot, 0)
 		} else {
@@ -1722,10 +1758,15 @@ func (g *gen) compileNamedReturn(st *ast.ReturnStmt) {
 		}
 	}
 	g.emitDefers()
+	g.emitResultValues()
+	g.emit(opRET, 0, 0, 0, 0)
+}
+
+func (g *gen) emitResultValues() {
 	off := 0
 	for _, o := range g.namedResults {
 		v := g.objectValue(o)
-		n := g.words(o.Type(), st.Pos())
+		n := g.words(o.Type(), g.fd.Pos())
 		if g.retWords > 1 {
 			for j := 0; j < n; j++ {
 				g.load(g.retPtr, 0)
@@ -1739,15 +1780,57 @@ func (g *gen) compileNamedReturn(st *ast.ReturnStmt) {
 		off += n
 	}
 	if off != g.retWords {
-		g.die(st.Pos(), "return has %d words, want %d", off, g.retWords)
+		g.die(g.fd.Pos(), "return has %d words, want %d", off, g.retWords)
 	}
 	if g.retWords > 1 {
 		g.emit(opCONST, 0, 0, 0, 0)
 	}
-	g.emit(opRET, 0, 0, 0, 0)
+}
+
+func (g *gen) emitZeroResults() {
+	if g.retWords > 1 {
+		for j := 0; j < g.retWords; j++ {
+			g.load(g.retPtr, 0)
+			g.emit(opADDI, 0, j, 0, 1)
+			g.emit(opCONST, 0, 0, 0, 2)
+			g.emit(opSTOREA, 0, 1, 2, g.gsize())
+		}
+	}
+	g.emit(opCONST, 0, 0, 0, 0)
+}
+
+func (g *gen) jmpIfPanicTo(l int) {
+	at := g.emit(opPANICJ, 0, 0, 0, 0)
+	g.fix(at, 0, l)
+}
+
+func (g *gen) jmpIfPanic() {
+	g.jmpIfPanicTo(g.panicL)
+}
+
+func (g *gen) checkDestType(dst types.Type, v value, pos token.Pos) {
+	if dst == nil {
+		return
+	}
+	if g.c.isErrorType(dst) {
+		if v.typ == nil || g.c.isErrorType(v.typ) {
+			return
+		}
+		g.die(pos, "only errors.New(...) and nil can be assigned to error")
+	}
+	if _, ok := dst.Underlying().(*types.Interface); ok {
+		if v.typ == nil {
+			return
+		}
+		if _, iface := v.typ.Underlying().(*types.Interface); iface {
+			return
+		}
+		g.die(pos, "only interface values can be assigned to an interface")
+	}
 }
 
 func (g *gen) storeObject(obj types.Object, v value) {
+	g.checkDestType(obj.Type(), v, g.fd.Pos())
 	if gs, ok := g.c.globals[obj]; ok {
 		for j := 0; j < gs.size && j < v.slot.size; j++ {
 			g.load(slot{base: v.slot.base + j, size: 1}, 0)
@@ -1780,6 +1863,7 @@ func (g *gen) assignTo(lhs ast.Expr, v value) {
 			return
 		}
 		obj := g.c.objOf(x)
+		g.checkDestType(obj.Type(), v, x.Pos())
 		if gs, ok := g.c.globals[obj]; ok {
 			for j := 0; j < gs.size; j++ {
 				g.load(slot{base: v.slot.base + j, size: 1}, 0)
@@ -2575,6 +2659,20 @@ func (g *gen) evalCall(x *ast.CallExpr) value {
 			var vals []value
 			rsig := fn.Type().(*types.Signature)
 			if r := rsig.Recv(); r != nil {
+				if _, ok := r.Type().Underlying().(*types.Interface); ok {
+					if !g.c.isErrorType(r.Type()) {
+						g.die(x.Pos(), "interface method calls are only supported for error")
+					}
+					if len(x.Args) != 0 || rsig.Results().Len() != 1 {
+						g.die(x.Pos(), "only error.Error() is supported")
+					}
+					ev := g.evalExpr(sel.X)
+					s := g.alloc(1)
+					g.load(ev.slot, 0)
+					g.emit(opSUBI, 0, 1, 0, 0)
+					g.store(0, s)
+					return value{slot: s, typ: g.c.typeOf(x)}
+				}
 				rv, ok := g.methodReceiver(sel.X, s, r)
 				if !ok {
 					g.die(sel.X.Pos(), "method receiver is not addressable")
@@ -2589,6 +2687,20 @@ func (g *gen) evalCall(x *ast.CallExpr) value {
 		if fn, ok := g.c.info.Uses[sel.Sel].(*types.Func); ok {
 			if fn.Pkg() != nil && fn.Pkg().Path() == "fmt" {
 				return g.evalFmt(x, fn.Name())
+			}
+			if fn.Pkg() != nil && fn.Pkg().Path() == "errors" && fn.Name() == "New" {
+				if len(x.Args) != 1 {
+					g.die(x.Pos(), "errors.New takes one string")
+				}
+				v := g.evalExpr(x.Args[0])
+				if !g.isString(g.c.typeOf(x.Args[0])) {
+					g.die(x.Args[0].Pos(), "errors.New needs a string")
+				}
+				s := g.alloc(1)
+				g.load(v.slot, 0)
+				g.emit(opADDI, 0, 1, 0, 0)
+				g.store(0, s)
+				return value{slot: s, typ: g.c.typeOf(x)}
 			}
 			g.die(x.Pos(), "package function %s is not supported yet", fn.Name())
 		}
@@ -3127,6 +3239,30 @@ func (g *gen) evalBuiltin(x *ast.CallExpr, name string) value {
 		s := g.alloc(1)
 		g.store(0, s)
 		return value{slot: s, typ: pt}
+	case "panic":
+		if len(x.Args) != 1 {
+			g.die(x.Pos(), "panic takes one argument")
+		}
+		v := g.evalExpr(x.Args[0])
+		t := g.c.typeOf(x.Args[0])
+		tag := 1
+		if g.isString(t) {
+			tag = 2
+		} else if !g.isInt(t) {
+			g.die(x.Args[0].Pos(), "panic value must be an integer or string")
+		}
+		g.load(v.slot, 0)
+		g.emit(opPANICSET, 0, tag, 0, 0)
+		g.jmp(g.panicL)
+		return value{}
+	case "recover":
+		if len(x.Args) != 0 {
+			g.die(x.Pos(), "recover takes no arguments")
+		}
+		s := g.alloc(1)
+		g.emit(opRECOVER, 0, 0, 0, 0)
+		g.store(0, s)
+		return value{slot: s, typ: g.c.typeOf(x)}
 	default:
 		g.die(x.Pos(), "builtin %s is not supported", name)
 	}
@@ -3889,6 +4025,18 @@ func (g *gen) callWords(x *ast.CallExpr, fn *types.Func, vals []value) value {
 		g.die(x.Pos(), "unknown function %s", fn.Name())
 	}
 	sig := fn.Type().(*types.Signature)
+	var targets []types.Type
+	if recv := sig.Recv(); recv != nil {
+		targets = append(targets, recv.Type())
+	}
+	for i := 0; i < sig.Params().Len(); i++ {
+		targets = append(targets, sig.Params().At(i).Type())
+	}
+	for i, v := range vals {
+		if i < len(targets) {
+			g.checkDestType(targets[i], v, x.Pos())
+		}
+	}
 	resWords := 0
 	for i := 0; i < sig.Results().Len(); i++ {
 		resWords += g.words(sig.Results().At(i).Type(), x.Pos())
@@ -3926,6 +4074,7 @@ func (g *gen) callWords(x *ast.CallExpr, fn *types.Func, vals []value) value {
 		w++
 	}
 	g.emit(opCALL, id, 0, w, 0)
+	g.jmpIfPanic()
 	if resWords == 0 {
 		return value{}
 	}
@@ -3973,6 +4122,11 @@ func (g *gen) evalIndirectCall(x *ast.CallExpr, sig *types.Signature) value {
 		g.die(x.Fun.Pos(), "function value must be one word")
 	}
 	vals := g.callArgs(x, sig)
+	for i, v := range vals {
+		if i < sig.Params().Len() {
+			g.checkDestType(sig.Params().At(i).Type(), v, x.Pos())
+		}
+	}
 	return g.callIndirect(x, sig, callee.slot, vals)
 }
 
@@ -4020,6 +4174,7 @@ func (g *gen) callIndirect(x *ast.CallExpr, sig *types.Signature, callee slot, v
 	g.emit(opPANIC, 0, 0, 0, 0)
 	g.mark(okl)
 	g.emit(opCALLR, 15, 0, w, 0)
+	g.jmpIfPanic()
 	if resWords == 0 {
 		return value{}
 	}

@@ -214,7 +214,7 @@ static int L_bounds, L_pi, L_pin, L_picommon, L_par, L_capture, L_gc;
 static int L_scmp, L_slen, L_scpy, L_scat, L_atoi;
 static int L_join, L_slice, L_salloc, L_bcopy, L_pchar, L_functab;
 static int L_fmul, L_fdiv, L_fix, L_fixn0, L_fixn;
-static int rodata_msg, rodata_p10, rodata_empty;
+static int rodata_msg, rodata_p10, rodata_empty, rodata_panic;
 static int data_bss_size;
 
 static int func_label_for(int fid)
@@ -687,6 +687,50 @@ static void emit_insn(int fid, int pc)
         e_li(X_A7, 0);
         e_ecall();
         bind_label(ok);
+        break;
+    }
+    case R_PANICSET:
+        e_la(X_T0, data_panic);
+        e_sw(rreg(a), 0, X_T0);
+        e_li(X_T1, b);
+        e_sw(X_T1, 4, X_T0);
+        e_li(X_T1, 1);
+        e_sw(X_T1, 8, X_T0);
+        break;
+    case R_PANICJ:
+        e_la(X_T0, data_panic);
+        e_lw(X_T1, 8, X_T0);
+        cond_jump(0, X_T1, X_ZERO, pc_label_for(a));
+        break;
+    case R_RECOVER:
+        e_la(X_T0, data_panic);
+        e_lw(X_T1, 8, X_T0);
+        e_sw(X_ZERO, 8, X_T0);
+        e_mv(rreg(d), X_T1);
+        break;
+    case R_PANICEND: {
+        int num = new_label(), done = new_label();
+
+        e_la(X_A1, rodata_panic);
+        e_li(X_A0, 1);
+        e_li(X_A2, 7);
+        e_li(X_A7, 1);
+        e_ecall();
+        e_la(X_T0, data_panic);
+        e_lw(X_T1, 4, X_T0);
+        e_lw(X_A0, 0, X_T0);
+        e_li(X_T2, 2);
+        e_branch_to(1, X_T1, X_T2, num);
+        e_call(L_par);
+        e_j(done);
+        bind_label(num);
+        e_call(L_pin);
+        bind_label(done);
+        e_li(X_A0, 10);
+        e_call(L_pchar);
+        e_li(X_A0, 1);
+        e_li(X_A7, 0);
+        e_ecall();
         break;
     }
     case R_LOADL:
@@ -2057,6 +2101,9 @@ static void emit_rodata(void)
         e_bytes(&zero, 1);
     bind_label(rodata_empty);
     e_bytes(&zero, 1);
+    bind_label(rodata_panic);
+    e_bytes((const uint8_t *)"panic: ", 7);
+    e_bytes(&zero, 1);
     bind_label(data_strpool);
     if (strsize > 0)
         e_bytes(strpool, strsize);
@@ -2133,6 +2180,7 @@ void rcc_arch_init_labels(void)
     rodata_msg = new_label();
     rodata_p10 = new_label();
     rodata_empty = new_label();
+    rodata_panic = new_label();
     L_capture = new_label();
     L_gc = new_label();
 }

@@ -68,8 +68,8 @@ func main() {
 	}
 	for _, imp := range file.Imports {
 		path := strings.Trim(imp.Path.Value, "\"`")
-		if path != "fmt" {
-			fmt.Fprintf(os.Stderr, "gsc: import %q is not supported (only fmt)\n", path)
+		if path != "fmt" && path != "errors" {
+			fmt.Fprintf(os.Stderr, "gsc: import %q is not supported (only fmt and errors)\n", path)
 			os.Exit(1)
 		}
 	}
@@ -264,6 +264,10 @@ func (c *compiler) typeOf(e ast.Expr) types.Type {
 	return c.info.TypeOf(e)
 }
 
+func (c *compiler) isErrorType(t types.Type) bool {
+	return t != nil && types.Identical(t, types.Universe.Lookup("error").Type())
+}
+
 func (c *compiler) objOf(id *ast.Ident) types.Object {
 	if o := c.info.Defs[id]; o != nil {
 		return o
@@ -271,28 +275,44 @@ func (c *compiler) objOf(id *ast.Ident) types.Object {
 	return c.info.Uses[id]
 }
 
-// fmtImporter exposes a fake fmt package with only the calls gsc lowers.
+// fmtImporter exposes fake fmt/errors packages with only the calls gsc lowers.
 type fmtImporter struct {
-	pkg *types.Package
+	pkg    *types.Package
+	errPkg *types.Package
 }
 
 func (im *fmtImporter) Import(path string) (*types.Package, error) {
-	if path != "fmt" {
-		return nil, errors.New("import not supported: " + path)
+	switch path {
+	case "fmt":
+		if im.pkg != nil {
+			return im.pkg, nil
+		}
+		pkg := types.NewPackage("fmt", "fmt")
+		empty := types.NewInterfaceType(nil, nil)
+		empty.Complete()
+		args := types.NewTuple(types.NewVar(token.NoPos, pkg, "args",
+			types.NewSlice(empty)))
+		for _, name := range []string{"Print", "Println", "Printf"} {
+			sig := types.NewSignatureType(nil, nil, nil, args, nil, true)
+			pkg.Scope().Insert(types.NewFunc(token.NoPos, pkg, name, sig))
+		}
+		pkg.MarkComplete()
+		im.pkg = pkg
+		return pkg, nil
+	case "errors":
+		if im.errPkg != nil {
+			return im.errPkg, nil
+		}
+		pkg := types.NewPackage("errors", "errors")
+		errType := types.Universe.Lookup("error").Type()
+		args := types.NewTuple(types.NewVar(token.NoPos, pkg, "text",
+			types.Typ[types.String]))
+		res := types.NewTuple(types.NewVar(token.NoPos, pkg, "", errType))
+		sig := types.NewSignatureType(nil, nil, nil, args, res, false)
+		pkg.Scope().Insert(types.NewFunc(token.NoPos, pkg, "New", sig))
+		pkg.MarkComplete()
+		im.errPkg = pkg
+		return pkg, nil
 	}
-	if im.pkg != nil {
-		return im.pkg, nil
-	}
-	pkg := types.NewPackage("fmt", "fmt")
-	empty := types.NewInterfaceType(nil, nil)
-	empty.Complete()
-	args := types.NewTuple(types.NewVar(token.NoPos, pkg, "args",
-		types.NewSlice(empty)))
-	for _, name := range []string{"Print", "Println", "Printf"} {
-		sig := types.NewSignatureType(nil, nil, nil, args, nil, true)
-		pkg.Scope().Insert(types.NewFunc(token.NoPos, pkg, name, sig))
-	}
-	pkg.MarkComplete()
-	im.pkg = pkg
-	return pkg, nil
+	return nil, errors.New("import not supported: " + path)
 }

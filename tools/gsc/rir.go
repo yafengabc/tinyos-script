@@ -92,6 +92,10 @@ const (
 	opSTRSLICE
 	opPUTCHAR
 	opCALLR
+	opPANICSET
+	opPANICJ
+	opRECOVER
+	opPANICEND
 )
 
 type ins struct {

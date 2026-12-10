@@ -21,7 +21,8 @@ enum {
     /* RIR3: used only by gsc images.  RIR2 numbers stay put. */
     R_ALLOC, R_MEMCPY, R_MEMSET, R_PANIC,
     R_AND, R_OR, R_XOR, R_ANDNOT, R_SHL, R_SHR,
-    R_STRJOIN, R_STRSLICE, R_PUTCHAR, R_CALLR
+    R_STRJOIN, R_STRSLICE, R_PUTCHAR, R_CALLR,
+    R_PANICSET, R_PANICJ, R_RECOVER, R_PANICEND
 };
 
 enum {
@@ -78,6 +79,7 @@ static int gc_count;
 static int gc_failed;
 static int spill_limit = 16;    /* RIR2 window; RIR3 raises it */
 static int global_limit = 512;
+static int panic_flag, panic_tag, panic_val;
 
 #define AMAX 1024
 static uint8_t arena[AMAX];
@@ -665,6 +667,7 @@ int main(int argc, char **argv)
         memset(arena, 0, sizeof arena);
         if (arena_size > 0)
             memcpy(arena, arena_init, (size_t)arena_size);
+        panic_flag = 0;
         nframe = 0;
         regs = frames[0].r;
         spillp = frames[0].spill;
@@ -806,6 +809,27 @@ int main(int argc, char **argv)
                 pc = func_pc[id];
                 break;
             }
+            case R_PANICSET:
+                panic_flag = 1;
+                panic_tag = q.b;
+                panic_val = r[q.a];
+                break;
+            case R_PANICJ:
+                if (panic_flag)
+                    pc = q.a;
+                break;
+            case R_RECOVER:
+                r[q.d] = panic_flag;
+                panic_flag = 0;
+                break;
+            case R_PANICEND:
+                puts("panic: ");
+                if (panic_tag == 2)
+                    arena_print(panic_val);
+                else
+                    putint(panic_val);
+                putchar('\n');
+                return 1;
             case R_LOADL:
                 if ((unsigned)q.a >= (unsigned)spill_limit) { puts("spill load out of range\n"); return 1; }
                 r[q.d] = spillp[q.a];

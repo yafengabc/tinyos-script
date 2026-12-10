@@ -53,6 +53,14 @@ source.go --gsc--> RIR3 --rvm--> run
   receiver) are evaluated at the `defer` statement, and deferred calls run
   LIFO at every return and at fall-through.  Only one instance per call site
   is tracked, so `defer` inside a `for`/`range` loop is rejected.
+- `panic(v)` for integer or string values and `recover()`.  A panic runs the
+  deferred calls while unwinding; `recover()` in a deferred function returns
+  a non-nil token (usable in `== nil` checks) and stops the unwind.  The panic
+  value itself is not exposed.  An unrecovered panic prints `panic: <value>`
+  and terminates the program.
+- `error` as a built-in string error: `errors.New(s)`, `nil`, `err.Error()`,
+  and passing, returning or storing error values.  Only `errors.New` and
+  `nil` may be stored in an `error`; custom error types are rejected.
 - `import "fmt"` with `fmt.Print/Println/Printf`.  `Printf` supports
   `%d %x %X %c %s %v %t %%`, a `-`/`0` flag and a decimal width (for example
   `%08x`, `%-4d`, `%6s`).  `%x` prints the 32-bit two's complement, so a
@@ -76,9 +84,10 @@ rules as `fmt.Print`/`fmt.Println`.
 ## Not supported yet
 
 Map keys containing strings, promoted fields through pointer embedding,
-interfaces/error, closures and method values, goroutines, channels,
-`panic`/`recover`, type switches, floats, `int64` and imports other than
-`fmt` are not supported.  Pointer arithmetic is not
+general interfaces and type assertions, custom error types, closures and
+method values, goroutines, channels, type switches, floats, `int64` and
+imports other than `fmt`/`errors` are not supported.  Pointer arithmetic is
+not
 available; pointers only address variables, fields, slice elements and `new`
 cells.  The frontend rejects unsupported constructs with a source position
 instead of miscompiling.  A function may use at most 48 spill words (RIR3);
@@ -156,9 +165,11 @@ Generated RV32 native images (LZ4TOS, stored):
 | `mapkey` | 18 364 | 19 249 |
 | `rangeint` | 6 968 | 7 812 |
 | `fnval` | 15 148 | 16 044 |
+| `panic` | 7 688 | 8 595 |
+| `errors` | 7 348 | 8 213 |
 
-All forty were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello` etc.)
-and matched `rvm`.
+All forty-one were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+etc.) and matched `rvm`.
 
 ## Build and test
 
@@ -190,9 +201,9 @@ python tools/check_target_build.py --tos ../TinyOS
 
 | | RIR2 rvm | RIR3 rvm |
 |---|---:|---:|
-| `.text` | 5 152 | 8 046 |
+| `.text` | 5 152 | 8 188 |
 | `.rodata` | 664 | 824 |
-| `.bss` | 19 812 | 35 200 |
+| `.bss` | 19 812 | 35 212 |
 
 The extra BSS is `g[]` 2048 words (8 KiB), 32 frames × (16+48) words
 (8 KiB), the 1024-entry mark stack (4 KiB), the 1 KiB string arena and a few
@@ -203,7 +214,7 @@ a **64 KiB window** instead of 32 KiB.  C3/RP2350 have room; the RP2040's
 ## Next steps
 
 1. RIR3 in the two Thumb backends, then measure the 64K window on RP2040/M33.
-2. Interfaces/error and function values/closures; then `panic`/`recover`
-   if scripts need them.
+2. Closures, general interfaces with type assertions, and custom error
+   types; then widen the `error` formatting (`fmt.Errorf`, `%w`).
 3. Port `gsc` to C only if the on-board edit/compile workflow is required;
    the RIR/VM split means TinyOS already runs the output.
