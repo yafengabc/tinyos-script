@@ -16,7 +16,9 @@ source.go --gsc--> RIR3 --rvm--> run
   `_`, `x, err :=` redeclaring an existing name, and `++`/`--`.
 - `if`/`else`, all `for` forms, `range` over `[]int` and `string`, `switch`,
   `break`/`continue`.
-- `+ - * / %`, comparisons, `&&`/`||`, `!`, unary `-`.
+- `+ - * / %`, comparisons, `&&`/`||`, `!`, unary `-`, and the bitwise
+  operators `& | ^ &^ << >>` (including `^x`, variable shift counts and the
+  compound forms `&= |= ^= &^= <<= >>=`).
 - `[]T` for any supported element type (`int`, `string`, `byte`, structs,
   nested slices), with `make`, `append`, `copy`, indexing, `len`, `cap`,
   literals and `range`.
@@ -48,12 +50,12 @@ source.go --gsc--> RIR3 --rvm--> run
 
 Maps with non-string keys, interfaces/error, function values/closures,
 goroutines, channels, `defer`, `panic`/`recover`, type switches, floats,
-`int64`, bitwise operators, variable shifts, string concatenation, substring
-slicing (`s[lo:hi]`) and imports other than `fmt` are not supported.  Pointer
-arithmetic is not available; pointers only address variables, fields, slice
-elements and `new` cells.  The frontend rejects unsupported constructs with a
-source position instead of miscompiling.  A function may use at most 48 spill
-words (RIR3); very large bodies must be split into helper functions.
+`int64`, string concatenation, substring slicing (`s[lo:hi]`) and imports
+other than `fmt` are not supported.  Pointer arithmetic is not available;
+pointers only address variables, fields, slice elements and `new` cells.  The
+frontend rejects unsupported constructs with a source position instead of
+miscompiling.  A function may use at most 48 spill words (RIR3); very large
+bodies must be split into helper functions.
 
 `append` grows in place while capacity allows and allocates a new block when
 it does not.  `gsc` clears temporaries and registers between statements so the
@@ -106,8 +108,9 @@ Generated RV32 native images (LZ4TOS, stored):
 | `maprange` | 10 476 | 10 820 |
 | `mapok` | 8 360 | 8 699 |
 | `array` | 28 548 | 28 958 |
+| `bitops` | 7 032 | 7 354 |
 
-All twenty-six were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All twenty-seven were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test
@@ -140,7 +143,7 @@ python tools/check_target_build.py --tos ../TinyOS
 
 | | RIR2 rvm | RIR3 rvm |
 |---|---:|---:|
-| `.text` | 5 152 | 7 278 |
+| `.text` | 5 152 | 7 422 |
 | `.rodata` | 664 | 824 |
 | `.bss` | 19 812 | 34 176 |
 

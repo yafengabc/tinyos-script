@@ -6,7 +6,8 @@ instruction record, the function table and the string/arena sections, so
 
 `rcc` has two levels in this branch:
 
-- **RV32** accepts RIR3 and implements `ALLOC/MEMCPY/MEMSET/PANIC` with the
+- **RV32** accepts RIR3 and implements `ALLOC/MEMCPY/MEMSET/PANIC` plus the
+  RIR3 integer operators (`AND/OR/XOR/ANDNOT/SHL/SHR`) with the
   same conservative mark-sweep heap.  Its roots are the native stack from the
   current SP to the initial SP, `ARG`, and static globals; the stack already
   contains RIR spill slots and saved registers.  All `tests/gsc` cases,
@@ -57,6 +58,12 @@ ALLOC   size_reg -> dst_off
 MEMCPY  dst, src, len        ; word copies inside g[]
 MEMSET  dst, val, len
 PANIC   code_reg
+AND     a, b -> d            ; RIR3 integer operators used by gsc
+OR      a, b -> d
+XOR     a, b -> d
+ANDNOT  a, b -> d            ; a &^ b
+SHL     a, b -> d            ; defined for counts >= 32 (result 0)
+SHR     a, b -> d            ; arithmetic, counts >= 32 give the sign
 ```
 
 ## Roots and collection

@@ -19,7 +19,8 @@ enum {
     R_STRLEN, R_STRCMP, R_ATOI, R_PRINTSTR,
     R_NE, R_LE, R_GE, R_NATIVEC,
     /* RIR3: used only by gsc images.  RIR2 numbers stay put. */
-    R_ALLOC, R_MEMCPY, R_MEMSET, R_PANIC
+    R_ALLOC, R_MEMCPY, R_MEMSET, R_PANIC,
+    R_AND, R_OR, R_XOR, R_ANDNOT, R_SHL, R_SHR
 };
 
 enum {
@@ -849,6 +850,28 @@ int main(int argc, char **argv)
                 putint(r[q.a]);
                 putchar('\n');
                 return 1;
+            case R_AND: r[q.d] = r[q.a] & r[q.b]; break;
+            case R_OR: r[q.d] = r[q.a] | r[q.b]; break;
+            case R_XOR: r[q.d] = r[q.a] ^ r[q.b]; break;
+            case R_ANDNOT: r[q.d] = r[q.a] & ~r[q.b]; break;
+            case R_SHL: {
+                int sh = r[q.b];
+
+                if (sh < 0 || sh >= 32)
+                    r[q.d] = 0;
+                else
+                    r[q.d] = (int)((uint32_t)r[q.a] << sh);
+                break;
+            }
+            case R_SHR: {
+                int sh = r[q.b];
+
+                if (sh < 0 || sh >= 32)
+                    r[q.d] = r[q.a] < 0 ? -1 : 0;
+                else
+                    r[q.d] = r[q.a] >> sh;
+                break;
+            }
             case R_NATIVEC: {
                 int res = -1;
 #if defined(__riscv) || defined(__arm__)

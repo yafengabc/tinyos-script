@@ -82,6 +82,12 @@ const (
 	opMEMCPY
 	opMEMSET
 	opPANIC
+	opAND
+	opOR
+	opXOR
+	opANDNOT
+	opSHL
+	opSHR
 )
 
 type ins struct {

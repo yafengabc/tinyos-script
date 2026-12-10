@@ -80,6 +80,8 @@ static void e_slt(int rd, int rs1, int rs2) { e32(enc_r(0, rd, rs1, rs2, 2)); }
 static void e_sltu(int rd, int rs1, int rs2) { e32(enc_r(0, rd, rs1, rs2, 3)); }
 static void e_sltiu(int rd, int rs1, int32_t imm) { e32(enc_i(imm, rd, rs1, 3, 0x13)); }
 static void e_sll(int rd, int rs1, int rs2) { e32(enc_r(0, rd, rs1, rs2, 1)); }
+static void e_srl(int rd, int rs1, int rs2) { e32(enc_r(0, rd, rs1, rs2, 5)); }
+static void e_sra(int rd, int rs1, int rs2) { e32(enc_r(0x20, rd, rs1, rs2, 5)); }
 static void e_xor(int rd, int rs1, int rs2) { e32(enc_r(0, rd, rs1, rs2, 4)); }
 static void e_or(int rd, int rs1, int rs2) { e32(enc_r(0, rd, rs1, rs2, 6)); }
 static void e_and(int rd, int rs1, int rs2) { e32(enc_r(0, rd, rs1, rs2, 7)); }
@@ -868,6 +870,37 @@ static void emit_insn(int fid, int pc)
         e_li(X_A7, 0);
         e_ecall();
         break;
+    case R_AND: e_and(rreg(d), rreg(a), rreg(b)); break;
+    case R_OR: e_or(rreg(d), rreg(a), rreg(b)); break;
+    case R_XOR: e_xor(rreg(d), rreg(a), rreg(b)); break;
+    case R_ANDNOT:
+        e_xori(X_T3, rreg(b), -1);
+        e_and(rreg(d), rreg(a), X_T3);
+        break;
+    case R_SHL: {
+        int big = new_label(), done = new_label();
+
+        e_li(X_T3, 32);
+        e_branch_to(7, rreg(b), X_T3, big);   /* count >= 32 (unsigned) */
+        e_sll(rreg(d), rreg(a), rreg(b));
+        e_j(done);
+        bind_label(big);
+        e_li(rreg(d), 0);
+        bind_label(done);
+        break;
+    }
+    case R_SHR: {
+        int big = new_label(), done = new_label();
+
+        e_li(X_T3, 32);
+        e_branch_to(7, rreg(b), X_T3, big);
+        e_sra(rreg(d), rreg(a), rreg(b));
+        e_j(done);
+        bind_label(big);
+        e_srai(rreg(d), rreg(a), 31);         /* all sign bits */
+        bind_label(done);
+        break;
+    }
     case R_NATIVEC:
         emit_native_argbuf(a, b);
         break;

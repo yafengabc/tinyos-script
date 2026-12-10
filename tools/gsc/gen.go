@@ -647,6 +647,18 @@ func (g *gen) compileAssign(st *ast.AssignStmt) {
 			op = opDIV
 		case token.REM_ASSIGN:
 			op = opMOD
+		case token.AND_ASSIGN:
+			op = opAND
+		case token.OR_ASSIGN:
+			op = opOR
+		case token.XOR_ASSIGN:
+			op = opXOR
+		case token.AND_NOT_ASSIGN:
+			op = opANDNOT
+		case token.SHL_ASSIGN:
+			op = opSHL
+		case token.SHR_ASSIGN:
+			op = opSHR
 		default:
 			g.die(st.Pos(), "unsupported assignment %s", st.Tok)
 		}
@@ -1862,6 +1874,11 @@ func (g *gen) evalUnary(x *ast.UnaryExpr) value {
 		g.store(0, s)
 	case token.ADD:
 		return v
+	case token.XOR:
+		g.load(v.slot, 0)
+		g.emit(opCONST, -1, 0, 0, 1)
+		g.emit(opXOR, 0, 1, 0, 0)
+		g.store(0, s)
 	default:
 		g.die(x.Pos(), "unsupported unary %s", x.Op)
 	}
@@ -1905,28 +1922,23 @@ func (g *gen) evalBinary(x *ast.BinaryExpr) value {
 	case token.GEQ:
 		op = opGE
 	case token.AND:
-		op = opADD // only used for ints? reject below
+		op = opAND
 	case token.OR:
-		op = opADD
+		op = opOR
 	case token.XOR:
-		op = opADD
+		op = opXOR
+	case token.AND_NOT:
+		op = opANDNOT
 	case token.SHL:
-		op = opSHLI
+		op = opSHL
 	case token.SHR:
-		op = opSHRI
+		op = opSHR
 	default:
 		g.die(x.Pos(), "unsupported binary operator %s", x.Op)
-	}
-	if x.Op == token.AND || x.Op == token.OR || x.Op == token.XOR {
-		g.die(x.Pos(), "bitwise operators are not implemented yet")
 	}
 	s := g.alloc(1)
 	g.load(a.slot, 0)
 	g.load(b.slot, 1)
-	if op == opSHLI || op == opSHRI {
-		// SHLI/SHRI take the shift count as an immediate, not a register.
-		g.die(x.Pos(), "variable shifts are not implemented yet")
-	}
 	g.emit(op, 0, 1, 0, 0)
 	g.store(0, s)
 	return value{slot: s, typ: g.c.typeOf(x)}
