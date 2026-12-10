@@ -83,17 +83,18 @@ rules as `fmt.Print`/`fmt.Println`.
   values, deferred calls through a value, and immediate calls such as
   `pick(0)(1, 2)`.  Function values are two words `{code, env}`; every call
   carries a hidden environment word (0 for top-level functions).  Closures
-  capture variables by reference from the enclosing function.  Nested
-  function literals and capturing `for`/`range` loop variables are rejected,
-  as are method values (`x.M`) and builtins as values.  Calling a nil
-  function panics with code 9.
+  capture variables by reference from the enclosing function; captured
+  `for`/`range` loop variables get Go 1.22 per-iteration semantics.  Nested
+  function literals are rejected, as are method values (`x.M`) and builtins
+  as values.  Calling a nil function panics with code 9.
 
 ## Not supported yet
 
 Map keys containing strings, promoted fields through pointer embedding,
-general interfaces and type assertions, value-receiver error types, method
-values, goroutines, channels, type switches, floats, `int64` and imports
-other than `fmt`/`errors` are not supported.  Pointer arithmetic is not
+general interfaces and type assertions, value-receiver error types, nested
+function literals, method values, goroutines, channels, type switches,
+floats, `int64` and imports other than `fmt`/`errors` are not supported.
+Pointer arithmetic is not
 available; pointers only address variables, fields, slice elements and `new`
 cells.  The frontend rejects unsupported constructs with a source position
 instead of miscompiling.  A function may use at most 48 spill words (RIR3);
@@ -155,6 +156,7 @@ Generated RV32 native images (LZ4TOS, stored):
 | `globalgc` | 7 588 | 8 438 |
 | `hello` | 4 592 | 5 427 |
 | `lang` | 6 464 | 7 310 |
+| `loopcapture` | 27 772 | 28 693 |
 | `map` | 13 076 | 13 976 |
 | `mapint` | 15 712 | 16 586 |
 | `mapk` | 6 348 | 7 185 |
@@ -176,7 +178,7 @@ Generated RV32 native images (LZ4TOS, stored):
 | `switch` | 7 948 | 8 796 |
 | `variadic` | 17 984 | 18 883 |
 
-All forty-four were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All forty-five were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test

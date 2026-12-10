@@ -1198,6 +1198,54 @@ func (g *gen) compileIf(st *ast.IfStmt) {
 	g.mark(doneL)
 }
 
+func (g *gen) freshCell(obj types.Object, typ types.Type, copyOld bool) {
+	n := g.words(typ, g.fd.Pos())
+	if n < 1 {
+		n = 1
+	}
+	cell := g.alloc(1)
+	g.emit(opCONST, n, 0, 0, 0)
+	g.emit(opALLOC, 0, 0, 0, 0)
+	okl := g.label()
+	g.jneImm(0, 0, okl)
+	g.emit(opCONST, 6, 0, 0, 0)
+	g.emit(opPANIC, 0, 0, 0, 0)
+	g.mark(okl)
+	g.store(0, cell)
+	if copyOld {
+		old := g.vars[obj]
+		for j := 0; j < n; j++ {
+			g.load(old, 1)
+			if j != 0 {
+				g.emit(opADDI, 1, j, 0, 1)
+			}
+			g.emit(opLOADA, 0, 1, g.gsize(), 2)
+			g.load(cell, 3)
+			if j != 0 {
+				g.emit(opADDI, 3, j, 0, 3)
+			}
+			g.emit(opSTOREA, 0, 3, 2, g.gsize())
+		}
+	}
+	g.load(cell, 0)
+	g.store(0, g.vars[obj])
+}
+
+func (g *gen) rangeFresh(st *ast.RangeStmt, e ast.Expr, typ types.Type) {
+	if st.Tok != token.DEFINE || e == nil {
+		return
+	}
+	id, ok := e.(*ast.Ident)
+	if !ok || id.Name == "_" {
+		return
+	}
+	obj := g.c.info.Defs[id]
+	if obj == nil || !g.c.captured[obj] {
+		return
+	}
+	g.freshCell(obj, typ, false)
+}
+
 func (g *gen) compileFor(st *ast.ForStmt) {
 	if st.Init != nil {
 		g.compileStmt(st.Init)
@@ -1215,6 +1263,18 @@ func (g *gen) compileFor(st *ast.ForStmt) {
 	}
 	g.compileStmt(st.Body)
 	g.mark(postL)
+	if as, ok := st.Init.(*ast.AssignStmt); ok && as.Tok == token.DEFINE {
+		for _, l := range as.Lhs {
+			id, ok := l.(*ast.Ident)
+			if !ok || id.Name == "_" {
+				continue
+			}
+			obj := g.c.info.Defs[id]
+			if obj != nil && g.c.captured[obj] {
+				g.freshCell(obj, obj.Type(), true)
+			}
+		}
+	}
 	if st.Post != nil {
 		g.compileStmt(st.Post)
 	}
@@ -1349,6 +1409,7 @@ func (g *gen) compileRange(st *ast.RangeStmt) {
 	g.load(lenSlot, 1)
 	g.jge(0, 1, done)
 
+	g.rangeFresh(st, st.Key, types.Typ[types.Int])
 	g.parseRangeTarget(st, st.Key, value{slot: idx, typ: types.Typ[types.Int]})
 	if st.Value != nil {
 		dst := g.alloc(ew)
@@ -1381,6 +1442,7 @@ func (g *gen) compileRange(st *ast.RangeStmt) {
 		} else if !isString {
 			vt = g.c.typeOf(st.X).Underlying().(*types.Slice).Elem()
 		}
+		g.rangeFresh(st, st.Value, vt)
 		g.parseRangeTarget(st, st.Value, value{slot: dst, typ: vt})
 	}
 	g.compileStmt(st.Body)
@@ -1445,6 +1507,7 @@ func (g *gen) compileMapRange(st *ast.RangeStmt, x value, kw, vw, ew int, idx sl
 		g.emit(opLOADA, 0, 5, g.gsize(), 6)
 		g.store(6, slot{base: keyDst.base + j, size: 1})
 	}
+	g.rangeFresh(st, st.Key, m.Key())
 	g.parseRangeTarget(st, st.Key, value{slot: keyDst, typ: m.Key()})
 
 	if st.Value != nil {
@@ -1454,6 +1517,7 @@ func (g *gen) compileMapRange(st *ast.RangeStmt, x value, kw, vw, ew int, idx sl
 			g.emit(opLOADA, 0, 5, g.gsize(), 6)
 			g.store(6, slot{base: dst.base + j, size: 1})
 		}
+		g.rangeFresh(st, st.Value, m.Elem())
 		g.parseRangeTarget(st, st.Value, value{slot: dst, typ: m.Elem()})
 	}
 	g.compileStmt(st.Body)
@@ -1490,6 +1554,7 @@ func (g *gen) compileIntRange(st *ast.RangeStmt, x value, idx slot, t types.Type
 	g.load(idx, 0)
 	g.load(limit, 1)
 	g.jge(0, 1, done)
+	g.rangeFresh(st, st.Key, t)
 	g.parseRangeTarget(st, st.Key, value{slot: idx, typ: t})
 	g.compileStmt(st.Body)
 	g.mark(post)

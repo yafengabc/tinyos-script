@@ -36,7 +36,6 @@ type compiler struct {
 	litCaptures map[*ast.FuncLit][]types.Object
 	sigOf       map[*ast.FuncDecl]*types.Signature
 	captured    map[types.Object]bool
-	loopVars    map[types.Object]bool
 
 	globals     map[types.Object]slot
 	globalWords int
@@ -169,37 +168,11 @@ func main() {
 	c.litCaptures = make(map[*ast.FuncLit][]types.Object)
 	c.sigOf = make(map[*ast.FuncDecl]*types.Signature)
 	c.captured = make(map[types.Object]bool)
-	c.loopVars = make(map[types.Object]bool)
 	named := len(c.funcs)
 	for _, fd := range c.funcs[:named] {
 		if fd.Body == nil {
 			continue
 		}
-		ast.Inspect(fd.Body, func(n ast.Node) bool {
-			switch s := n.(type) {
-			case *ast.ForStmt:
-				if as, ok := s.Init.(*ast.AssignStmt); ok && as.Tok == token.DEFINE {
-					for _, l := range as.Lhs {
-						if id, ok := l.(*ast.Ident); ok {
-							if o := c.info.Defs[id]; o != nil {
-								c.loopVars[o] = true
-							}
-						}
-					}
-				}
-			case *ast.RangeStmt:
-				if s.Tok == token.DEFINE {
-					for _, e := range []ast.Expr{s.Key, s.Value} {
-						if id, ok := e.(*ast.Ident); ok {
-							if o := c.info.Defs[id]; o != nil {
-								c.loopVars[o] = true
-							}
-						}
-					}
-				}
-			}
-			return true
-		})
 		ast.Inspect(fd.Body, func(n ast.Node) bool {
 			lit, ok := n.(*ast.FuncLit)
 			if !ok {
@@ -221,9 +194,6 @@ func main() {
 			caps := c.freeVars(lit)
 			c.litCaptures[lit] = caps
 			for _, o := range caps {
-				if c.loopVars[o] {
-					c.die(lit.Pos(), "closures over loop variables are not supported")
-				}
 				c.captured[o] = true
 			}
 			return false
