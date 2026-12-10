@@ -352,6 +352,7 @@ func (g *gen) compile() {
 			if v.multi != nil {
 				g.die(gi.expr.Pos(), "multi-value global initializer is not supported")
 			}
+			v = g.convertFor(gi.obj.Type(), v, gi.expr.Pos())
 			gs, ok := g.c.globals[gi.obj]
 			if !ok {
 				g.die(gi.expr.Pos(), "internal: no global slot")
@@ -883,7 +884,7 @@ func (g *gen) compileStmt(s ast.Stmt) {
 			off := 0
 			for i, v := range vals {
 				if i < g.sig.Results().Len() {
-					g.checkDestType(g.sig.Results().At(i).Type(), v, st.Pos())
+					v = g.convertFor(g.sig.Results().At(i).Type(), v, st.Pos())
 				}
 				if v.multi != nil {
 					g.die(st.Pos(), "nested multi-value return is not supported")
@@ -915,7 +916,7 @@ func (g *gen) compileStmt(s ast.Stmt) {
 			if v.slot.size != 1 {
 				g.die(st.Pos(), "only single-word returns are supported")
 			}
-			g.checkDestType(g.sig.Results().At(0).Type(), v, st.Pos())
+			v = g.convertFor(g.sig.Results().At(0).Type(), v, st.Pos())
 			g.emitDefers()
 			g.load(v.slot, 0)
 		} else {
@@ -1808,29 +1809,72 @@ func (g *gen) jmpIfPanic() {
 	g.jmpIfPanicTo(g.panicL)
 }
 
-func (g *gen) checkDestType(dst types.Type, v value, pos token.Pos) {
+func (g *gen) convertFor(dst types.Type, v value, pos token.Pos) value {
 	if dst == nil {
-		return
+		return v
 	}
 	if g.c.isErrorType(dst) {
 		if v.typ == nil || g.c.isErrorType(v.typ) {
-			return
+			return v
 		}
-		g.die(pos, "only errors.New(...) and nil can be assigned to error")
+		if g.isPointerType(v.typ) {
+			ms := types.NewMethodSet(v.typ)
+			sel := ms.Lookup(nil, "Error")
+			if sel == nil || len(sel.Index()) != 1 {
+				g.die(pos, "only *T with a direct Error method can be assigned to error")
+			}
+			fn, ok := sel.Obj().(*types.Func)
+			if !ok {
+				g.die(pos, "only *T with a direct Error method can be assigned to error")
+			}
+			sig := fn.Type().(*types.Signature)
+			if sig.Recv() == nil || !g.isPointerType(sig.Recv().Type()) ||
+				sig.Params().Len() != 0 || sig.Results().Len() != 1 ||
+				!g.isString(sig.Results().At(0).Type()) {
+				g.die(pos, "Error must be func() string with a pointer receiver")
+			}
+			id, ok := g.c.fid[fn]
+			if !ok {
+				g.die(pos, "error method is not compiled by gsc")
+			}
+			box := g.alloc(1)
+			g.emit(opCONST, 3, 0, 0, 0)
+			g.emit(opALLOC, 0, 0, 0, 0)
+			okl := g.label()
+			g.jneImm(0, 0, okl)
+			g.emit(opCONST, 3, 0, 0, 0)
+			g.emit(opPANIC, 0, 0, 0, 0)
+			g.mark(okl)
+			g.store(0, box)
+			g.load(box, 1)
+			g.emit(opCONST, 1, 0, 0, 2)
+			g.emit(opSTOREA, 0, 1, 2, g.gsize())
+			g.load(box, 1)
+			g.emit(opADDI, 1, 1, 0, 1)
+			g.emit(opCONST, int(id+1), 0, 0, 2)
+			g.emit(opSTOREA, 0, 1, 2, g.gsize())
+			g.load(box, 1)
+			g.emit(opADDI, 1, 2, 0, 1)
+			g.load(v.slot, 2)
+			g.emit(opSTOREA, 0, 1, 2, g.gsize())
+			return value{slot: box, typ: dst}
+		}
+		g.die(pos, "only *T with an Error method, errors.New and nil can be assigned to error")
 	}
 	if _, ok := dst.Underlying().(*types.Interface); ok {
 		if v.typ == nil {
-			return
+			return v
 		}
 		if _, iface := v.typ.Underlying().(*types.Interface); iface {
-			return
+			return v
 		}
 		g.die(pos, "only interface values can be assigned to an interface")
 	}
+	return v
 }
 
 func (g *gen) storeObject(obj types.Object, v value) {
-	g.checkDestType(obj.Type(), v, g.fd.Pos())
+	v = g.convertFor(obj.Type(), v, g.fd.Pos())
 	if gs, ok := g.c.globals[obj]; ok {
 		for j := 0; j < gs.size && j < v.slot.size; j++ {
 			g.load(slot{base: v.slot.base + j, size: 1}, 0)
@@ -1863,7 +1907,7 @@ func (g *gen) assignTo(lhs ast.Expr, v value) {
 			return
 		}
 		obj := g.c.objOf(x)
-		g.checkDestType(obj.Type(), v, x.Pos())
+		v = g.convertFor(obj.Type(), v, x.Pos())
 		if gs, ok := g.c.globals[obj]; ok {
 			for j := 0; j < gs.size; j++ {
 				g.load(slot{base: v.slot.base + j, size: 1}, 0)
@@ -1889,8 +1933,16 @@ func (g *gen) assignTo(lhs ast.Expr, v value) {
 		g.copyVal(dst, v)
 	case *ast.IndexExpr:
 		if _, _, _, ok := g.mapInfo(g.c.typeOf(x.X), x.Pos()); ok {
+			m := g.c.typeOf(x.X).Underlying().(*types.Map)
+			v = g.convertFor(m.Elem(), v, x.Pos())
 			g.evalMapSet(x, v)
 			break
+		}
+		switch u := g.c.typeOf(x.X).Underlying().(type) {
+		case *types.Slice:
+			v = g.convertFor(u.Elem(), v, x.Pos())
+		case *types.Array:
+			v = g.convertFor(u.Elem(), v, x.Pos())
 		}
 		addr, ew := g.indexAddr(x)
 		if v.slot.size != ew {
@@ -1905,6 +1957,9 @@ func (g *gen) assignTo(lhs ast.Expr, v value) {
 			g.emit(opSTOREA, 0, 1, 0, g.gsize())
 		}
 	case *ast.StarExpr:
+		if pt, ok := g.c.typeOf(x.X).Underlying().(*types.Pointer); ok {
+			v = g.convertFor(pt.Elem(), v, x.Pos())
+		}
 		p := g.evalExpr(x.X)
 		for j := 0; j < v.slot.size; j++ {
 			g.load(p.slot, 0)
@@ -1925,6 +1980,7 @@ func (g *gen) assignTo(lhs ast.Expr, v value) {
 			g.die(x.Pos(), "bad struct field assignment")
 		}
 		n := g.words(ft, x.Pos())
+		v = g.convertFor(ft, v, x.Pos())
 		if n != v.slot.size {
 			g.die(x.Pos(), "field value size mismatch")
 		}
@@ -2667,11 +2723,45 @@ func (g *gen) evalCall(x *ast.CallExpr) value {
 						g.die(x.Pos(), "only error.Error() is supported")
 					}
 					ev := g.evalExpr(sel.X)
-					s := g.alloc(1)
+					res := g.alloc(1)
+					nilL := g.label()
+					strL := g.label()
+					done := g.label()
 					g.load(ev.slot, 0)
-					g.emit(opSUBI, 0, 1, 0, 0)
-					g.store(0, s)
-					return value{slot: s, typ: g.c.typeOf(x)}
+					g.jz(0, nilL)
+					g.load(ev.slot, 1)
+					g.emit(opLOADA, 0, 1, g.gsize(), 2)
+					g.jz(2, strL)
+					g.load(ev.slot, 1)
+					g.emit(opADDI, 1, 1, 0, 1)
+					g.emit(opLOADA, 0, 1, g.gsize(), 3)
+					g.load(ev.slot, 1)
+					g.emit(opADDI, 1, 2, 0, 1)
+					g.emit(opLOADA, 0, 1, g.gsize(), 4)
+					g.emit(opMOV, 4, 0, 0, 0)
+					g.emit(opARG, 0, 0, 0, 0)
+					g.emit(opMOV, 3, 0, 0, 15)
+					okl := g.label()
+					g.jneImm(15, 0, okl)
+					g.emit(opCONST, 9, 0, 0, 0)
+					g.emit(opPANIC, 0, 0, 0, 0)
+					g.mark(okl)
+					g.emit(opCALLR, 15, 0, 1, 0)
+					g.jmpIfPanic()
+					g.store(0, res)
+					g.jmp(done)
+					g.mark(strL)
+					g.load(ev.slot, 1)
+					g.emit(opADDI, 1, 1, 0, 1)
+					g.emit(opLOADA, 0, 1, g.gsize(), 2)
+					g.emit(opSUBI, 2, 1, 0, 2)
+					g.store(2, res)
+					g.jmp(done)
+					g.mark(nilL)
+					g.emit(opCONST, -1, 0, 0, 0)
+					g.store(0, res)
+					g.mark(done)
+					return value{slot: res, typ: g.c.typeOf(x)}
 				}
 				rv, ok := g.methodReceiver(sel.X, s, r)
 				if !ok {
@@ -2696,11 +2786,21 @@ func (g *gen) evalCall(x *ast.CallExpr) value {
 				if !g.isString(g.c.typeOf(x.Args[0])) {
 					g.die(x.Args[0].Pos(), "errors.New needs a string")
 				}
-				s := g.alloc(1)
-				g.load(v.slot, 0)
-				g.emit(opADDI, 0, 1, 0, 0)
-				g.store(0, s)
-				return value{slot: s, typ: g.c.typeOf(x)}
+				box := g.alloc(1)
+				g.emit(opCONST, 3, 0, 0, 0)
+				g.emit(opALLOC, 0, 0, 0, 0)
+				okl := g.label()
+				g.jneImm(0, 0, okl)
+				g.emit(opCONST, 3, 0, 0, 0)
+				g.emit(opPANIC, 0, 0, 0, 0)
+				g.mark(okl)
+				g.store(0, box)
+				g.load(box, 1)
+				g.emit(opADDI, 1, 1, 0, 1)
+				g.load(v.slot, 2)
+				g.emit(opADDI, 2, 1, 0, 2)
+				g.emit(opSTOREA, 0, 1, 2, g.gsize())
+				return value{slot: box, typ: g.c.typeOf(x)}
 			}
 			g.die(x.Pos(), "package function %s is not supported yet", fn.Name())
 		}
@@ -3553,6 +3653,7 @@ func (g *gen) evalMapLit(x *ast.CompositeLit, kw, vw, ew int) value {
 		kv := e.(*ast.KeyValueExpr)
 		kvKey := g.evalExpr(kv.Key)
 		kvVal := g.evalExpr(kv.Value)
+		kvVal = g.convertFor(g.c.typeOf(x).Underlying().(*types.Map).Elem(), kvVal, kv.Value.Pos())
 		g.load(ptr, 0)
 		off := 2 + i*ew
 		if off != 0 {
@@ -3780,6 +3881,7 @@ func (g *gen) evalAppend(x *ast.CallExpr) value {
 			g.die(arg.Pos(), "append element type mismatch")
 		}
 		e := g.evalExpr(arg)
+		e = g.convertFor(elem, e, arg.Pos())
 		if e.slot.size != ew {
 			g.die(arg.Pos(), "append element size mismatch")
 		}
@@ -3860,6 +3962,7 @@ func (g *gen) evalArrayLit(x *ast.CompositeLit, arr *types.Array) value {
 			g.die(val.Pos(), "array literal index out of range")
 		}
 		v := g.evalExpr(val)
+		v = g.convertFor(arr.Elem(), v, val.Pos())
 		g.copyVal(slot{base: res.base + idx*ew, size: ew}, v)
 		next = idx + 1
 	}
@@ -3889,6 +3992,7 @@ func (g *gen) evalStructLit(x *ast.CompositeLit, st *types.Struct) value {
 				g.die(kv.Pos(), "field %s is not in this struct", id.Name)
 			}
 			v := g.evalExpr(kv.Value)
+			v = g.convertFor(f.Type(), v, kv.Value.Pos())
 			g.copyVal(slot{base: res.base + fs.off, size: fs.size}, v)
 		}
 		return value{slot: res, typ: g.c.typeOf(x)}
@@ -3899,6 +4003,7 @@ func (g *gen) evalStructLit(x *ast.CompositeLit, st *types.Struct) value {
 	for i, e := range x.Elts {
 		fs := lay.fields[lay.order[i]]
 		v := g.evalExpr(e)
+		v = g.convertFor(lay.order[i].Type(), v, e.Pos())
 		g.copyVal(slot{base: res.base + fs.off, size: fs.size}, v)
 	}
 	return value{slot: res, typ: g.c.typeOf(x)}
@@ -3910,6 +4015,7 @@ func (g *gen) evalSliceLit(x *ast.CompositeLit) value {
 	if !ok {
 		g.die(x.Pos(), "only slice literals are supported")
 	}
+	elem := t.Underlying().(*types.Slice).Elem()
 	n := len(x.Elts)
 	g.emit(opCONST, n, 0, 0, 0)
 	if ew != 1 {
@@ -3929,6 +4035,7 @@ func (g *gen) evalSliceLit(x *ast.CompositeLit) value {
 	g.store(1, slot{base: res.base + 2, size: 1})
 	for i, elt := range x.Elts {
 		v := g.evalExpr(elt)
+		v = g.convertFor(elem, v, elt.Pos())
 		for j := 0; j < ew; j++ {
 			g.load(slot{base: res.base, size: 1}, 0)
 			off := i*ew + j
@@ -3969,6 +4076,7 @@ func (g *gen) makeVariadicSlice(st types.Type, args []ast.Expr) value {
 	g.store(0, data)
 	for i, a := range args {
 		v := g.evalExpr(a)
+		v = g.convertFor(elem, v, a.Pos())
 		if v.slot.size != ew {
 			g.die(a.Pos(), "variadic argument size mismatch")
 		}
@@ -4034,7 +4142,7 @@ func (g *gen) callWords(x *ast.CallExpr, fn *types.Func, vals []value) value {
 	}
 	for i, v := range vals {
 		if i < len(targets) {
-			g.checkDestType(targets[i], v, x.Pos())
+			vals[i] = g.convertFor(targets[i], v, x.Pos())
 		}
 	}
 	resWords := 0
@@ -4124,7 +4232,7 @@ func (g *gen) evalIndirectCall(x *ast.CallExpr, sig *types.Signature) value {
 	vals := g.callArgs(x, sig)
 	for i, v := range vals {
 		if i < sig.Params().Len() {
-			g.checkDestType(sig.Params().At(i).Type(), v, x.Pos())
+			vals[i] = g.convertFor(sig.Params().At(i).Type(), v, x.Pos())
 		}
 	}
 	return g.callIndirect(x, sig, callee.slot, vals)
