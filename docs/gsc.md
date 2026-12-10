@@ -62,8 +62,17 @@ source.go --gsc--> RIR3 --rvm--> run
   and passing, returning or storing error values.  A pointer type `*T` with a
   direct `Error() string` method (pointer receiver) can also be assigned to
   `error`; gsc boxes it and `Error()` dispatches through the method.  Value
-  receivers, promoted `Error` methods, general interfaces and type assertions
-  are rejected.
+  receivers and promoted `Error` methods are rejected, as is converting an
+  error to another interface.
+- User interfaces and `any`.  A concrete value assigned to a non-empty
+  interface is boxed as two words `{descriptor, data}`; the descriptor holds a
+  type id and one adapter per interface method.  Method calls dispatch through
+  those adapters for both value and pointer receivers (including the implicit
+  dereference when a pointer's method set contains a value method).
+  Interface-to-interface assignment works when the destination's methods are
+  all exposed by the source.  Type assertions to concrete types and to `any`
+  support the comma-ok form; a failed single-value assertion panics with code
+  10.  Interface values can be compared to `nil`.
 - `import "fmt"` with `fmt.Print/Println/Printf`.  `Printf` supports
   `%d %x %X %c %s %v %t %%`, a `-`/`0` flag and a decimal width (for example
   `%08x`, `%-4d`, `%6s`).  `%x` prints the 32-bit two's complement, so a
@@ -93,9 +102,11 @@ rules as `fmt.Print`/`fmt.Println`.
 ## Not supported yet
 
 Map keys containing strings, promoted fields through pointer embedding,
-general interfaces and type assertions, value-receiver error types, method
-expressions, goroutines, channels, type switches, floats, `int64` and
-imports other than `fmt`/`errors` are not supported.  Pointer arithmetic is not
+value-receiver error types, promoted methods in interface values, interface
+method values, non-nil interface equality, assertions to non-empty
+interfaces, type switches, printing interface values, method expressions,
+goroutines, channels, floats, `int64` and imports other than `fmt`/`errors`
+are not supported.  Pointer arithmetic is not
 available; pointers only address variables, fields, slice elements and `new`
 cells.  The frontend rejects unsupported constructs with a source position
 instead of miscompiling.  A function may use at most 48 spill words (RIR3);
@@ -156,6 +167,7 @@ Generated RV32 native images (LZ4TOS, stored):
 | `global` | 5 492 | 6 342 |
 | `globalgc` | 7 588 | 8 438 |
 | `hello` | 4 592 | 5 427 |
+| `iface` | 37 012 | 38 086 |
 | `lang` | 6 464 | 7 310 |
 | `loopcapture` | 27 772 | 28 693 |
 | `map` | 13 076 | 13 976 |
@@ -170,7 +182,7 @@ Generated RV32 native images (LZ4TOS, stored):
 | `multi` | 10 460 | 11 314 |
 | `named` | 14 428 | 15 297 |
 | `nested` | 20 020 | 20 919 |
-| `panic` | 7 916 | 8 820 |
+| `panic` | 7 904 | 8 804 |
 | `ptr` | 13 356 | 14 221 |
 | `range` | 6 992 | 7 832 |
 | `rangeint` | 7 104 | 7 940 |
@@ -181,7 +193,7 @@ Generated RV32 native images (LZ4TOS, stored):
 | `switch` | 7 948 | 8 796 |
 | `variadic` | 17 984 | 18 883 |
 
-All forty-seven were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All forty-eight were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test
@@ -227,6 +239,6 @@ a **64 KiB window** instead of 32 KiB.  C3/RP2350 have room; the RP2040's
 ## Next steps
 
 1. RIR3 in the two Thumb backends, then measure the 64K window on RP2040/M33.
-2. Closures, general interfaces with type assertions, and `fmt.Errorf` / `%w`.
+2. Type switches and `fmt.Errorf` / `%w`.
 3. Port `gsc` to C only if the on-board edit/compile workflow is required;
    the RIR/VM split means TinyOS already runs the output.

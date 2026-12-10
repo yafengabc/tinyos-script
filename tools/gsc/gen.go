@@ -151,7 +151,7 @@ func (g *gen) patch() {
 // receiver), followed by the return buffer and the hidden environment word.
 // The environment points at the bound receiver, which the adapter reloads and
 // passes to the real method as its first argument.
-func (g *gen) compileMethodWrapper(fn *types.Func) {
+func (g *gen) compileMethodWrapper(fn *types.Func, deref bool) {
 	sig := fn.Type().(*types.Signature)
 	recv := sig.Recv()
 	if recv == nil {
@@ -172,6 +172,11 @@ func (g *gen) compileMethodWrapper(fn *types.Func) {
 	g.localTop = 0
 	recvBase := g.localTop
 	g.localTop += rn
+	ptrSlot := slot{}
+	if deref {
+		ptrSlot = slot{base: g.localTop, size: 1}
+		g.localTop++
+	}
 	paramBase := g.localTop
 	g.localTop += pw
 	retSlot := slot{}
@@ -201,10 +206,21 @@ func (g *gen) compileMethodWrapper(fn *types.Func) {
 
 	// Pull the bound receiver out of the environment before touching any
 	// argument registers.
-	for j := 0; j < rn; j++ {
+	if deref {
 		g.load(envSlot, 0)
-		g.emit(opLOADA, j, 0, g.gsize(), 1)
-		g.store(1, slot{base: recvBase + j, size: 1})
+		g.emit(opLOADA, 0, 0, g.gsize(), 1)
+		g.store(1, ptrSlot)
+		for j := 0; j < rn; j++ {
+			g.load(ptrSlot, 0)
+			g.emit(opLOADA, j, 0, g.gsize(), 1)
+			g.store(1, slot{base: recvBase + j, size: 1})
+		}
+	} else {
+		for j := 0; j < rn; j++ {
+			g.load(envSlot, 0)
+			g.emit(opLOADA, j, 0, g.gsize(), 1)
+			g.store(1, slot{base: recvBase + j, size: 1})
+		}
 	}
 
 	reg := 0
@@ -560,10 +576,13 @@ func (c *compiler) words(t types.Type, pos token.Pos) int {
 		return 2
 	}
 	if iface, ok := u.(*types.Interface); ok {
-		if c.isErrorType(t) || iface.NumMethods() == 0 {
+		if c.isErrorType(t) {
 			return 1
 		}
-		return 0
+		if iface.NumMethods() == 0 {
+			return 2
+		}
+		return 2
 	}
 	if a, ok := u.(*types.Array); ok {
 		ew := c.words(a.Elem(), pos)
@@ -716,6 +735,22 @@ func (g *gen) structOf(t types.Type) *types.Struct {
 func (g *gen) isPointerType(t types.Type) bool {
 	_, ok := t.Underlying().(*types.Pointer)
 	return ok
+}
+
+func (g *gen) isIfaceValue(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	_, ok := t.Underlying().(*types.Interface)
+	return ok && !g.c.isErrorType(t)
+}
+
+func isUntypedNilType(t types.Type) bool {
+	if t == nil {
+		return true
+	}
+	b, ok := t.Underlying().(*types.Basic)
+	return ok && b.Kind() == types.UntypedNil
 }
 
 // selectionPath walks an embedded-field index path and returns the flat word
@@ -1149,7 +1184,11 @@ func (g *gen) compileAssign(st *ast.AssignStmt) {
 	if len(st.Lhs) > 1 {
 		var vals []value
 		if len(st.Rhs) == 1 {
-			if idx, ok := st.Rhs[0].(*ast.IndexExpr); ok {
+			if ta, ok := st.Rhs[0].(*ast.TypeAssertExpr); ok {
+				v := g.evalTypeAssert(ta, true)
+				vals = v.multi
+			}
+			if idx, ok := st.Rhs[0].(*ast.IndexExpr); ok && vals == nil {
 				if _, _, _, isMap := g.mapInfo(g.c.typeOf(idx.X), idx.Pos()); isMap {
 					v, found := g.evalMapGet(idx, true)
 					vals = []value{v, {slot: found, typ: types.Typ[types.Bool]}}
@@ -2052,7 +2091,7 @@ func (g *gen) convertFor(dst types.Type, v value, pos token.Pos) value {
 		g.die(pos, "only function values can be assigned to a func")
 	}
 	if g.c.isErrorType(dst) {
-		if v.typ == nil || g.c.isErrorType(v.typ) {
+		if v.typ == nil || g.c.isErrorType(v.typ) || isUntypedNilType(v.typ) {
 			return v
 		}
 		if g.isPointerType(v.typ) {
@@ -2099,16 +2138,159 @@ func (g *gen) convertFor(dst types.Type, v value, pos token.Pos) value {
 		}
 		g.die(pos, "only *T with an Error method, errors.New and nil can be assigned to error")
 	}
-	if _, ok := dst.Underlying().(*types.Interface); ok {
-		if v.typ == nil {
-			return v
+	if iface, ok := dst.Underlying().(*types.Interface); ok {
+		t := v.typ
+		if t == nil {
+			s := g.alloc(2)
+			g.emit(opCONST, 0, 0, 0, 0)
+			g.store(0, slot{base: s.base, size: 1})
+			g.store(0, slot{base: s.base + 1, size: 1})
+			return value{slot: s, typ: dst}
 		}
-		if _, iface := v.typ.Underlying().(*types.Interface); iface {
-			return v
+		t = types.Default(t)
+		if b, ok := t.Underlying().(*types.Basic); ok && b.Kind() == types.UntypedNil {
+			s := g.alloc(2)
+			g.emit(opCONST, 0, 0, 0, 0)
+			g.store(0, slot{base: s.base, size: 1})
+			g.store(0, slot{base: s.base + 1, size: 1})
+			return value{slot: s, typ: dst}
 		}
-		g.die(pos, "only interface values can be assigned to an interface")
+		nv := value{slot: v.slot, typ: t, multi: v.multi}
+		if _, src := t.Underlying().(*types.Interface); src {
+			if g.c.isErrorType(t) {
+				g.die(pos, "converting error to another interface is not supported")
+			}
+			return g.convertIface(dst, nv, iface, pos)
+		}
+		return g.boxInterface(dst, nv, iface, pos)
 	}
 	return v
+}
+
+// boxInterface converts a concrete value to a two-word interface value.  The
+// first word points at a heap descriptor {typeID, method...}; the second points
+// at a heap box holding the value itself.
+func (g *gen) boxInterface(dst types.Type, v value, iface *types.Interface, pos token.Pos) value {
+	if !types.Implements(v.typ, iface) {
+		g.die(pos, "%s does not implement %s", v.typ, dst)
+	}
+	n := g.words(v.typ, pos)
+	if n < 1 {
+		n = 1
+	}
+	data := g.alloc(1)
+	g.emit(opCONST, n, 0, 0, 0)
+	g.emit(opALLOC, 0, 0, 0, 0)
+	okl := g.label()
+	g.jneImm(0, 0, okl)
+	g.emit(opCONST, 3, 0, 0, 0)
+	g.emit(opPANIC, 0, 0, 0, 0)
+	g.mark(okl)
+	g.store(0, data)
+	for j := 0; j < n; j++ {
+		g.load(slot{base: v.slot.base + j, size: 1}, 2)
+		g.load(data, 1)
+		if j != 0 {
+			g.emit(opADDI, 1, j, 0, 1)
+		}
+		g.emit(opSTOREA, 0, 1, 2, g.gsize())
+	}
+
+	methods := ifaceMethods(dst)
+	desc := g.alloc(1)
+	g.emit(opCONST, len(methods)+1, 0, 0, 0)
+	g.emit(opALLOC, 0, 0, 0, 0)
+	okl = g.label()
+	g.jneImm(0, 0, okl)
+	g.emit(opCONST, 3, 0, 0, 0)
+	g.emit(opPANIC, 0, 0, 0, 0)
+	g.mark(okl)
+	g.store(0, desc)
+	g.load(desc, 0)
+	g.emit(opCONST, g.c.typeID(v.typ), 0, 0, 1)
+	g.emit(opSTOREA, 0, 0, 1, g.gsize())
+	for i, m := range methods {
+		sel := types.NewMethodSet(v.typ).Lookup(m.Pkg(), m.Name())
+		if sel == nil {
+			g.die(pos, "%s does not implement %s", v.typ, dst)
+		}
+		if len(sel.Index()) != 1 {
+			g.die(pos, "promoted methods in interface values are not supported")
+		}
+		fn, ok := sel.Obj().(*types.Func)
+		if !ok {
+			g.die(pos, "bad interface method %s", m.Name())
+		}
+		rsig := fn.Type().(*types.Signature)
+		deref := rsig.Recv() != nil && !g.isPointerType(rsig.Recv().Type()) && g.isPointerType(v.typ)
+		wid := g.c.methodWrapperID(fn, deref)
+		g.load(desc, 0)
+		g.emit(opADDI, 0, i+1, 0, 1)
+		g.emit(opCONST, wid+1, 0, 0, 2)
+		g.emit(opSTOREA, 0, 1, 2, g.gsize())
+	}
+	out := g.alloc(2)
+	g.load(desc, 0)
+	g.store(0, slot{base: out.base, size: 1})
+	g.load(data, 0)
+	g.store(0, slot{base: out.base + 1, size: 1})
+	return value{slot: out, typ: dst}
+}
+
+// convertIface changes the descriptor of an existing interface value so its
+// methods appear in dst's order.  The destination must not require a method the
+// source interface does not expose.
+func (g *gen) convertIface(dst types.Type, v value, iface *types.Interface, pos token.Pos) value {
+	srcMethods := ifaceMethods(v.typ)
+	dstMethods := ifaceMethods(dst)
+	index := make(map[string]int, len(srcMethods))
+	for i, m := range srcMethods {
+		index[m.Name()] = i
+	}
+	for _, m := range dstMethods {
+		if _, ok := index[m.Name()]; !ok {
+			g.die(pos, "interface conversion needs method %s, which %s does not expose", m.Name(), v.typ)
+		}
+	}
+	srcDesc := g.alloc(1)
+	g.load(slot{base: v.slot.base, size: 1}, 0)
+	g.store(0, srcDesc)
+	desc := g.alloc(1)
+	nilL := g.label()
+	done := g.label()
+	g.load(srcDesc, 0)
+	g.jz(0, nilL)
+	g.emit(opCONST, len(dstMethods)+1, 0, 0, 0)
+	g.emit(opALLOC, 0, 0, 0, 0)
+	okl := g.label()
+	g.jneImm(0, 0, okl)
+	g.emit(opCONST, 3, 0, 0, 0)
+	g.emit(opPANIC, 0, 0, 0, 0)
+	g.mark(okl)
+	g.store(0, desc)
+	g.load(srcDesc, 1)
+	g.emit(opLOADA, 0, 1, g.gsize(), 2)
+	g.load(desc, 1)
+	g.emit(opSTOREA, 0, 1, 2, g.gsize())
+	for i, m := range dstMethods {
+		si := index[m.Name()]
+		g.load(srcDesc, 1)
+		g.emit(opLOADA, si+1, 1, g.gsize(), 2)
+		g.load(desc, 1)
+		g.emit(opADDI, 1, i+1, 0, 1)
+		g.emit(opSTOREA, 0, 1, 2, g.gsize())
+	}
+	g.jmp(done)
+	g.mark(nilL)
+	g.emit(opCONST, 0, 0, 0, 0)
+	g.store(0, desc)
+	g.mark(done)
+	out := g.alloc(2)
+	g.load(desc, 0)
+	g.store(0, slot{base: out.base, size: 1})
+	g.load(slot{base: v.slot.base + 1, size: 1}, 0)
+	g.store(0, slot{base: out.base + 1, size: 1})
+	return value{slot: out, typ: dst}
 }
 
 func (g *gen) storeObject(obj types.Object, v value) {
@@ -2545,6 +2727,8 @@ func (g *gen) evalExpr(e ast.Expr) value {
 			g.store(1, slot{base: s.base + j, size: 1})
 		}
 		return value{slot: s, typ: g.c.typeOf(x)}
+	case *ast.TypeAssertExpr:
+		return g.evalTypeAssert(x, false)
 	case *ast.SelectorExpr:
 		return g.evalSelector(x)
 	case *ast.CompositeLit:
@@ -2566,7 +2750,7 @@ func (g *gen) evalBasicLit(x *ast.BasicLit) value {
 		if !ok {
 			g.die(x.Pos(), "integer constant out of range")
 		}
-		return g.constVal(int32(i))
+		return value{slot: g.constVal(int32(i)).slot, typ: g.c.info.TypeOf(x)}
 	case token.STRING:
 		cv := g.c.info.Types[x].Value
 		if cv == nil {
@@ -2579,7 +2763,7 @@ func (g *gen) evalBasicLit(x *ast.BasicLit) value {
 		if len(g.c.im.arena) > maxDSize {
 			g.die(x.Pos(), "string arena exceeds %d bytes", maxDSize)
 		}
-		return g.constVal(int32(off))
+		return value{slot: g.constVal(int32(off)).slot, typ: g.c.info.TypeOf(x)}
 	default:
 		g.die(x.Pos(), "unsupported literal")
 		return value{}
@@ -2619,7 +2803,7 @@ func (g *gen) evalIdent(x *ast.Ident) value {
 		}
 		g.die(x.Pos(), "variable %s has no slot", x.Name)
 	case *types.Nil:
-		return g.constVal(0)
+		return value{slot: g.constVal(0).slot, typ: types.Typ[types.UntypedNil]}
 	case *types.Const:
 		cv := o.Val()
 		if cv.Kind() == constant.String {
@@ -2816,6 +3000,38 @@ func (g *gen) evalBinary(x *ast.BinaryExpr) value {
 	if x.Op == token.LAND || x.Op == token.LOR {
 		return g.evalShortCircuit(x)
 	}
+	if g.isIfaceValue(g.c.typeOf(x.X)) || g.isIfaceValue(g.c.typeOf(x.Y)) {
+		if x.Op != token.EQL && x.Op != token.NEQ {
+			g.die(x.Pos(), "interfaces can only be compared to nil")
+		}
+		lhsI := g.isIfaceValue(g.c.typeOf(x.X))
+		rhsI := g.isIfaceValue(g.c.typeOf(x.Y))
+		if lhsI && rhsI {
+			g.die(x.Pos(), "interface equality is not supported")
+		}
+		var iv ast.Expr
+		var nilExpr ast.Expr
+		if lhsI {
+			iv, nilExpr = x.X, x.Y
+		} else {
+			iv, nilExpr = x.Y, x.X
+		}
+		tv := g.c.info.Types[nilExpr]
+		if !tv.IsNil() {
+			g.die(x.Pos(), "interfaces can only be compared to nil")
+		}
+		v := g.evalExpr(iv)
+		s := g.alloc(1)
+		g.load(slot{base: v.slot.base, size: 1}, 0)
+		g.emit(opCONST, 0, 0, 0, 1)
+		if x.Op == token.EQL {
+			g.emit(opEQ, 0, 1, 0, 0)
+		} else {
+			g.emit(opNE, 0, 1, 0, 0)
+		}
+		g.store(0, s)
+		return value{slot: s, typ: types.Typ[types.Bool]}
+	}
 	if g.isFuncType(g.c.typeOf(x.X)) || g.isFuncType(g.c.typeOf(x.Y)) {
 		if x.Op != token.EQL && x.Op != token.NEQ {
 			g.die(x.Pos(), "functions can only be compared to nil")
@@ -2998,6 +3214,10 @@ func (g *gen) evalCall(x *ast.CallExpr) value {
 			if len(x.Args) != 1 {
 				g.die(x.Pos(), "conversion takes one argument")
 			}
+			if _, ok := tn.Type().Underlying().(*types.Interface); ok {
+				v := g.evalExpr(x.Args[0])
+				return g.convertFor(tn.Type(), v, x.Pos())
+			}
 			v := g.evalExpr(x.Args[0])
 			if v.slot.size != 1 {
 				g.die(x.Pos(), "only word conversions are supported")
@@ -3023,7 +3243,7 @@ func (g *gen) evalCall(x *ast.CallExpr) value {
 			if r := rsig.Recv(); r != nil {
 				if _, ok := r.Type().Underlying().(*types.Interface); ok {
 					if !g.c.isErrorType(r.Type()) {
-						g.die(x.Pos(), "interface method calls are only supported for error")
+						return g.evalIfaceCall(x, sel, fn, rsig)
 					}
 					if len(x.Args) != 0 || rsig.Results().Len() != 1 {
 						g.die(x.Pos(), "only error.Error() is supported")
@@ -3121,6 +3341,9 @@ func (g *gen) evalCall(x *ast.CallExpr) value {
 }
 
 func (g *gen) printValue(v value, t types.Type) {
+	if g.isIfaceValue(t) {
+		g.die(g.fd.Pos(), "printing interface values is not supported")
+	}
 	g.load(v.slot, 0)
 	if g.isString(t) {
 		g.emit(opPRINTSTR, 0, 0, 0, 0)
@@ -4196,6 +4419,110 @@ func (g *gen) evalAppend(x *ast.CallExpr) value {
 	return value{slot: s, typ: g.c.typeOf(x)}
 }
 
+func (g *gen) evalTypeAssert(x *ast.TypeAssertExpr, commaOK bool) value {
+	src := g.c.typeOf(x.X)
+	if !g.isIfaceValue(src) {
+		if g.c.isErrorType(src) {
+			g.die(x.Pos(), "type assertions on error are not supported")
+		}
+		g.die(x.Pos(), "type assertion needs an interface value")
+	}
+	if x.Type == nil {
+		g.die(x.Pos(), "type switches are not supported yet")
+	}
+	dst := g.c.info.TypeOf(x.Type)
+	if dst == nil {
+		g.die(x.Pos(), "internal: no assertion type")
+	}
+	if _, ok := dst.Underlying().(*types.Interface); ok {
+		if g.c.isErrorType(dst) || len(ifaceMethods(dst)) != 0 {
+			g.die(x.Pos(), "assertion to a non-empty interface is not supported")
+		}
+		iv := g.evalExpr(x.X)
+		res := g.alloc(2)
+		okv := g.alloc(1)
+		miss := g.label()
+		done := g.label()
+		g.load(slot{base: iv.slot.base, size: 1}, 0)
+		g.jz(0, miss)
+		g.load(slot{base: iv.slot.base, size: 1}, 0)
+		g.store(0, slot{base: res.base, size: 1})
+		g.load(slot{base: iv.slot.base + 1, size: 1}, 0)
+		g.store(0, slot{base: res.base + 1, size: 1})
+		g.emit(opCONST, 1, 0, 0, 0)
+		g.store(0, okv)
+		g.jmp(done)
+		g.mark(miss)
+		g.emit(opCONST, 0, 0, 0, 0)
+		g.store(0, okv)
+		g.store(0, slot{base: res.base, size: 1})
+		g.store(0, slot{base: res.base + 1, size: 1})
+		if !commaOK {
+			g.emit(opCONST, 10, 0, 0, 0)
+			g.emit(opPANIC, 0, 0, 0, 0)
+		}
+		g.mark(done)
+		if commaOK {
+			return value{multi: []value{
+				{slot: res, typ: dst},
+				{slot: okv, typ: types.Typ[types.Bool]},
+			}}
+		}
+		return value{slot: res, typ: dst}
+	}
+
+	iv := g.evalExpr(x.X)
+	n := g.words(dst, x.Pos())
+	res := g.alloc(n)
+	okv := g.alloc(1)
+	desc := g.alloc(1)
+	data := g.alloc(1)
+	g.load(slot{base: iv.slot.base, size: 1}, 0)
+	g.store(0, desc)
+	g.load(slot{base: iv.slot.base + 1, size: 1}, 0)
+	g.store(0, data)
+
+	miss := g.label()
+	hit := g.label()
+	done := g.label()
+	g.load(desc, 0)
+	g.jz(0, miss)
+	g.load(desc, 1)
+	g.emit(opLOADA, 0, 1, g.gsize(), 0)
+	g.emit(opCONST, g.c.typeID(dst), 0, 0, 1)
+	at := g.emit(opJEQ, 0, 1, 0, 0)
+	g.fix(at, 2, hit)
+	g.jmp(miss)
+	g.mark(miss)
+	g.emit(opCONST, 0, 0, 0, 0)
+	g.store(0, okv)
+	g.zero(res)
+	if !commaOK {
+		g.emit(opCONST, 10, 0, 0, 0)
+		g.emit(opPANIC, 0, 0, 0, 0)
+	}
+	g.jmp(done)
+	g.mark(hit)
+	for j := 0; j < n; j++ {
+		g.load(data, 0)
+		if j != 0 {
+			g.emit(opADDI, 0, j, 0, 0)
+		}
+		g.emit(opLOADA, 0, 0, g.gsize(), 1)
+		g.store(1, slot{base: res.base + j, size: 1})
+	}
+	g.emit(opCONST, 1, 0, 0, 0)
+	g.store(0, okv)
+	g.mark(done)
+	if commaOK {
+		return value{multi: []value{
+			{slot: res, typ: dst},
+			{slot: okv, typ: types.Typ[types.Bool]},
+		}}
+	}
+	return value{slot: res, typ: dst}
+}
+
 func (g *gen) evalSelector(x *ast.SelectorExpr) value {
 	sel := g.c.info.Selections[x]
 	if sel != nil && sel.Kind() == types.MethodVal {
@@ -4274,7 +4601,7 @@ func (g *gen) evalMethodValue(x *ast.SelectorExpr, sel *types.Selection) value {
 		}
 		g.emit(opSTOREA, 0, 1, 2, g.gsize())
 	}
-	wid := g.c.methodWrapperID(fn)
+	wid := g.c.methodWrapperID(fn, false)
 	fv := g.alloc(2)
 	g.emit(opCONST, wid+1, 0, 0, 0)
 	g.store(0, slot{base: fv.base, size: 1})
@@ -4585,6 +4912,52 @@ func (g *gen) callWords(x *ast.CallExpr, fn *types.Func, vals []value) value {
 		off += n
 	}
 	return value{multi: out}
+}
+
+func (g *gen) evalIfaceCall(x *ast.CallExpr, sel *ast.SelectorExpr, fn *types.Func, sig *types.Signature) value {
+	iv := g.evalExpr(sel.X)
+	iface := fn.Type().(*types.Signature).Recv().Type()
+	methods := ifaceMethods(iface)
+	mi := -1
+	for i, m := range methods {
+		if m.Name() == fn.Name() {
+			mi = i
+			break
+		}
+	}
+	if mi < 0 {
+		g.die(x.Pos(), "internal: interface method %s not found", fn.Name())
+	}
+	desc := g.alloc(1)
+	data := g.alloc(1)
+	g.load(slot{base: iv.slot.base, size: 1}, 0)
+	g.store(0, desc)
+	g.load(slot{base: iv.slot.base + 1, size: 1}, 0)
+	g.store(0, data)
+
+	callee := g.alloc(2)
+	nilL := g.label()
+	okL := g.label()
+	g.load(desc, 0)
+	g.jz(0, nilL)
+	g.load(desc, 1)
+	g.emit(opLOADA, mi+1, 1, g.gsize(), 2)
+	g.store(2, slot{base: callee.base, size: 1})
+	g.jmp(okL)
+	g.mark(nilL)
+	g.emit(opCONST, 9, 0, 0, 0)
+	g.emit(opPANIC, 0, 0, 0, 0)
+	g.mark(okL)
+	g.load(data, 0)
+	g.store(0, slot{base: callee.base + 1, size: 1})
+
+	vals := g.callArgs(x, sig)
+	for i, v := range vals {
+		if i < sig.Params().Len() {
+			vals[i] = g.convertFor(sig.Params().At(i).Type(), v, x.Pos())
+		}
+	}
+	return g.callIndirect(x, sig, callee, vals)
 }
 
 func (g *gen) evalIndirectCall(x *ast.CallExpr, sig *types.Signature) value {

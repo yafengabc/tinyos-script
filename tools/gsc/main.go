@@ -10,6 +10,7 @@ import (
 	"go/token"
 	"go/types"
 	"os"
+	"sort"
 	"strings"
 )
 
@@ -37,8 +38,9 @@ type compiler struct {
 	sigOf       map[*ast.FuncDecl]*types.Signature
 	captured    map[types.Object]bool
 
-	methodWrappers map[*types.Func]int
-	wrapperList    []*types.Func
+	methodWrappers map[wrapperKey]int
+	wrapperList    []wrapperDesc
+	typeIDs        []types.Type
 
 	globals     map[types.Object]slot
 	globalWords int
@@ -48,6 +50,16 @@ type compiler struct {
 type globalInit struct {
 	obj  types.Object
 	expr ast.Expr
+}
+
+type wrapperKey struct {
+	fn    *types.Func
+	deref bool
+}
+
+type wrapperDesc struct {
+	fn    *types.Func
+	deref bool
 }
 
 func main() {
@@ -171,7 +183,7 @@ func main() {
 	c.litCaptures = make(map[*ast.FuncLit][]types.Object)
 	c.sigOf = make(map[*ast.FuncDecl]*types.Signature)
 	c.captured = make(map[types.Object]bool)
-	c.methodWrappers = make(map[*types.Func]int)
+	c.methodWrappers = make(map[wrapperKey]int)
 	named := len(c.funcs)
 	var collect func(lit *ast.FuncLit)
 	collect = func(lit *ast.FuncLit) {
@@ -225,9 +237,9 @@ func main() {
 		g.compile()
 		c.im.funcPC[i] = int32(g.entry)
 	}
-	for _, fn := range c.wrapperList {
-		g := &gen{c: c, fd: c.funcs[c.fid[fn]]}
-		g.compileMethodWrapper(fn)
+	for _, w := range c.wrapperList {
+		g := &gen{c: c, fd: c.funcs[c.fid[w.fn]]}
+		g.compileMethodWrapper(w.fn, w.deref)
 		c.im.funcPC = append(c.im.funcPC, int32(g.entry))
 	}
 	mainSig, _ := info.Defs[c.funcs[c.main].Name].Type().(*types.Signature)
@@ -242,14 +254,39 @@ func main() {
 	}
 }
 
-func (c *compiler) methodWrapperID(fn *types.Func) int {
-	if id, ok := c.methodWrappers[fn]; ok {
+func (c *compiler) methodWrapperID(fn *types.Func, deref bool) int {
+	key := wrapperKey{fn, deref}
+	if id, ok := c.methodWrappers[key]; ok {
 		return id
 	}
 	id := len(c.funcs) + len(c.wrapperList)
-	c.methodWrappers[fn] = id
-	c.wrapperList = append(c.wrapperList, fn)
+	c.methodWrappers[key] = id
+	c.wrapperList = append(c.wrapperList, wrapperDesc{fn, deref})
 	return id
+}
+
+func (c *compiler) typeID(t types.Type) int {
+	for i, x := range c.typeIDs {
+		if types.Identical(x, t) {
+			return i + 1
+		}
+	}
+	c.typeIDs = append(c.typeIDs, t)
+	return len(c.typeIDs)
+}
+
+// ifaceMethods returns the methods of an interface in a stable order.
+func ifaceMethods(t types.Type) []*types.Func {
+	iface, ok := t.Underlying().(*types.Interface)
+	if !ok {
+		return nil
+	}
+	ms := make([]*types.Func, 0, iface.NumMethods())
+	for i := 0; i < iface.NumMethods(); i++ {
+		ms = append(ms, iface.Method(i))
+	}
+	sort.Slice(ms, func(i, j int) bool { return ms[i].Name() < ms[j].Name() })
+	return ms
 }
 
 func (c *compiler) die(pos token.Pos, format string, args ...interface{}) {
