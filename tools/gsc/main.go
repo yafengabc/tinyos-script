@@ -37,6 +37,9 @@ type compiler struct {
 	sigOf       map[*ast.FuncDecl]*types.Signature
 	captured    map[types.Object]bool
 
+	methodWrappers map[*types.Func]int
+	wrapperList    []*types.Func
+
 	globals     map[types.Object]slot
 	globalWords int
 	globalInits []globalInit
@@ -168,6 +171,7 @@ func main() {
 	c.litCaptures = make(map[*ast.FuncLit][]types.Object)
 	c.sigOf = make(map[*ast.FuncDecl]*types.Signature)
 	c.captured = make(map[types.Object]bool)
+	c.methodWrappers = make(map[*types.Func]int)
 	named := len(c.funcs)
 	var collect func(lit *ast.FuncLit)
 	collect = func(lit *ast.FuncLit) {
@@ -221,6 +225,11 @@ func main() {
 		g.compile()
 		c.im.funcPC[i] = int32(g.entry)
 	}
+	for _, fn := range c.wrapperList {
+		g := &gen{c: c, fd: c.funcs[c.fid[fn]]}
+		g.compileMethodWrapper(fn)
+		c.im.funcPC = append(c.im.funcPC, int32(g.entry))
+	}
 	mainSig, _ := info.Defs[c.funcs[c.main].Name].Type().(*types.Signature)
 	if mainSig == nil || mainSig.Params().Len() != 0 || mainSig.Results().Len() != 0 {
 		c.die(c.funcs[c.main].Pos(), "main must have no parameters or results")
@@ -231,6 +240,16 @@ func main() {
 		fmt.Fprintln(os.Stderr, "gsc:", err)
 		os.Exit(1)
 	}
+}
+
+func (c *compiler) methodWrapperID(fn *types.Func) int {
+	if id, ok := c.methodWrappers[fn]; ok {
+		return id
+	}
+	id := len(c.funcs) + len(c.wrapperList)
+	c.methodWrappers[fn] = id
+	c.wrapperList = append(c.wrapperList, fn)
+	return id
 }
 
 func (c *compiler) die(pos token.Pos, format string, args ...interface{}) {

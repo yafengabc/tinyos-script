@@ -146,6 +146,101 @@ func (g *gen) patch() {
 	g.fixups = nil
 }
 
+// compileMethodWrapper emits the adapter behind a method value x.M.  The
+// adapter's parameters are the method's ordinary parameters (without the
+// receiver), followed by the return buffer and the hidden environment word.
+// The environment points at the bound receiver, which the adapter reloads and
+// passes to the real method as its first argument.
+func (g *gen) compileMethodWrapper(fn *types.Func) {
+	sig := fn.Type().(*types.Signature)
+	recv := sig.Recv()
+	if recv == nil {
+		g.die(g.fd.Pos(), "internal: method value wrapper for a plain function")
+	}
+	rn := g.words(recv.Type(), g.fd.Pos())
+	pw := 0
+	for i := 0; i < sig.Params().Len(); i++ {
+		pw += g.words(sig.Params().At(i).Type(), g.fd.Pos())
+	}
+	retWords := 0
+	for i := 0; i < sig.Results().Len(); i++ {
+		retWords += g.words(sig.Results().At(i).Type(), g.fd.Pos())
+	}
+
+	g.vars = make(map[types.Object]slot)
+	g.labels = make(map[int]int)
+	g.localTop = 0
+	recvBase := g.localTop
+	g.localTop += rn
+	paramBase := g.localTop
+	g.localTop += pw
+	retSlot := slot{}
+	if retWords > 1 {
+		retSlot = slot{base: g.localTop, size: 1}
+		g.localTop++
+	}
+	envSlot := slot{base: g.localTop, size: 1}
+	g.localTop++
+	if g.localTop > maxSlots {
+		g.die(g.fd.Pos(), "method value needs %d slots (max %d)", g.localTop, maxSlots)
+	}
+	g.tempTop = g.localTop
+
+	g.entry = g.pc()
+	w := 0
+	for j := 0; j < pw; j++ {
+		g.emit(opSTOREL, w, paramBase+j, 0, 0)
+		w++
+	}
+	if retWords > 1 {
+		g.emit(opSTOREL, w, retSlot.base, 0, 0)
+		w++
+	}
+	g.emit(opSTOREL, w, envSlot.base, 0, 0)
+	w++
+
+	// Pull the bound receiver out of the environment before touching any
+	// argument registers.
+	for j := 0; j < rn; j++ {
+		g.load(envSlot, 0)
+		g.emit(opLOADA, j, 0, g.gsize(), 1)
+		g.store(1, slot{base: recvBase + j, size: 1})
+	}
+
+	reg := 0
+	for j := 0; j < rn; j++ {
+		g.load(slot{base: recvBase + j, size: 1}, reg)
+		g.emit(opARG, reg, reg, 0, 0)
+		reg++
+	}
+	for j := 0; j < pw; j++ {
+		g.load(slot{base: paramBase + j, size: 1}, reg)
+		g.emit(opARG, reg, reg, 0, 0)
+		reg++
+	}
+	if retWords > 1 {
+		g.load(retSlot, reg)
+		g.emit(opARG, reg, reg, 0, 0)
+		reg++
+	}
+	g.emit(opCONST, 0, 0, 0, reg)
+	g.emit(opARG, reg, reg, 0, 0)
+	reg++
+	if reg > 16 {
+		g.die(g.fd.Pos(), "method value call needs more than 16 argument words")
+	}
+	id, ok := g.c.fid[fn]
+	if !ok {
+		g.die(g.fd.Pos(), "internal: no id for method %s", fn.Name())
+	}
+	g.emit(opCALL, id, 0, reg, 0)
+	retL := g.label()
+	g.jmpIfPanicTo(retL)
+	g.mark(retL)
+	g.emit(opRET, 0, 0, 0, 0)
+	g.patch()
+}
+
 func (g *gen) alloc(n int) slot {
 	s := slot{base: g.tempTop, size: n}
 	g.tempTop += n
@@ -543,16 +638,14 @@ func (g *gen) analyzeAddresses() {
 		if u, ok := n.(*ast.UnaryExpr); ok && u.Op == token.AND {
 			mark(u.X)
 		}
-		if call, ok := n.(*ast.CallExpr); ok {
-			if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
-				if s := g.c.info.Selections[sel]; s != nil && s.Kind() == types.MethodVal {
-					fn, _ := s.Obj().(*types.Func)
-					if fn != nil {
-						if rs, ok := fn.Type().(*types.Signature); ok {
-							if r := rs.Recv(); r != nil {
-								if _, ptr := r.Type().Underlying().(*types.Pointer); ptr {
-									mark(sel.X)
-								}
+		if sel, ok := n.(*ast.SelectorExpr); ok {
+			if s := g.c.info.Selections[sel]; s != nil && s.Kind() == types.MethodVal {
+				fn, _ := s.Obj().(*types.Func)
+				if fn != nil {
+					if rs, ok := fn.Type().(*types.Signature); ok {
+						if r := rs.Recv(); r != nil {
+							if _, ptr := r.Type().Underlying().(*types.Pointer); ptr {
+								mark(sel.X)
 							}
 						}
 					}
@@ -4105,9 +4198,12 @@ func (g *gen) evalAppend(x *ast.CallExpr) value {
 
 func (g *gen) evalSelector(x *ast.SelectorExpr) value {
 	sel := g.c.info.Selections[x]
+	if sel != nil && sel.Kind() == types.MethodVal {
+		return g.evalMethodValue(x, sel)
+	}
 	if sel == nil || sel.Kind() != types.FieldVal {
-		if sel != nil && sel.Kind() == types.MethodVal {
-			g.die(x.Pos(), "method values are not supported")
+		if sel != nil && sel.Kind() == types.MethodExpr {
+			g.die(x.Pos(), "method expressions are not supported")
 		}
 		g.die(x.Pos(), "only struct field selectors are values")
 	}
@@ -4134,6 +4230,57 @@ func (g *gen) evalSelector(x *ast.SelectorExpr) value {
 		g.die(x.Pos(), "internal: field offset out of range")
 	}
 	return value{slot: slot{base: base.slot.base + off, size: n}, typ: ft}
+}
+
+// evalMethodValue turns x.M into a two-word closure whose environment holds
+// the bound receiver.  A generated adapter takes the method's ordinary
+// parameters plus the hidden environment word, reloads the receiver, and
+// tail-calls the real method.
+func (g *gen) evalMethodValue(x *ast.SelectorExpr, sel *types.Selection) value {
+	fn, ok := sel.Obj().(*types.Func)
+	if !ok {
+		g.die(x.Pos(), "bad method selector")
+	}
+	sig := fn.Type().(*types.Signature)
+	r := sig.Recv()
+	if r == nil {
+		g.die(x.Pos(), "method value without a receiver")
+	}
+	if _, ok := r.Type().Underlying().(*types.Interface); ok {
+		g.die(x.Pos(), "interface method values are not supported")
+	}
+	rv, ok := g.methodReceiver(x.X, sel, r)
+	if !ok {
+		g.die(x.X.Pos(), "method receiver is not addressable")
+	}
+	n := rv.slot.size
+	if n < 1 {
+		n = 1
+	}
+	env := g.alloc(1)
+	g.emit(opCONST, n, 0, 0, 0)
+	g.emit(opALLOC, 0, 0, 0, 0)
+	okl := g.label()
+	g.jneImm(0, 0, okl)
+	g.emit(opCONST, 3, 0, 0, 0)
+	g.emit(opPANIC, 0, 0, 0, 0)
+	g.mark(okl)
+	g.store(0, env)
+	for j := 0; j < n; j++ {
+		g.load(slot{base: rv.slot.base + j, size: 1}, 2)
+		g.load(env, 1)
+		if j != 0 {
+			g.emit(opADDI, 1, j, 0, 1)
+		}
+		g.emit(opSTOREA, 0, 1, 2, g.gsize())
+	}
+	wid := g.c.methodWrapperID(fn)
+	fv := g.alloc(2)
+	g.emit(opCONST, wid+1, 0, 0, 0)
+	g.store(0, slot{base: fv.base, size: 1})
+	g.load(env, 0)
+	g.store(0, slot{base: fv.base + 1, size: 1})
+	return value{slot: fv, typ: g.c.typeOf(x)}
 }
 
 func (g *gen) evalComposite(x *ast.CompositeLit) value {
