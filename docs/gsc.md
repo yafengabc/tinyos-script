@@ -40,6 +40,10 @@ source.go --gsc--> RIR3 --rvm--> run
 - Package-level `var`s, `init()` functions, multiple return values, struct
   parameters/returns, value-receiver methods, struct field writes through
   slice elements.
+- `defer` with user function and method calls.  Arguments (and a value
+  receiver) are evaluated at the `defer` statement, and deferred calls run
+  LIFO at every return and at fall-through.  Only one instance per call site
+  is tracked, so `defer` inside a `for`/`range` loop is rejected.
 - `import "fmt"` with `fmt.Print/Println/Printf` (`%d %s %v %t %%`).
 - String indexing (`s[i]`), `len(string)`, `==`/`!=` on strings, and numeric
   `int`-family conversions.
@@ -49,11 +53,11 @@ source.go --gsc--> RIR3 --rvm--> run
 ## Not supported yet
 
 Maps with non-string keys, interfaces/error, function values/closures,
-goroutines, channels, `defer`, `panic`/`recover`, type switches, floats,
-`int64`, string concatenation, substring slicing (`s[lo:hi]`) and imports
-other than `fmt` are not supported.  Pointer arithmetic is not available;
-pointers only address variables, fields, slice elements and `new` cells.  The
-frontend rejects unsupported constructs with a source position instead of
+goroutines, channels, `panic`/`recover`, type switches, floats, `int64`,
+string concatenation, substring slicing (`s[lo:hi]`) and imports other than
+`fmt` are not supported.  Pointer arithmetic is not available; pointers only
+address variables, fields, slice elements and `new` cells.  The frontend
+rejects unsupported constructs with a source position instead of
 miscompiling.  A function may use at most 48 spill words (RIR3); very large
 bodies must be split into helper functions.
 
@@ -109,8 +113,9 @@ Generated RV32 native images (LZ4TOS, stored):
 | `mapok` | 8 360 | 8 699 |
 | `array` | 28 548 | 28 958 |
 | `bitops` | 7 032 | 7 354 |
+| `defer` | 15 384 | 15 739 |
 
-All twenty-seven were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All twenty-eight were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test
@@ -155,8 +160,7 @@ of 32 KiB.  C3/RP2350 have room; the RP2040's 136 KiB user area also fits.
 ## Next steps
 
 1. RIR3 in the two Thumb backends, then measure the 64K window on RP2040/M33.
-2. Interfaces/error and function values; then `defer`/`panic` if scripts
-   need them, plus string concatenation, substring slicing and non-string
-   map keys.
+2. Interfaces/error and function values; then string concatenation, substring
+   slicing and non-string map keys.
 3. Port `gsc` to C only if the on-board edit/compile workflow is required;
    the RIR/VM split means TinyOS already runs the output.

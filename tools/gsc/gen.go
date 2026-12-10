@@ -25,6 +25,14 @@ type fix struct {
 	label int
 }
 
+type deferInfo struct {
+	flag   slot
+	args   []slot
+	retBuf slot
+	fn     *types.Func
+	w      int
+}
+
 type gen struct {
 	c  *compiler
 	fd *ast.FuncDecl
@@ -41,6 +49,9 @@ type gen struct {
 	paramStage map[types.Object]slot
 	addrLocals []types.Object
 	mapPtrSlot slot
+
+	defers    map[*ast.DeferStmt]*deferInfo
+	deferList []*deferInfo
 
 	entry  int
 	labels map[int]int
@@ -249,6 +260,16 @@ func (g *gen) compile() {
 			g.vars[d.obj] = s
 		}
 	}
+	g.defers = make(map[*ast.DeferStmt]*deferInfo)
+	ast.Inspect(g.fd.Body, func(n ast.Node) bool {
+		if ds, ok := n.(*ast.DeferStmt); ok {
+			info := &deferInfo{flag: slot{base: g.localTop, size: 1}}
+			g.localTop++
+			g.defers[ds] = info
+			g.deferList = append(g.deferList, info)
+		}
+		return true
+	})
 	if g.localTop > maxSlots {
 		g.die(g.fd.Pos(), "locals need %d slots (max %d)", g.localTop, maxSlots)
 	}
@@ -292,6 +313,10 @@ func (g *gen) compile() {
 		for _, obj := range g.addrLocals {
 			g.allocCell(obj, obj.Type())
 		}
+		for _, d := range g.deferList {
+			g.emit(opCONST, 0, 0, 0, 0)
+			g.store(0, d.flag)
+		}
 	}
 
 	if g.fd.Recv == nil && g.fd.Name.Name == "main" {
@@ -318,6 +343,7 @@ func (g *gen) compile() {
 		}
 	}
 	g.compileStmt(g.fd.Body)
+	g.emitDefers()
 	g.emit(opCONST, 0, 0, 0, 0)
 	g.emit(opRET, 0, 0, 0, 0)
 	g.patch()
@@ -594,6 +620,7 @@ func (g *gen) compileStmt(s ast.Stmt) {
 			if off != g.retWords {
 				g.die(st.Pos(), "return has %d words, want %d", off, g.retWords)
 			}
+			g.emitDefers()
 			g.emit(opCONST, 0, 0, 0, 0)
 			g.emit(opRET, 0, 0, 0, 0)
 			break
@@ -609,13 +636,17 @@ func (g *gen) compileStmt(s ast.Stmt) {
 			if v.slot.size != 1 {
 				g.die(st.Pos(), "only single-word returns are supported")
 			}
+			g.emitDefers()
 			g.load(v.slot, 0)
 		} else {
+			g.emitDefers()
 			g.emit(opCONST, 0, 0, 0, 0)
 		}
 		g.emit(opRET, 0, 0, 0, 0)
 	case *ast.BranchStmt:
 		g.compileBranch(st)
+	case *ast.DeferStmt:
+		g.compileDefer(st)
 	case *ast.EmptyStmt:
 	default:
 		g.die(s.Pos(), "unsupported statement %T", s)
@@ -1128,6 +1159,130 @@ func (g *gen) compileSwitch(st *ast.SwitchStmt) {
 	}
 	g.breakStack = g.breakStack[:len(g.breakStack)-1]
 	g.mark(end)
+}
+
+func (g *gen) compileDefer(st *ast.DeferStmt) {
+	if len(g.loops) > 0 {
+		g.die(st.Pos(), "defer inside a loop is not supported")
+	}
+	info := g.defers[st]
+	if info == nil {
+		g.die(st.Pos(), "internal: no defer info")
+	}
+	call := st.Call
+	var fn *types.Func
+	var vals []value
+	switch fun := call.Fun.(type) {
+	case *ast.Ident:
+		f, ok := g.c.info.Uses[fun].(*types.Func)
+		if !ok {
+			g.die(call.Pos(), "defer needs a function or method call")
+		}
+		fn = f
+		for _, a := range call.Args {
+			vals = append(vals, g.evalExpr(a))
+		}
+	case *ast.SelectorExpr:
+		sel := g.c.info.Selections[fun]
+		if sel == nil || sel.Kind() != types.MethodVal {
+			g.die(call.Pos(), "defer needs a function or method call")
+		}
+		f, ok := sel.Obj().(*types.Func)
+		if !ok {
+			g.die(call.Pos(), "bad method selector")
+		}
+		fn = f
+		rsig := fn.Type().(*types.Signature)
+		if r := rsig.Recv(); r != nil {
+			if _, isPtr := r.Type().Underlying().(*types.Pointer); isPtr {
+				if _, isPtrExpr := g.c.typeOf(fun.X).Underlying().(*types.Pointer); isPtrExpr {
+					vals = []value{g.evalExpr(fun.X)}
+				} else {
+					p, ok := g.addressOf(fun.X)
+					if !ok {
+						g.die(fun.X.Pos(), "method receiver is not addressable")
+					}
+					vals = []value{{slot: p, typ: r.Type()}}
+				}
+			} else {
+				if _, isPtrExpr := g.c.typeOf(fun.X).Underlying().(*types.Pointer); isPtrExpr {
+					vals = []value{g.evalStar(&ast.StarExpr{X: fun.X})}
+				} else {
+					vals = []value{g.evalExpr(fun.X)}
+				}
+			}
+		}
+		for _, a := range call.Args {
+			vals = append(vals, g.evalExpr(a))
+		}
+	default:
+		g.die(call.Pos(), "defer needs a function or method call")
+	}
+	sig := fn.Type().(*types.Signature)
+	resWords := 0
+	for i := 0; i < sig.Results().Len(); i++ {
+		resWords += g.words(sig.Results().At(i).Type(), call.Pos())
+	}
+	w := 0
+	for _, v := range vals {
+		for j := 0; j < v.slot.size; j++ {
+			s := slot{base: g.localTop, size: 1}
+			g.localTop++
+			g.load(slot{base: v.slot.base + j, size: 1}, 0)
+			g.store(0, s)
+			info.args = append(info.args, s)
+			w++
+		}
+	}
+	if resWords > 1 {
+		info.retBuf = slot{base: g.localTop, size: 1}
+		g.localTop++
+		g.emit(opCONST, resWords, 0, 0, 0)
+		g.emit(opALLOC, 0, 0, 0, 0)
+		okl := g.label()
+		g.jneImm(0, 0, okl)
+		g.emit(opCONST, 4, 0, 0, 0)
+		g.emit(opPANIC, 0, 0, 0, 0)
+		g.mark(okl)
+		g.store(0, info.retBuf)
+		w++
+	}
+	if w > 16 {
+		g.die(call.Pos(), "deferred call needs more than 16 argument words")
+	}
+	info.fn = fn
+	info.w = w
+	g.emit(opCONST, 1, 0, 0, 0)
+	g.store(0, info.flag)
+	if g.localTop > maxSlots {
+		g.die(st.Pos(), "locals need more than %d slots", maxSlots)
+	}
+}
+
+func (g *gen) emitDefers() {
+	for i := len(g.deferList) - 1; i >= 0; i-- {
+		d := g.deferList[i]
+		skip := g.label()
+		g.load(d.flag, 0)
+		g.jz(0, skip)
+		w := 0
+		for _, s := range d.args {
+			g.load(s, w)
+			g.emit(opARG, w, w, 0, 0)
+			w++
+		}
+		if d.retBuf.size != 0 {
+			g.load(d.retBuf, w)
+			g.emit(opARG, w, w, 0, 0)
+			w++
+		}
+		id, ok := g.c.fid[d.fn]
+		if !ok {
+			g.die(g.fd.Pos(), "internal: no id for deferred function")
+		}
+		g.emit(opCALL, id, 0, w, 0)
+		g.mark(skip)
+	}
 }
 
 func (g *gen) compileBranch(st *ast.BranchStmt) {
