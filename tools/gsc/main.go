@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
 	"go/ast"
@@ -9,6 +10,7 @@ import (
 	"go/token"
 	"go/types"
 	"os"
+	"strings"
 )
 
 const (
@@ -55,19 +57,23 @@ func main() {
 		os.Exit(1)
 	}
 	for _, imp := range file.Imports {
-		_ = imp
-		fmt.Fprintln(os.Stderr, "gsc: imports are not supported yet")
-		os.Exit(1)
+		path := strings.Trim(imp.Path.Value, "\"`")
+		if path != "fmt" {
+			fmt.Fprintf(os.Stderr, "gsc: import %q is not supported (only fmt)\n", path)
+			os.Exit(1)
+		}
 	}
 
 	info := &types.Info{
-		Types: make(map[ast.Expr]types.TypeAndValue),
-		Defs:  make(map[*ast.Ident]types.Object),
-		Uses:  make(map[*ast.Ident]types.Object),
+		Types:      make(map[ast.Expr]types.TypeAndValue),
+		Defs:       make(map[*ast.Ident]types.Object),
+		Uses:       make(map[*ast.Ident]types.Object),
+		Selections: make(map[*ast.SelectorExpr]*types.Selection),
 	}
 	conf := types.Config{
 		Sizes:     types.SizesFor("gc", "386"),
 		GoVersion: "go1.21",
+		Importer:  &fmtImporter{},
 	}
 	if _, err := conf.Check("main", fset, []*ast.File{file}, info); err != nil {
 		fmt.Fprintln(os.Stderr, "gsc:", err)
@@ -81,7 +87,8 @@ func main() {
 		fid:  make(map[*types.Func]int),
 	}
 	c.im.heapWords = *heap
-	c.im.strpool = []byte{'\n', 0}
+	// offsets: 0 = "\n", 2 = " ", 4 = "%"
+	c.im.strpool = []byte{'\n', 0, ' ', 0, '%', 0}
 
 	for _, d := range file.Decls {
 		fd, ok := d.(*ast.FuncDecl)
@@ -89,7 +96,8 @@ func main() {
 			continue
 		}
 		if fd.Recv != nil {
-			c.die(fd.Pos(), "methods are not supported yet")
+			// methods are compiled as ordinary functions with the receiver
+			// as their first argument
 		}
 		if fd.Body == nil {
 			c.die(fd.Pos(), "function without a body")
@@ -106,7 +114,7 @@ func main() {
 	}
 	c.main = -1
 	for i, fd := range c.funcs {
-		if fd.Name.Name == "main" {
+		if fd.Name.Name == "main" && fd.Recv == nil {
 			c.main = i
 		}
 	}
@@ -199,4 +207,30 @@ func (c *compiler) objOf(id *ast.Ident) types.Object {
 		return o
 	}
 	return c.info.Uses[id]
+}
+
+// fmtImporter exposes a fake fmt package with only the calls gsc lowers.
+type fmtImporter struct {
+	pkg *types.Package
+}
+
+func (im *fmtImporter) Import(path string) (*types.Package, error) {
+	if path != "fmt" {
+		return nil, errors.New("import not supported: " + path)
+	}
+	if im.pkg != nil {
+		return im.pkg, nil
+	}
+	pkg := types.NewPackage("fmt", "fmt")
+	empty := types.NewInterfaceType(nil, nil)
+	empty.Complete()
+	args := types.NewTuple(types.NewVar(token.NoPos, pkg, "args",
+		types.NewSlice(empty)))
+	for _, name := range []string{"Print", "Println", "Printf"} {
+		sig := types.NewSignatureType(nil, nil, nil, args, nil, true)
+		pkg.Scope().Insert(types.NewFunc(token.NoPos, pkg, name, sig))
+	}
+	pkg.MarkComplete()
+	im.pkg = pkg
+	return pkg, nil
 }

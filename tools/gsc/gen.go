@@ -39,7 +39,8 @@ type gen struct {
 	fixups []fix
 	nextL  int
 
-	loops []loopCtx
+	loops      []loopCtx
+	breakStack []int
 }
 
 type loopCtx struct {
@@ -153,9 +154,6 @@ func (g *gen) zero(dst slot) {
 }
 
 func (g *gen) compile() {
-	if g.fd.Recv != nil {
-		g.die(g.fd.Pos(), "methods are not supported")
-	}
 	sig, _ := g.c.info.Defs[g.fd.Name].Type().(*types.Signature)
 	if sig == nil {
 		g.die(g.fd.Pos(), "internal: no signature")
@@ -163,15 +161,20 @@ func (g *gen) compile() {
 	g.vars = make(map[types.Object]slot)
 	g.labels = make(map[int]int)
 
-	// Parameters occupy the first slots, in order; CALL delivered them in r0..
+	// The receiver of a method is its first argument.
+	if recv := sig.Recv(); recv != nil {
+		size := g.words(recv.Type(), recv.Pos())
+		s := slot{base: g.localTop, size: size}
+		g.localTop += size
+		g.vars[recv] = s
+		g.params = append(g.params, recv)
+	}
+	// Parameters occupy the next slots, in order; CALL delivered them in r0..
 	for i := 0; i < sig.Params().Len(); i++ {
 		p := sig.Params().At(i)
 		size := g.words(p.Type(), p.Pos())
-		if size != 1 {
-			g.die(p.Pos(), "parameter %s must be a single-word type", p.Name())
-		}
-		s := slot{base: g.localTop, size: 1}
-		g.localTop++
+		s := slot{base: g.localTop, size: size}
+		g.localTop += size
 		g.vars[p] = s
 		g.params = append(g.params, p)
 	}
@@ -209,8 +212,18 @@ func (g *gen) compile() {
 	g.tempTop = g.localTop
 
 	g.entry = g.pc()
-	for i := range g.params {
-		g.emit(opSTOREL, i, g.vars[g.params[i]].base, 0, 0)
+	{
+		w := 0
+		for _, p := range g.params {
+			s := g.vars[p]
+			for j := 0; j < s.size; j++ {
+				g.emit(opSTOREL, w, s.base+j, 0, 0)
+				w++
+			}
+		}
+		if w > 16 {
+			g.die(g.fd.Pos(), "function parameters need more than 16 words")
+		}
 	}
 
 	g.compileStmt(g.fd.Body)
@@ -224,6 +237,16 @@ func (g *gen) words(t types.Type, pos token.Pos) int {
 	if _, ok := u.(*types.Slice); ok {
 		return 3
 	}
+	if st, ok := u.(*types.Struct); ok {
+		n := 0
+		for i := 0; i < st.NumFields(); i++ {
+			n += g.words(st.Field(i).Type(), pos)
+		}
+		if n == 0 {
+			n = 1
+		}
+		return n
+	}
 	if b, ok := u.(*types.Basic); ok {
 		switch {
 		case b.Info()&types.IsInteger != 0, b.Kind() == types.Bool, b.Kind() == types.String:
@@ -232,6 +255,39 @@ func (g *gen) words(t types.Type, pos token.Pos) int {
 	}
 	g.die(pos, "unsupported type %s", t)
 	return 0
+}
+
+type sfield struct {
+	off  int
+	size int
+}
+
+type slayout struct {
+	size   int
+	fields map[*types.Var]sfield
+	order  []*types.Var
+}
+
+func (g *gen) structLayout(st *types.Struct) *slayout {
+	l := &slayout{fields: make(map[*types.Var]sfield)}
+	off := 0
+	for i := 0; i < st.NumFields(); i++ {
+		f := st.Field(i)
+		sz := g.words(f.Type(), f.Pos())
+		l.fields[f] = sfield{off: off, size: sz}
+		l.order = append(l.order, f)
+		off += sz
+	}
+	l.size = off
+	if l.size == 0 {
+		l.size = 1
+	}
+	return l
+}
+
+func (g *gen) structOf(t types.Type) *types.Struct {
+	st, _ := t.Underlying().(*types.Struct)
+	return st
 }
 
 func (g *gen) isInt(t types.Type) bool {
@@ -292,6 +348,10 @@ func (g *gen) compileStmt(s ast.Stmt) {
 		g.compileIf(st)
 	case *ast.ForStmt:
 		g.compileFor(st)
+	case *ast.RangeStmt:
+		g.compileRange(st)
+	case *ast.SwitchStmt:
+		g.compileSwitch(st)
 	case *ast.ReturnStmt:
 		if len(st.Results) > 1 {
 			g.die(st.Pos(), "multiple return values are not supported yet")
@@ -460,6 +520,7 @@ func (g *gen) compileFor(st *ast.ForStmt) {
 	postL := g.label()
 	doneL := g.label()
 	g.loops = append(g.loops, loopCtx{breakL: doneL, contL: postL})
+	g.breakStack = append(g.breakStack, doneL)
 	g.mark(condL)
 	if st.Cond != nil {
 		v := g.evalExpr(st.Cond)
@@ -474,21 +535,198 @@ func (g *gen) compileFor(st *ast.ForStmt) {
 	g.jmp(condL)
 	g.mark(doneL)
 	g.loops = g.loops[:len(g.loops)-1]
+	g.breakStack = g.breakStack[:len(g.breakStack)-1]
+}
+
+func (g *gen) parseRangeTarget(st *ast.RangeStmt, e ast.Expr, v value) {
+	if e == nil {
+		return
+	}
+	id, ok := e.(*ast.Ident)
+	if ok && id.Name == "_" {
+		return
+	}
+	if st.Tok == token.DEFINE {
+		if !ok {
+			g.die(e.Pos(), "range := needs an identifier")
+		}
+		obj := g.c.info.Defs[id]
+		dst, ok := g.vars[obj]
+		if !ok {
+			g.die(id.Pos(), "internal: no slot for %s", id.Name)
+		}
+		g.copyVal(dst, v)
+		return
+	}
+	g.assignTo(e, v)
+}
+
+func (g *gen) compileRange(st *ast.RangeStmt) {
+	// Reserve the loop counter before evaluating X: it must be a hidden local
+	// below the scratch area, not a temporary that the body will clear.
+	idx := slot{base: g.localTop, size: 1}
+	g.localTop++
+	if g.localTop > maxSlots {
+		g.die(st.Pos(), "locals need more than %d slots", maxSlots)
+	}
+	g.tempTop = g.localTop
+	g.tempHigh = g.localTop
+
+	t := g.c.typeOf(st.X)
+	x := g.evalExpr(st.X)
+	isString := g.isString(t)
+	if !isString && !g.isIntSlice(t) {
+		g.die(st.Pos(), "range is only supported on []int and string")
+	}
+	// Promote the iterated value and its length below the scratch area: the
+	// body clears temporaries at every statement boundary.
+	var src slot
+	var lenSlot slot
+	if isString {
+		src = slot{base: g.localTop, size: 1}
+		g.localTop++
+		lenSlot = slot{base: g.localTop, size: 1}
+		g.localTop++
+		g.copyVal(src, x)
+		g.load(src, 0)
+		g.emit(opSTRLEN, 0, 0, 0, 1)
+		g.store(1, lenSlot)
+	} else {
+		src = slot{base: g.localTop, size: 3}
+		g.localTop += 3
+		g.copyVal(src, x)
+		lenSlot = slot{base: src.base + 1, size: 1}
+	}
+	if g.localTop > maxSlots {
+		g.die(st.Pos(), "locals need more than %d slots", maxSlots)
+	}
+	g.tempTop = g.localTop
+	g.tempHigh = g.localTop
+
+	g.emit(opCONST, 0, 0, 0, 0)
+	g.store(0, idx)
+
+	cond := g.label()
+	post := g.label()
+	done := g.label()
+	g.loops = append(g.loops, loopCtx{breakL: done, contL: post})
+	g.breakStack = append(g.breakStack, done)
+
+	g.mark(cond)
+	g.load(idx, 0)
+	g.load(lenSlot, 1)
+	g.jge(0, 1, done)
+
+	g.parseRangeTarget(st, st.Key, value{slot: idx, typ: types.Typ[types.Int]})
+	if st.Value != nil {
+		dst := g.alloc(1)
+		g.load(idx, 1)
+		if isString {
+			g.load(src, 0)
+			g.emit(opADD, 0, 1, 0, 0)
+			g.emit(opLOADB, 0, 0, 0, 2)
+		} else {
+			g.load(src, 0)
+			g.emit(opADD, 0, 1, 0, 0)
+			g.emit(opLOADA, 0, 0, g.gsize(), 2)
+		}
+		g.store(2, dst)
+		var vt types.Type = types.Typ[types.Byte]
+		if !isString {
+			vt = g.c.typeOf(st.X).Underlying().(*types.Slice).Elem()
+		}
+		g.parseRangeTarget(st, st.Value, value{slot: dst, typ: vt})
+	}
+	g.compileStmt(st.Body)
+	g.mark(post)
+	g.load(idx, 0)
+	g.emit(opCONST, 1, 0, 0, 1)
+	g.emit(opADD, 0, 1, 0, 0)
+	g.store(0, idx)
+	g.jmp(cond)
+	g.mark(done)
+	g.loops = g.loops[:len(g.loops)-1]
+	g.breakStack = g.breakStack[:len(g.breakStack)-1]
+}
+
+func (g *gen) valuesEqual(a, b value, isStr bool) slot {
+	dst := g.alloc(1)
+	g.load(a.slot, 0)
+	g.load(b.slot, 1)
+	if isStr {
+		g.emit(opSTRCMP, 0, 1, 0, 0)
+		g.emit(opCONST, 0, 0, 0, 1)
+		g.emit(opEQ, 0, 1, 0, 0)
+	} else {
+		g.emit(opEQ, 0, 1, 0, 0)
+	}
+	g.store(0, dst)
+	return dst
+}
+
+func (g *gen) compileSwitch(st *ast.SwitchStmt) {
+	if st.Init != nil {
+		g.compileStmt(st.Init)
+	}
+	var tag value
+	if st.Tag == nil {
+		tag = g.constVal(1)
+	} else {
+		tag = g.evalExpr(st.Tag)
+	}
+	end := g.label()
+	defaultL := end
+	type item struct {
+		clause *ast.CaseClause
+		body   int
+	}
+	var items []item
+	for _, c := range st.Body.List {
+		cl := c.(*ast.CaseClause)
+		l := g.label()
+		items = append(items, item{cl, l})
+		if len(cl.List) == 0 {
+			defaultL = l
+		}
+	}
+	for _, it := range items {
+		for _, e := range it.clause.List {
+			cv := g.evalExpr(e)
+			isStr := g.isString(g.c.typeOf(e))
+			eq := g.valuesEqual(tag, cv, isStr)
+			g.load(eq, 0)
+			g.jneImm(0, 0, it.body)
+		}
+	}
+	g.jmp(defaultL)
+	g.breakStack = append(g.breakStack, end)
+	for _, it := range items {
+		g.mark(it.body)
+		g.compileStmt(&ast.BlockStmt{List: it.clause.Body, Lbrace: it.clause.Pos()})
+		g.jmp(end)
+	}
+	g.breakStack = g.breakStack[:len(g.breakStack)-1]
+	g.mark(end)
 }
 
 func (g *gen) compileBranch(st *ast.BranchStmt) {
-	if len(g.loops) == 0 {
-		g.die(st.Pos(), "break/continue outside a loop")
-	}
-	l := g.loops[len(g.loops)-1]
+	l := -1
 	switch st.Tok {
 	case token.BREAK:
-		g.jmp(l.breakL)
+		if len(g.breakStack) > 0 {
+			l = g.breakStack[len(g.breakStack)-1]
+		}
 	case token.CONTINUE:
-		g.jmp(l.contL)
+		if len(g.loops) > 0 {
+			l = g.loops[len(g.loops)-1].contL
+		}
 	default:
 		g.die(st.Pos(), "unsupported branch %s", st.Tok)
 	}
+	if l < 0 {
+		g.die(st.Pos(), "%s outside a loop/switch", st.Tok)
+	}
+	g.jmp(l)
 }
 
 func (g *gen) assignTo(lhs ast.Expr, v value) {
@@ -508,6 +746,23 @@ func (g *gen) assignTo(lhs ast.Expr, v value) {
 		g.load(v.slot, 0)
 		g.load(addr, 1)
 		g.emit(opSTOREA, 0, 1, 0, g.gsize())
+	case *ast.SelectorExpr:
+		sel := g.c.info.Selections[x]
+		if sel == nil || sel.Kind() != types.FieldVal {
+			g.die(x.Pos(), "only struct fields can be assigned")
+		}
+		base := g.evalExpr(x.X)
+		st := g.structOf(g.c.typeOf(x.X))
+		f, ok := sel.Obj().(*types.Var)
+		if !ok || st == nil {
+			g.die(x.Pos(), "bad struct field assignment")
+		}
+		lay := g.structLayout(st)
+		fs, ok := lay.fields[f]
+		if !ok {
+			g.die(x.Pos(), "no layout for field")
+		}
+		g.copyVal(slot{base: base.slot.base + fs.off, size: fs.size}, v)
 	default:
 		g.die(lhs.Pos(), "unsupported assignment target %T", lhs)
 	}
@@ -563,6 +818,8 @@ func (g *gen) evalExpr(e ast.Expr) value {
 		g.emit(opLOADA, 0, 0, g.gsize(), 1)
 		g.store(1, s)
 		return value{slot: s, typ: g.c.typeOf(x)}
+	case *ast.SelectorExpr:
+		return g.evalSelector(x)
 	case *ast.CompositeLit:
 		return g.evalComposite(x)
 	default:
@@ -787,7 +1044,146 @@ func (g *gen) evalCall(x *ast.CallExpr) value {
 			return g.evalUserCall(x, fn)
 		}
 	}
+	if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
+		if s := g.c.info.Selections[sel]; s != nil && s.Kind() == types.MethodVal {
+			fn, ok := s.Obj().(*types.Func)
+			if !ok {
+				g.die(x.Pos(), "bad method selector")
+			}
+			vals := []value{g.evalExpr(sel.X)}
+			for _, a := range x.Args {
+				vals = append(vals, g.evalExpr(a))
+			}
+			return g.callWords(x, fn, vals)
+		}
+		if fn, ok := g.c.info.Uses[sel.Sel].(*types.Func); ok {
+			if fn.Pkg() != nil && fn.Pkg().Path() == "fmt" {
+				return g.evalFmt(x, fn.Name())
+			}
+			g.die(x.Pos(), "package function %s is not supported yet", fn.Name())
+		}
+	}
 	g.die(x.Pos(), "unsupported call")
+	return value{}
+}
+
+func (g *gen) printValue(v value, t types.Type) {
+	g.load(v.slot, 0)
+	if g.isString(t) {
+		g.emit(opPRINTSTR, 0, 0, 0, 0)
+	} else {
+		g.emit(opPRINTV, 0, 0, 0, 0)
+	}
+}
+
+func (g *gen) printLiteral(s string) {
+	for i := 0; i < len(s); i += 200 {
+		end := i + 200
+		if end > len(s) {
+			end = len(s)
+		}
+		part := s[i:end]
+		off := len(g.c.im.arena)
+		g.c.im.arena = append(g.c.im.arena, []byte(part)...)
+		g.c.im.arena = append(g.c.im.arena, 0)
+		if len(g.c.im.arena) > maxDSize {
+			g.die(token.NoPos, "string arena exceeds %d bytes", maxDSize)
+		}
+		g.emit(opCONST, off, 0, 0, 0)
+		g.emit(opPRINTSTR, 0, 0, 0, 0)
+	}
+}
+
+func (g *gen) evalFmt(x *ast.CallExpr, name string) value {
+	switch name {
+	case "Print", "Println":
+		prevStr := false
+		for i, arg := range x.Args {
+			v := g.evalExpr(arg)
+			t := g.c.typeOf(arg)
+			if i > 0 && (name == "Println" || (!prevStr && !g.isString(t))) {
+				g.emit(opPRINTS, 2, 0, 0, 0) // " "
+			}
+			g.printValue(v, t)
+			prevStr = g.isString(t)
+		}
+		if name == "Println" {
+			g.emit(opPRINTS, 0, 0, 0, 0) // "\n"
+		}
+		return value{}
+	case "Printf":
+		if len(x.Args) < 1 {
+			g.die(x.Pos(), "fmt.Printf needs a format")
+		}
+		cv := g.c.info.Types[x.Args[0]].Value
+		if cv == nil || cv.Kind() != constant.String {
+			g.die(x.Args[0].Pos(), "fmt.Printf format must be a constant string")
+		}
+		format := constant.StringVal(cv)
+		argi := 1
+		lit := make([]byte, 0, 16)
+		flush := func() {
+			if len(lit) > 0 {
+				g.printLiteral(string(lit))
+				lit = lit[:0]
+			}
+		}
+		for i := 0; i < len(format); i++ {
+			if format[i] != '%' {
+				lit = append(lit, format[i])
+				continue
+			}
+			if i+1 < len(format) && format[i+1] == '%' {
+				lit = append(lit, '%')
+				i++
+				continue
+			}
+			flush()
+			if i+1 >= len(format) {
+				g.die(x.Pos(), "fmt.Printf: trailing %%")
+			}
+			i++
+			verb := format[i]
+			if argi >= len(x.Args) {
+				g.die(x.Pos(), "fmt.Printf: missing argument for %%%c", verb)
+			}
+			arg := x.Args[argi]
+			argi++
+			v := g.evalExpr(arg)
+			t := g.c.typeOf(arg)
+			switch verb {
+			case 'd':
+				if !g.isInt(t) && !g.isBool(t) {
+					g.die(arg.Pos(), "%%d needs an integer")
+				}
+				g.load(v.slot, 0)
+				g.emit(opPRINTV, 0, 0, 0, 0)
+			case 's':
+				if !g.isString(t) {
+					g.die(arg.Pos(), "%%s needs a string")
+				}
+				g.load(v.slot, 0)
+				g.emit(opPRINTSTR, 0, 0, 0, 0)
+			case 'v':
+				g.printValue(v, t)
+			case 't':
+				if !g.isBool(t) {
+					g.die(arg.Pos(), "%%t needs a bool")
+				}
+				g.load(v.slot, 0)
+				g.emit(opPRINTV, 0, 0, 0, 0)
+			default:
+				g.die(arg.Pos(), "fmt.Printf verb %%%c is not supported", verb)
+			}
+		}
+		flush()
+		if argi != len(x.Args) {
+			g.die(x.Pos(), "fmt.Printf: too many arguments")
+		}
+		return value{}
+	default:
+		g.die(x.Pos(), "fmt.%s is not supported", name)
+	}
 	return value{}
 }
 
@@ -938,7 +1334,78 @@ func (g *gen) evalAppend(x *ast.CallExpr) value {
 	return value{slot: res, typ: g.c.typeOf(x)}
 }
 
+func (g *gen) evalSelector(x *ast.SelectorExpr) value {
+	sel := g.c.info.Selections[x]
+	if sel == nil || sel.Kind() != types.FieldVal {
+		g.die(x.Pos(), "only struct field selectors are values")
+	}
+	base := g.evalExpr(x.X)
+	st := g.structOf(g.c.typeOf(x.X))
+	if st == nil {
+		g.die(x.Pos(), "selector base is not a struct")
+	}
+	f, ok := sel.Obj().(*types.Var)
+	if !ok {
+		g.die(x.Pos(), "selector is not a field")
+	}
+	lay := g.structLayout(st)
+	fs, ok := lay.fields[f]
+	if !ok {
+		g.die(x.Pos(), "no layout for field %s", x.Sel.Name)
+	}
+	return value{
+		slot: slot{base: base.slot.base + fs.off, size: fs.size},
+		typ:  f.Type(),
+	}
+}
+
 func (g *gen) evalComposite(x *ast.CompositeLit) value {
+	t := g.c.typeOf(x)
+	if st := g.structOf(t); st != nil {
+		return g.evalStructLit(x, st)
+	}
+	return g.evalSliceLit(x)
+}
+
+func (g *gen) evalStructLit(x *ast.CompositeLit, st *types.Struct) value {
+	lay := g.structLayout(st)
+	res := g.alloc(lay.size)
+	g.zero(res)
+	if len(x.Elts) == 0 {
+		return value{slot: res, typ: g.c.typeOf(x)}
+	}
+	if _, keyed := x.Elts[0].(*ast.KeyValueExpr); keyed {
+		for _, e := range x.Elts {
+			kv := e.(*ast.KeyValueExpr)
+			id, ok := kv.Key.(*ast.Ident)
+			if !ok {
+				g.die(kv.Pos(), "struct literal field must be an identifier")
+			}
+			f, ok := g.c.info.Uses[id].(*types.Var)
+			if !ok {
+				g.die(kv.Pos(), "unknown struct field")
+			}
+			fs, ok := lay.fields[f]
+			if !ok {
+				g.die(kv.Pos(), "field %s is not in this struct", id.Name)
+			}
+			v := g.evalExpr(kv.Value)
+			g.copyVal(slot{base: res.base + fs.off, size: fs.size}, v)
+		}
+		return value{slot: res, typ: g.c.typeOf(x)}
+	}
+	if len(x.Elts) != len(lay.order) {
+		g.die(x.Pos(), "struct literal has %d values, want %d", len(x.Elts), len(lay.order))
+	}
+	for i, e := range x.Elts {
+		fs := lay.fields[lay.order[i]]
+		v := g.evalExpr(e)
+		g.copyVal(slot{base: res.base + fs.off, size: fs.size}, v)
+	}
+	return value{slot: res, typ: g.c.typeOf(x)}
+}
+
+func (g *gen) evalSliceLit(x *ast.CompositeLit) value {
 	t := g.c.typeOf(x)
 	if !g.isIntSlice(t) {
 		g.die(x.Pos(), "only []int{...} literals are supported")
@@ -967,34 +1434,43 @@ func (g *gen) evalComposite(x *ast.CompositeLit) value {
 }
 
 func (g *gen) evalUserCall(x *ast.CallExpr, fn *types.Func) value {
+	vals := make([]value, 0, len(x.Args))
+	for _, a := range x.Args {
+		vals = append(vals, g.evalExpr(a))
+	}
+	return g.callWords(x, fn, vals)
+}
+
+func (g *gen) callWords(x *ast.CallExpr, fn *types.Func, vals []value) value {
 	id, ok := g.c.fid[fn]
 	if !ok {
 		g.die(x.Pos(), "unknown function %s", fn.Name())
 	}
 	sig := fn.Type().(*types.Signature)
-	if sig.Params().Len() != len(x.Args) {
-		g.die(x.Pos(), "argument count")
+	if sig.Results().Len() > 1 {
+		g.die(x.Pos(), "multiple return values are not supported yet")
 	}
-	for i := 0; i < sig.Params().Len(); i++ {
-		p := sig.Params().At(i)
-		if g.words(p.Type(), p.Pos()) != 1 {
-			g.die(x.Pos(), "only single-word parameters are supported")
+	words := 0
+	for _, v := range vals {
+		words += v.slot.size
+	}
+	if words > 16 {
+		g.die(x.Pos(), "call needs more than 16 argument words")
+	}
+	w := 0
+	for _, v := range vals {
+		for j := 0; j < v.slot.size; j++ {
+			g.load(slot{base: v.slot.base + j, size: 1}, w)
+			g.emit(opARG, w, w, 0, 0)
+			w++
 		}
 	}
-	for i, arg := range x.Args {
-		v := g.evalExpr(arg)
-		if v.slot.size != 1 {
-			g.die(arg.Pos(), "only single-word arguments are supported")
-		}
-		g.load(v.slot, i)
-		g.emit(opARG, i, i, 0, 0)
-	}
-	g.emit(opCALL, id, 0, len(x.Args), 0)
+	g.emit(opCALL, id, 0, words, 0)
 	if sig.Results().Len() == 0 {
 		return value{}
 	}
-	if sig.Results().Len() != 1 || g.words(sig.Results().At(0).Type(), x.Pos()) != 1 {
-		g.die(x.Pos(), "only a single word result is supported")
+	if g.words(sig.Results().At(0).Type(), x.Pos()) != 1 {
+		g.die(x.Pos(), "only a single-word result is supported")
 	}
 	s := g.alloc(1)
 	g.store(0, s)
