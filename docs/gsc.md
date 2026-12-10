@@ -63,6 +63,9 @@ source.go --gsc--> RIR3 --rvm--> run
 - Function results of any supported word size, including multiple return
   values; `println`/`print` with any number of arguments and the same spacing
 rules as `fmt.Print`/`fmt.Println`.
+- Variadic functions and methods (`func f(xs ...T)`), called either with
+  separate arguments or with `s...`; the callee sees a normal slice.  A
+  deferred variadic call captures the packed slice when the `defer` runs.
 
 ## Not supported yet
 
@@ -143,8 +146,9 @@ Generated RV32 native images (LZ4TOS, stored):
 | `named` | 12 836 | 13 707 |
 | `embed` | 14 796 | 15 667 |
 | `fmtwidth` | 12 864 | 13 867 |
+| `variadic` | 17 060 | 17 968 |
 
-All thirty-six were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All thirty-seven were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test

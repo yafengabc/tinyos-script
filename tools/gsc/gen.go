@@ -1404,9 +1404,7 @@ func (g *gen) compileDefer(st *ast.DeferStmt) {
 			g.die(call.Pos(), "defer needs a function or method call")
 		}
 		fn = f
-		for _, a := range call.Args {
-			vals = append(vals, g.evalExpr(a))
-		}
+		vals = g.callArgs(call, fn.Type().(*types.Signature))
 	case *ast.SelectorExpr:
 		sel := g.c.info.Selections[fun]
 		if sel == nil || sel.Kind() != types.MethodVal {
@@ -1425,9 +1423,7 @@ func (g *gen) compileDefer(st *ast.DeferStmt) {
 			}
 			vals = []value{rv}
 		}
-		for _, a := range call.Args {
-			vals = append(vals, g.evalExpr(a))
-		}
+		vals = append(vals, g.callArgs(call, rsig)...)
 	default:
 		g.die(call.Pos(), "defer needs a function or method call")
 	}
@@ -2447,9 +2443,7 @@ func (g *gen) evalCall(x *ast.CallExpr) value {
 			} else {
 				vals = []value{g.evalExpr(sel.X)}
 			}
-			for _, a := range x.Args {
-				vals = append(vals, g.evalExpr(a))
-			}
+			vals = append(vals, g.callArgs(x, rsig)...)
 			return g.callWords(x, fn, vals)
 		}
 		if fn, ok := g.c.info.Uses[sel.Sel].(*types.Func); ok {
@@ -3684,12 +3678,81 @@ func (g *gen) evalSliceLit(x *ast.CompositeLit) value {
 	return value{slot: res, typ: t}
 }
 
-func (g *gen) evalUserCall(x *ast.CallExpr, fn *types.Func) value {
-	vals := make([]value, 0, len(x.Args))
-	for _, a := range x.Args {
-		vals = append(vals, g.evalExpr(a))
+func (g *gen) makeVariadicSlice(st types.Type, args []ast.Expr) value {
+	s, ok := st.Underlying().(*types.Slice)
+	if !ok {
+		g.die(token.NoPos, "internal: variadic parameter is not a slice")
 	}
-	return g.callWords(x, fn, vals)
+	elem := s.Elem()
+	ew := g.words(elem, token.NoPos)
+	n := len(args)
+	header := g.alloc(3)
+	if n == 0 {
+		g.emit(opCONST, 0, 0, 0, 0)
+		g.store(0, slot{base: header.base, size: 1})
+		g.store(0, slot{base: header.base + 1, size: 1})
+		g.store(0, slot{base: header.base + 2, size: 1})
+		return value{slot: header, typ: st}
+	}
+	data := g.alloc(1)
+	g.emit(opCONST, n*ew, 0, 0, 0)
+	g.emit(opALLOC, 0, 0, 0, 0)
+	okl := g.label()
+	g.jneImm(0, 0, okl)
+	g.emit(opCONST, 3, 0, 0, 0)
+	g.emit(opPANIC, 0, 0, 0, 0)
+	g.mark(okl)
+	g.store(0, data)
+	for i, a := range args {
+		v := g.evalExpr(a)
+		if v.slot.size != ew {
+			g.die(a.Pos(), "variadic argument size mismatch")
+		}
+		for j := 0; j < ew; j++ {
+			g.load(data, 1)
+			if i*ew+j != 0 {
+				g.emit(opADDI, 1, i*ew+j, 0, 1)
+			}
+			g.load(slot{base: v.slot.base + j, size: 1}, 2)
+			g.emit(opSTOREA, 0, 1, 2, g.gsize())
+		}
+	}
+	g.load(data, 0)
+	g.store(0, slot{base: header.base, size: 1})
+	g.emit(opCONST, n, 0, 0, 0)
+	g.store(0, slot{base: header.base + 1, size: 1})
+	g.store(0, slot{base: header.base + 2, size: 1})
+	return value{slot: header, typ: st}
+}
+
+// callArgs evaluates a call's explicit arguments, packing the tail into a
+// slice when the function is variadic.
+func (g *gen) callArgs(x *ast.CallExpr, sig *types.Signature) []value {
+	if !sig.Variadic() {
+		vals := make([]value, 0, len(x.Args))
+		for _, a := range x.Args {
+			vals = append(vals, g.evalExpr(a))
+		}
+		return vals
+	}
+	np := sig.Params().Len()
+	fixed := np - 1
+	vals := make([]value, 0, np)
+	for i := 0; i < fixed; i++ {
+		vals = append(vals, g.evalExpr(x.Args[i]))
+	}
+	group := x.Args[fixed:]
+	if x.Ellipsis.IsValid() {
+		vals = append(vals, g.evalExpr(group[0]))
+		return vals
+	}
+	vals = append(vals, g.makeVariadicSlice(sig.Params().At(np-1).Type(), group))
+	return vals
+}
+
+func (g *gen) evalUserCall(x *ast.CallExpr, fn *types.Func) value {
+	sig := fn.Type().(*types.Signature)
+	return g.callWords(x, fn, g.callArgs(x, sig))
 }
 
 func (g *gen) callWords(x *ast.CallExpr, fn *types.Func, vals []value) value {
