@@ -169,6 +169,29 @@ func main() {
 	c.sigOf = make(map[*ast.FuncDecl]*types.Signature)
 	c.captured = make(map[types.Object]bool)
 	named := len(c.funcs)
+	var collect func(lit *ast.FuncLit)
+	collect = func(lit *ast.FuncLit) {
+		name := fmt.Sprintf("$lit%d", len(c.funcs))
+		sfd := &ast.FuncDecl{Name: ast.NewIdent(name), Type: lit.Type, Body: lit.Body}
+		id := len(c.funcs)
+		c.funcs = append(c.funcs, sfd)
+		c.litFid[lit] = id
+		c.litDecl[sfd] = lit
+		c.sigOf[sfd] = c.info.TypeOf(lit).(*types.Signature)
+		caps := c.freeVars(lit)
+		c.litCaptures[lit] = caps
+		for _, o := range caps {
+			c.captured[o] = true
+		}
+		ast.Inspect(lit.Body, func(n ast.Node) bool {
+			inner, ok := n.(*ast.FuncLit)
+			if !ok {
+				return true
+			}
+			collect(inner)
+			return false
+		})
+	}
 	for _, fd := range c.funcs[:named] {
 		if fd.Body == nil {
 			continue
@@ -178,24 +201,7 @@ func main() {
 			if !ok {
 				return true
 			}
-			ast.Inspect(lit.Body, func(m ast.Node) bool {
-				if _, nested := m.(*ast.FuncLit); nested {
-					c.die(lit.Pos(), "nested function literals are not supported")
-				}
-				return true
-			})
-			name := fmt.Sprintf("$lit%d", len(c.funcs))
-			sfd := &ast.FuncDecl{Name: ast.NewIdent(name), Type: lit.Type, Body: lit.Body}
-			id := len(c.funcs)
-			c.funcs = append(c.funcs, sfd)
-			c.litFid[lit] = id
-			c.litDecl[sfd] = lit
-			c.sigOf[sfd] = c.info.TypeOf(lit).(*types.Signature)
-			caps := c.freeVars(lit)
-			c.litCaptures[lit] = caps
-			for _, o := range caps {
-				c.captured[o] = true
-			}
+			collect(lit)
 			return false
 		})
 	}

@@ -85,16 +85,15 @@ rules as `fmt.Print`/`fmt.Println`.
   carries a hidden environment word (0 for top-level functions).  Closures
   capture variables by reference from the enclosing function; captured
   `for`/`range` loop variables get Go 1.22 per-iteration semantics.  Nested
-  function literals are rejected, as are method values (`x.M`) and builtins
-  as values.  Calling a nil function panics with code 9.
+  function literals are supported; method values (`x.M`) and builtins as
+  values are rejected.  Calling a nil function panics with code 9.
 
 ## Not supported yet
 
 Map keys containing strings, promoted fields through pointer embedding,
-general interfaces and type assertions, value-receiver error types, nested
-function literals, method values, goroutines, channels, type switches,
-floats, `int64` and imports other than `fmt`/`errors` are not supported.
-Pointer arithmetic is not
+general interfaces and type assertions, value-receiver error types, method
+values, goroutines, channels, type switches, floats, `int64` and imports
+other than `fmt`/`errors` are not supported.  Pointer arithmetic is not
 available; pointers only address variables, fields, slice elements and `new`
 cells.  The frontend rejects unsupported constructs with a source position
 instead of miscompiling.  A function may use at most 48 spill words (RIR3);
@@ -167,6 +166,7 @@ Generated RV32 native images (LZ4TOS, stored):
 | `mapval` | 10 912 | 11 775 |
 | `multi` | 10 460 | 11 314 |
 | `named` | 14 428 | 15 297 |
+| `nested` | 20 020 | 20 919 |
 | `panic` | 7 916 | 8 820 |
 | `ptr` | 13 356 | 14 221 |
 | `range` | 6 992 | 7 832 |
@@ -178,7 +178,7 @@ Generated RV32 native images (LZ4TOS, stored):
 | `switch` | 7 948 | 8 796 |
 | `variadic` | 17 984 | 18 883 |
 
-All forty-five were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All forty-six were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test
