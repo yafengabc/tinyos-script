@@ -3456,46 +3456,7 @@ func (g *gen) evalCall(x *ast.CallExpr) value {
 					if len(x.Args) != 0 || rsig.Results().Len() != 1 {
 						g.die(x.Pos(), "only error.Error() is supported")
 					}
-					ev := g.evalExpr(sel.X)
-					res := g.alloc(1)
-					nilL := g.label()
-					strL := g.label()
-					done := g.label()
-					g.load(ev.slot, 0)
-					g.jz(0, nilL)
-					g.load(ev.slot, 1)
-					g.emit(opLOADA, 0, 1, g.gsize(), 2)
-					g.jz(2, strL)
-					g.load(ev.slot, 1)
-					g.emit(opADDI, 1, 1, 0, 1)
-					g.emit(opLOADA, 0, 1, g.gsize(), 3)
-					g.load(ev.slot, 1)
-					g.emit(opADDI, 1, 2, 0, 1)
-					g.emit(opLOADA, 0, 1, g.gsize(), 4)
-					g.emit(opMOV, 4, 0, 0, 0)
-					g.emit(opARG, 0, 0, 0, 0)
-					g.emit(opMOV, 3, 0, 0, 15)
-					okl := g.label()
-					g.jneImm(15, 0, okl)
-					g.emit(opCONST, 9, 0, 0, 0)
-					g.emit(opPANIC, 0, 0, 0, 0)
-					g.mark(okl)
-					g.emit(opCALLR, 15, 0, 1, 0)
-					g.jmpIfPanic()
-					g.store(0, res)
-					g.jmp(done)
-					g.mark(strL)
-					g.load(ev.slot, 1)
-					g.emit(opADDI, 1, 1, 0, 1)
-					g.emit(opLOADA, 0, 1, g.gsize(), 2)
-					g.emit(opSUBI, 2, 1, 0, 2)
-					g.store(2, res)
-					g.jmp(done)
-					g.mark(nilL)
-					g.emit(opCONST, -1, 0, 0, 0)
-					g.store(0, res)
-					g.mark(done)
-					return value{slot: res, typ: g.c.typeOf(x)}
+					return g.errorString(g.evalExpr(sel.X))
 				}
 				rv, ok := g.methodReceiver(sel.X, s, r)
 				if !ok {
@@ -3536,6 +3497,38 @@ func (g *gen) evalCall(x *ast.CallExpr) value {
 				g.emit(opSTOREA, 0, 1, 2, g.gsize())
 				return value{slot: box, typ: g.c.typeOf(x)}
 			}
+			if fn.Pkg() != nil && fn.Pkg().Path() == "errors" && fn.Name() == "Unwrap" {
+				if len(x.Args) != 1 {
+					g.die(x.Pos(), "errors.Unwrap takes one error")
+				}
+				ev := g.evalExpr(x.Args[0])
+				ev = g.convertFor(types.Universe.Lookup("error").Type(), ev, x.Args[0].Pos())
+				res := g.alloc(1)
+				nilL := g.label()
+				wrapL := g.label()
+				done := g.label()
+				g.load(ev.slot, 0)
+				g.jz(0, nilL)
+				g.load(ev.slot, 1)
+				g.emit(opLOADA, 0, 1, g.gsize(), 2)
+				g.emit(opCONST, 2, 0, 0, 3)
+				at := g.emit(opJEQ, 2, 3, 0, 0)
+				g.fix(at, 2, wrapL)
+				g.emit(opCONST, 0, 0, 0, 0)
+				g.store(0, res)
+				g.jmp(done)
+				g.mark(wrapL)
+				g.load(ev.slot, 1)
+				g.emit(opADDI, 1, 2, 0, 1)
+				g.emit(opLOADA, 0, 1, g.gsize(), 2)
+				g.store(2, res)
+				g.jmp(done)
+				g.mark(nilL)
+				g.emit(opCONST, 0, 0, 0, 0)
+				g.store(0, res)
+				g.mark(done)
+				return value{slot: res, typ: g.c.typeOf(x)}
+			}
 			g.die(x.Pos(), "package function %s is not supported yet", fn.Name())
 		}
 	}
@@ -3546,6 +3539,54 @@ func (g *gen) evalCall(x *ast.CallExpr) value {
 	}
 	g.die(x.Pos(), "unsupported call")
 	return value{}
+}
+
+// errorString evaluates Error() on a boxed error value.  Tag 0 is a plain
+// message, tag 1 is a custom pointer-receiver method, and tag 2 is an Errorf
+// message with a wrapped error.
+func (g *gen) errorString(ev value) value {
+	res := g.alloc(1)
+	nilL := g.label()
+	strL := g.label()
+	done := g.label()
+	g.load(ev.slot, 0)
+	g.jz(0, nilL)
+	g.load(ev.slot, 1)
+	g.emit(opLOADA, 0, 1, g.gsize(), 2)
+	g.jz(2, strL)
+	g.emit(opCONST, 2, 0, 0, 3)
+	at := g.emit(opJEQ, 2, 3, 0, 0)
+	g.fix(at, 2, strL)
+	g.load(ev.slot, 1)
+	g.emit(opADDI, 1, 1, 0, 1)
+	g.emit(opLOADA, 0, 1, g.gsize(), 3)
+	g.load(ev.slot, 1)
+	g.emit(opADDI, 1, 2, 0, 1)
+	g.emit(opLOADA, 0, 1, g.gsize(), 4)
+	g.emit(opMOV, 4, 0, 0, 0)
+	g.emit(opARG, 0, 0, 0, 0)
+	g.emit(opMOV, 3, 0, 0, 15)
+	okl := g.label()
+	g.jneImm(15, 0, okl)
+	g.emit(opCONST, 9, 0, 0, 0)
+	g.emit(opPANIC, 0, 0, 0, 0)
+	g.mark(okl)
+	g.emit(opCALLR, 15, 0, 1, 0)
+	g.jmpIfPanic()
+	g.store(0, res)
+	g.jmp(done)
+	g.mark(strL)
+	g.load(ev.slot, 1)
+	g.emit(opADDI, 1, 1, 0, 1)
+	g.emit(opLOADA, 0, 1, g.gsize(), 2)
+	g.emit(opSUBI, 2, 1, 0, 2)
+	g.store(2, res)
+	g.jmp(done)
+	g.mark(nilL)
+	g.emit(opCONST, -1, 0, 0, 0)
+	g.store(0, res)
+	g.mark(done)
+	return value{slot: res, typ: types.Typ[types.String]}
 }
 
 func (g *gen) printValue(v value, t types.Type) {
@@ -3853,6 +3894,608 @@ func (g *gen) emitStringPad(v value, width int, left bool) {
 	}
 }
 
+func (g *gen) constString(s string) value {
+	off := len(g.c.im.arena)
+	g.c.im.arena = append(g.c.im.arena, []byte(s)...)
+	g.c.im.arena = append(g.c.im.arena, 0)
+	if len(g.c.im.arena) > maxDSize {
+		g.die(g.fd.Pos(), "string arena exceeds %d bytes", maxDSize)
+	}
+	return value{slot: g.constVal(int32(off)).slot, typ: types.Typ[types.String]}
+}
+
+func (g *gen) copyTemp(src slot) slot {
+	dst := g.alloc(1)
+	g.load(src, 0)
+	g.store(0, dst)
+	return dst
+}
+
+func (g *gen) addSlots(a, b slot) slot {
+	dst := g.alloc(1)
+	g.load(a, 0)
+	g.load(b, 1)
+	g.emit(opADD, 0, 1, 0, 0)
+	g.store(0, dst)
+	return dst
+}
+
+func (g *gen) addConstSlot(a slot, c int) slot {
+	dst := g.alloc(1)
+	g.load(a, 0)
+	if c > 0 {
+		g.emit(opADDI, 0, c, 0, 0)
+	} else if c < 0 {
+		g.emit(opSUBI, 0, -c, 0, 0)
+	}
+	g.store(0, dst)
+	return dst
+}
+
+func (g *gen) strAlloc(n slot) slot {
+	dst := g.alloc(1)
+	g.load(n, 0)
+	g.emit(opSTRALLOC, 0, 0, 0, 0)
+	g.store(0, dst)
+	return dst
+}
+
+func (g *gen) storeByteAt(off slot, ch byte) {
+	g.load(off, 0)
+	g.emit(opCONST, int(ch), 0, 0, 1)
+	g.emit(opSTOREB, 0, 0, 1, 0)
+}
+
+func (g *gen) fillBufferAt(off, count slot, ch byte) {
+	p := g.copyTemp(off)
+	n := g.copyTemp(count)
+	loop := g.label()
+	done := g.label()
+	g.mark(loop)
+	g.load(n, 0)
+	g.jz(0, done)
+	g.storeByteAt(p, ch)
+	g.load(p, 0)
+	g.emit(opADDI, 0, 1, 0, 0)
+	g.store(0, p)
+	g.load(n, 0)
+	g.emit(opSUBI, 0, 1, 0, 0)
+	g.store(0, n)
+	g.jmp(loop)
+	g.mark(done)
+}
+
+// copyStringAt copies n bytes from an arena string into a buffer offset.
+func (g *gen) copyStringAt(v value, dst, n slot) {
+	i := g.alloc(1)
+	g.emit(opCONST, 0, 0, 0, 0)
+	g.store(0, i)
+	loop := g.label()
+	done := g.label()
+	g.mark(loop)
+	g.load(i, 0)
+	g.load(n, 1)
+	g.jge(0, 1, done)
+	g.load(v.slot, 0)
+	g.load(i, 1)
+	g.emit(opADD, 0, 1, 0, 0)
+	g.emit(opLOADB, 0, 0, 0, 2)
+	g.load(dst, 0)
+	g.load(i, 1)
+	g.emit(opADD, 0, 1, 0, 0)
+	g.emit(opSTOREB, 0, 0, 2, 0)
+	g.load(i, 0)
+	g.emit(opADDI, 0, 1, 0, 0)
+	g.store(0, i)
+	g.jmp(loop)
+	g.mark(done)
+}
+
+// strPiece renders a string with optional width padding into a fresh arena
+// string.
+func (g *gen) strPiece(v value, width int, left bool) value {
+	if width == 0 && !left {
+		return v
+	}
+	l := g.alloc(1)
+	g.load(v.slot, 0)
+	g.emit(opSTRLEN, 0, 0, 0, 1)
+	g.store(1, l)
+	pad := g.alloc(1)
+	g.emit(opCONST, width, 0, 0, 0)
+	g.load(l, 1)
+	g.emit(opSUB, 0, 1, 0, 0)
+	g.store(0, pad)
+	g.clampNonNeg(pad)
+	L := g.addSlots(l, pad)
+	base := g.strAlloc(g.addConstSlot(L, 1))
+	g.storeByteAt(g.addSlots(base, L), 0)
+	if left {
+		g.copyStringAt(v, base, l)
+		g.fillBufferAt(g.addSlots(base, l), pad, ' ')
+	} else {
+		g.fillBufferAt(base, pad, ' ')
+		g.copyStringAt(v, g.addSlots(base, pad), l)
+	}
+	return value{slot: base, typ: types.Typ[types.String]}
+}
+
+func (g *gen) decDigits(mag, minInt, digitEnd slot) {
+	const minText = "2147483648"
+	ifMin := g.label()
+	done := g.label()
+	g.load(minInt, 0)
+	g.jz(0, ifMin)
+	tmp := g.alloc(1)
+	for k := 0; k < len(minText); k++ {
+		d := len(minText) - 1 - k
+		g.load(digitEnd, 0)
+		if d != 0 {
+			g.emit(opSUBI, 0, d, 0, 0)
+		}
+		g.store(0, tmp)
+		g.storeByteAt(tmp, minText[k])
+	}
+	g.jmp(done)
+	g.mark(ifMin)
+	loop := g.label()
+	zero := g.label()
+	g.load(mag, 0)
+	g.emit(opCONST, 0, 0, 0, 1)
+	at := g.emit(opJEQ, 0, 1, 0, 0)
+	g.fix(at, 2, zero)
+	g.mark(loop)
+	g.load(mag, 0)
+	g.emit(opCONST, 10, 0, 0, 1)
+	g.emit(opMOD, 0, 1, 0, 0)
+	g.emit(opADDI, 0, '0', 0, 0)
+	g.load(digitEnd, 1)
+	g.emit(opSTOREB, 0, 1, 0, 0)
+	g.load(digitEnd, 0)
+	g.emit(opSUBI, 0, 1, 0, 0)
+	g.store(0, digitEnd)
+	g.load(mag, 0)
+	g.emit(opCONST, 10, 0, 0, 1)
+	g.emit(opDIV, 0, 1, 0, 0)
+	g.store(0, mag)
+	g.load(mag, 0)
+	g.jneImm(0, 0, loop)
+	g.jmp(done)
+	g.mark(zero)
+	g.load(digitEnd, 0)
+	g.emit(opCONST, '0', 0, 0, 1)
+	g.emit(opSTOREB, 0, 0, 1, 0)
+	g.mark(done)
+}
+
+func (g *gen) intPiece(v value, width int, zero, left bool) value {
+	neg := g.alloc(1)
+	minInt := g.alloc(1)
+	mag := g.alloc(1)
+	n := g.alloc(1)
+
+	g.load(v.slot, 0)
+	g.emit(opCONST, 0, 0, 0, 1)
+	g.emit(opLT, 0, 1, 0, 0)
+	g.store(0, neg)
+
+	g.load(v.slot, 0)
+	g.emit(opCONST, -2147483648, 0, 0, 1)
+	g.emit(opEQ, 0, 1, 0, 0)
+	g.store(0, minInt)
+
+	g.load(v.slot, 0)
+	g.store(0, mag)
+	haveMag := g.label()
+	g.load(minInt, 0)
+	g.jneImm(0, 0, haveMag)
+	g.load(neg, 0)
+	g.jz(0, haveMag)
+	g.emit(opCONST, 0, 0, 0, 0)
+	g.load(v.slot, 1)
+	g.emit(opSUB, 0, 1, 0, 0)
+	g.store(0, mag)
+	g.mark(haveMag)
+
+	g.emit(opCONST, 10, 0, 0, 0)
+	g.store(0, n)
+	haveN := g.label()
+	g.load(minInt, 0)
+	g.jneImm(0, 0, haveN)
+	cn := g.countDecimal(mag)
+	g.load(cn, 0)
+	g.store(0, n)
+	g.mark(haveN)
+
+	natural := g.addSlots(n, neg)
+	pad := g.alloc(1)
+	g.emit(opCONST, width, 0, 0, 0)
+	g.load(natural, 1)
+	g.emit(opSUB, 0, 1, 0, 0)
+	g.store(0, pad)
+	g.clampNonNeg(pad)
+	L := g.addSlots(natural, pad)
+	base := g.strAlloc(g.addConstSlot(L, 1))
+	g.storeByteAt(g.addSlots(base, L), 0)
+
+	var digitEnd slot
+	switch {
+	case left:
+		ifNeg := g.label()
+		g.load(neg, 0)
+		g.jz(0, ifNeg)
+		g.storeByteAt(base, '-')
+		g.mark(ifNeg)
+		digitEnd = g.addConstSlot(g.addSlots(base, natural), -1)
+		g.fillBufferAt(g.addSlots(base, natural), pad, ' ')
+	case zero:
+		ifNeg := g.label()
+		g.load(neg, 0)
+		g.jz(0, ifNeg)
+		g.storeByteAt(base, '-')
+		g.mark(ifNeg)
+		g.fillBufferAt(g.addSlots(base, neg), pad, '0')
+		digitEnd = g.addConstSlot(g.addSlots(base, L), -1)
+	default:
+		g.fillBufferAt(base, pad, ' ')
+		ifNeg := g.label()
+		g.load(neg, 0)
+		g.jz(0, ifNeg)
+		g.storeByteAt(g.addSlots(base, pad), '-')
+		g.mark(ifNeg)
+		digitEnd = g.addConstSlot(g.addSlots(base, L), -1)
+	}
+	g.decDigits(mag, minInt, digitEnd)
+	return value{slot: base, typ: types.Typ[types.String]}
+}
+
+func (g *gen) hexPiece(v value, width int, zero, left, upper bool) value {
+	neg := g.alloc(1)
+	g.load(v.slot, 0)
+	g.emit(opCONST, 0, 0, 0, 1)
+	g.emit(opLT, 0, 1, 0, 0)
+	g.store(0, neg)
+	n := g.countHex(v.slot, neg)
+	natural := g.copyTemp(n)
+	pad := g.alloc(1)
+	g.emit(opCONST, width, 0, 0, 0)
+	g.load(natural, 1)
+	g.emit(opSUB, 0, 1, 0, 0)
+	g.store(0, pad)
+	g.clampNonNeg(pad)
+	L := g.addSlots(natural, pad)
+	base := g.strAlloc(g.addConstSlot(L, 1))
+	g.storeByteAt(g.addSlots(base, L), 0)
+
+	var start slot
+	if left {
+		start = base
+		g.fillBufferAt(g.addSlots(base, natural), pad, ' ')
+	} else {
+		start = g.addSlots(base, pad)
+		if zero {
+			g.fillBufferAt(base, pad, '0')
+		} else {
+			g.fillBufferAt(base, pad, ' ')
+		}
+	}
+	i := g.alloc(1)
+	g.emit(opCONST, 0, 0, 0, 0)
+	g.store(0, i)
+	shift := g.alloc(1)
+	g.load(n, 0)
+	g.emit(opSUBI, 0, 1, 0, 0)
+	g.emit(opMULI, 0, 4, 0, 0)
+	g.store(0, shift)
+	loop := g.label()
+	done := g.label()
+	g.mark(loop)
+	g.load(shift, 0)
+	g.jltImm(0, 0, done)
+	g.load(v.slot, 0)
+	g.load(shift, 1)
+	g.emit(opSHR, 0, 1, 0, 0)
+	g.emit(opCONST, 15, 0, 0, 1)
+	g.emit(opAND, 0, 1, 0, 0)
+	small := g.label()
+	printed := g.label()
+	g.emit(opCONST, 10, 0, 0, 1)
+	g.jlt(0, 1, small)
+	g.emit(opSUBI, 0, 10, 0, 0)
+	baseCh := int('a')
+	if upper {
+		baseCh = 'A'
+	}
+	g.emit(opCONST, baseCh, 0, 0, 1)
+	g.emit(opADD, 0, 1, 0, 0)
+	g.jmp(printed)
+	g.mark(small)
+	g.emit(opCONST, '0', 0, 0, 1)
+	g.emit(opADD, 0, 1, 0, 0)
+	g.mark(printed)
+	g.load(start, 1)
+	g.load(i, 2)
+	g.emit(opADD, 1, 2, 0, 1)
+	g.emit(opSTOREB, 0, 1, 0, 0)
+	g.load(i, 0)
+	g.emit(opADDI, 0, 1, 0, 0)
+	g.store(0, i)
+	g.load(shift, 0)
+	g.emit(opSUBI, 0, 4, 0, 0)
+	g.store(0, shift)
+	g.jmp(loop)
+	g.mark(done)
+	return value{slot: base, typ: types.Typ[types.String]}
+}
+
+func (g *gen) charPiece(v value, width int, left bool) value {
+	L := width
+	if L < 1 {
+		L = 1
+	}
+	pad := g.constVal(int32(L - 1)).slot
+	base := g.strAlloc(g.constVal(int32(L + 1)).slot)
+	g.storeByteAt(g.addConstSlot(base, L), 0)
+	if left {
+		g.load(v.slot, 1)
+		g.load(base, 0)
+		g.emit(opSTOREB, 0, 0, 1, 0)
+		g.fillBufferAt(g.addConstSlot(base, 1), pad, ' ')
+	} else {
+		g.fillBufferAt(base, pad, ' ')
+		g.load(v.slot, 1)
+		g.load(g.addConstSlot(base, L-1), 0)
+		g.emit(opSTOREB, 0, 0, 1, 0)
+	}
+	return value{slot: base, typ: types.Typ[types.String]}
+}
+
+func (g *gen) boolPiece(v value) value {
+	res := g.alloc(1)
+	t := g.constString("true")
+	f := g.constString("false")
+	falseL := g.label()
+	done := g.label()
+	g.load(v.slot, 0)
+	g.jz(0, falseL)
+	g.load(t.slot, 0)
+	g.store(0, res)
+	g.jmp(done)
+	g.mark(falseL)
+	g.load(f.slot, 0)
+	g.store(0, res)
+	g.mark(done)
+	return value{slot: res, typ: types.Typ[types.String]}
+}
+
+func (g *gen) joinStrings(a, b value) value {
+	s := g.alloc(1)
+	g.load(a.slot, 0)
+	g.load(b.slot, 1)
+	g.emit(opSTRJOIN, 0, 1, 0, 0)
+	g.store(0, s)
+	return value{slot: s, typ: types.Typ[types.String]}
+}
+
+func (g *gen) makeError(box slot, msg value, wrapped value, hasWrap bool) value {
+	g.emit(opCONST, 3, 0, 0, 0)
+	g.emit(opALLOC, 0, 0, 0, 0)
+	okl := g.label()
+	g.jneImm(0, 0, okl)
+	g.emit(opCONST, 3, 0, 0, 0)
+	g.emit(opPANIC, 0, 0, 0, 0)
+	g.mark(okl)
+	g.store(0, box)
+	tag := 0
+	if hasWrap {
+		tag = 2
+	}
+	g.load(box, 1)
+	g.emit(opCONST, tag, 0, 0, 2)
+	g.emit(opSTOREA, 0, 1, 2, g.gsize())
+	g.load(box, 1)
+	g.emit(opADDI, 1, 1, 0, 1)
+	g.load(msg.slot, 2)
+	g.emit(opADDI, 2, 1, 0, 2)
+	g.emit(opSTOREA, 0, 1, 2, g.gsize())
+	g.load(box, 1)
+	g.emit(opADDI, 1, 2, 0, 1)
+	if hasWrap {
+		g.load(wrapped.slot, 2)
+	} else {
+		g.emit(opCONST, 0, 0, 0, 2)
+	}
+	g.emit(opSTOREA, 0, 1, 2, g.gsize())
+	errType := types.Universe.Lookup("error").Type()
+	return value{slot: box, typ: errType}
+}
+
+func (g *gen) evalErrorf(x *ast.CallExpr) value {
+	if len(x.Args) < 1 {
+		g.die(x.Pos(), "fmt.Errorf needs a format")
+	}
+	saved := g.tempTop
+	box := g.alloc(1)
+	accSlot := g.alloc(1)
+	wrapSlot := g.alloc(1)
+	arenaStart := g.alloc(1)
+	g.emit(opSTRTOP, 0, 0, 0, 0)
+	g.store(0, arenaStart)
+	haveAcc := false
+	cv := g.c.info.Types[x.Args[0]].Value
+	if cv == nil || cv.Kind() != constant.String {
+		g.die(x.Args[0].Pos(), "fmt.Errorf format must be a constant string")
+	}
+	format := constant.StringVal(cv)
+	argi := 1
+	var wrapped value
+	hasWrap := false
+	lit := make([]byte, 0, 16)
+	add := func(p value) {
+		if !haveAcc {
+			g.load(p.slot, 0)
+			g.store(0, accSlot)
+			haveAcc = true
+			return
+		}
+		g.load(accSlot, 0)
+		g.load(p.slot, 1)
+		g.emit(opSTRJOIN, 0, 1, 0, 0)
+		g.store(0, accSlot)
+	}
+	flush := func() {
+		if len(lit) > 0 {
+			base := g.tempTop
+			add(g.constString(string(lit)))
+			g.tempTop = base
+			lit = lit[:0]
+		}
+	}
+	for i := 0; i < len(format); i++ {
+		if format[i] != '%' {
+			lit = append(lit, format[i])
+			continue
+		}
+		if i+1 < len(format) && format[i+1] == '%' {
+			lit = append(lit, '%')
+			i++
+			continue
+		}
+		flush()
+		if i+1 >= len(format) {
+			g.die(x.Pos(), "fmt.Errorf: trailing %%")
+		}
+		i++
+		left := false
+		zero := false
+		for i < len(format) && (format[i] == '-' || format[i] == '0') {
+			if format[i] == '-' {
+				left = true
+			} else {
+				zero = true
+			}
+			i++
+		}
+		width := 0
+		for i < len(format) && format[i] >= '0' && format[i] <= '9' {
+			width = width*10 + int(format[i]-'0')
+			i++
+		}
+		if i >= len(format) {
+			g.die(x.Pos(), "fmt.Errorf: trailing %%")
+		}
+		verb := format[i]
+		if width > 200 {
+			g.die(x.Pos(), "fmt.Errorf: width %d is too large", width)
+		}
+		if argi >= len(x.Args) {
+			g.die(x.Pos(), "fmt.Errorf: missing argument for %%%c", verb)
+		}
+		arg := x.Args[argi]
+		argi++
+		pieceBase := g.tempTop
+		v := g.evalExpr(arg)
+		t := g.c.typeOf(arg)
+		var piece value
+		switch verb {
+		case 'd':
+			if !g.isInt(t) {
+				g.die(arg.Pos(), "%%d needs an integer")
+			}
+			piece = g.intPiece(v, width, zero, left)
+		case 'x', 'X':
+			if !g.isInt(t) {
+				g.die(arg.Pos(), "%%%c needs an integer", verb)
+			}
+			piece = g.hexPiece(v, width, zero, left, verb == 'X')
+		case 'c':
+			if !g.isInt(t) {
+				g.die(arg.Pos(), "%%c needs an integer")
+			}
+			piece = g.charPiece(v, width, left)
+		case 's':
+			if !g.isString(t) {
+				g.die(arg.Pos(), "%%s needs a string")
+			}
+			piece = g.strPiece(v, width, left)
+		case 'w':
+			if hasWrap {
+				g.die(arg.Pos(), "fmt.Errorf: multiple %%w verbs")
+			}
+			ev := g.convertFor(types.Universe.Lookup("error").Type(), v, arg.Pos())
+			g.load(ev.slot, 0)
+			g.store(0, wrapSlot)
+			wrapped = value{slot: wrapSlot, typ: ev.typ}
+			hasWrap = true
+			msg := g.alloc(1)
+			nilL := g.label()
+			done := g.label()
+			g.load(ev.slot, 0)
+			g.jz(0, nilL)
+			s := g.errorString(ev)
+			g.load(s.slot, 0)
+			g.store(0, msg)
+			g.jmp(done)
+			g.mark(nilL)
+			nm := g.constString("%!w(<nil>)")
+			g.load(nm.slot, 0)
+			g.store(0, msg)
+			g.mark(done)
+			piece = g.strPiece(value{slot: msg, typ: types.Typ[types.String]}, width, left)
+		case 'v':
+			if width != 0 || zero || left {
+				g.die(arg.Pos(), "width is not supported for %%v")
+			}
+			switch {
+			case g.isString(t):
+				piece = v
+			case g.isBool(t):
+				piece = g.boolPiece(v)
+			default:
+				if v.slot.size != 1 {
+					g.die(arg.Pos(), "%%v needs a word value")
+				}
+				piece = g.intPiece(v, 0, false, false)
+			}
+		case 't':
+			if width != 0 || zero || left {
+				g.die(arg.Pos(), "width is not supported for %%t")
+			}
+			if !g.isBool(t) {
+				g.die(arg.Pos(), "%%t needs a bool")
+			}
+			piece = g.boolPiece(v)
+		default:
+			g.die(arg.Pos(), "fmt.Errorf verb %%%c is not supported", verb)
+		}
+		add(piece)
+		g.tempTop = pieceBase
+	}
+	flush()
+	if argi != len(x.Args) {
+		g.die(x.Pos(), "fmt.Errorf: too many arguments")
+	}
+	if !haveAcc {
+		g.emit(opCONST, 0, 0, 0, 0)
+		g.store(0, accSlot)
+	}
+	base := g.tempTop
+	l := g.alloc(1)
+	g.load(accSlot, 0)
+	g.emit(opSTRLEN, 0, 0, 0, 1)
+	g.store(1, l)
+	g.copyStringAt(value{slot: accSlot, typ: types.Typ[types.String]}, arenaStart, l)
+	g.storeByteAt(g.addSlots(arenaStart, l), 0)
+	next := g.addConstSlot(g.addSlots(arenaStart, l), 1)
+	g.load(next, 0)
+	g.emit(opSTRSETTOP, 0, 0, 0, 0)
+	g.tempTop = base
+	msg := value{slot: arenaStart, typ: types.Typ[types.String]}
+	out := g.makeError(box, msg, wrapped, hasWrap)
+	g.tempTop = saved + 4
+	return out
+}
+
 func (g *gen) evalFmt(x *ast.CallExpr, name string) value {
 	switch name {
 	case "Print", "Println":
@@ -3980,6 +4623,8 @@ func (g *gen) evalFmt(x *ast.CallExpr, name string) value {
 			g.die(x.Pos(), "fmt.Printf: too many arguments")
 		}
 		return value{}
+	case "Errorf":
+		return g.evalErrorf(x)
 	default:
 		g.die(x.Pos(), "fmt.%s is not supported", name)
 	}

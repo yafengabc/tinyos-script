@@ -859,6 +859,24 @@ static void emit_insn(int fid, int pc)
         e_call(L_atoi);
         e_mv(rreg(d), X_A0);
         break;
+    case R_STRALLOC:
+        e_mv(X_A0, rreg(a));
+        e_call(L_salloc);
+        e_la(X_T3, data_arena);
+        e_sub(rreg(d), X_A0, X_T3);
+        break;
+    case R_STRTOP:
+        e_la(X_T3, data_arena);
+        e_li(X_T4, dsize - 4);
+        e_add(X_T3, X_T3, X_T4);
+        e_lw(rreg(d), 0, X_T3);
+        break;
+    case R_STRSETTOP:
+        e_la(X_T3, data_arena);
+        e_li(X_T4, dsize - 4);
+        e_add(X_T3, X_T3, X_T4);
+        e_sw(rreg(a), 0, X_T3);
+        break;
     case R_FMUL:
         e_mv(X_A0, rreg(a));
         e_mv(X_A1, rreg(b));

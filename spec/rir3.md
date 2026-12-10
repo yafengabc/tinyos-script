@@ -72,6 +72,9 @@ PANICSET val, tag            ; set the panic (tag 1 = int, 2 = string)
 PANICJ  target               ; branch when a panic is active
 RECOVER dst                  ; dst = 1 and clear the panic when active
 PANICEND                     ; print "panic: <value>" and exit
+STRALLOC n -> d              ; reserve n arena bytes, return their offset
+STRTOP dst                   ; read the arena bump top
+STRSETTOP src                ; write the arena bump top
 ```
 
 `gsc` compiles panic/recover cooperatively: a `PANICSET` is followed by a
@@ -86,7 +89,10 @@ string, literals follow, and the last four arena bytes hold a little-endian
 bump top.  `STRJOIN`/`STRSLICE` append a NUL-terminated result at the top
 until the four-byte header is reached.  Exhaustion panics with code 8;
 nothing is reclaimed, and the image is reloaded from its initial bytes for
-each `rvm` rep.
+each `rvm` rep.  `fmt.Errorf` builds its message in temporary arena space and
+then copies it down to the saved `STRTOP`, restoring the top with
+`STRSETTOP`; only the finished message survives.  Errors created in a long
+loop still accumulate their messages and eventually panic with code 8.
 
 ## Roots and collection
 

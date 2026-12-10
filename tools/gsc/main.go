@@ -441,6 +441,14 @@ func (im *fmtImporter) Import(path string) (*types.Package, error) {
 			sig := types.NewSignatureType(nil, nil, nil, args, nil, true)
 			pkg.Scope().Insert(types.NewFunc(token.NoPos, pkg, name, sig))
 		}
+		errType := types.Universe.Lookup("error").Type()
+		efArgs := types.NewTuple(
+			types.NewVar(token.NoPos, pkg, "format", types.Typ[types.String]),
+			types.NewVar(token.NoPos, pkg, "args", types.NewSlice(empty)),
+		)
+		efRes := types.NewTuple(types.NewVar(token.NoPos, pkg, "", errType))
+		efSig := types.NewSignatureType(nil, nil, nil, efArgs, efRes, true)
+		pkg.Scope().Insert(types.NewFunc(token.NoPos, pkg, "Errorf", efSig))
 		pkg.MarkComplete()
 		im.pkg = pkg
 		return pkg, nil
@@ -455,6 +463,10 @@ func (im *fmtImporter) Import(path string) (*types.Package, error) {
 		res := types.NewTuple(types.NewVar(token.NoPos, pkg, "", errType))
 		sig := types.NewSignatureType(nil, nil, nil, args, res, false)
 		pkg.Scope().Insert(types.NewFunc(token.NoPos, pkg, "New", sig))
+		unArgs := types.NewTuple(types.NewVar(token.NoPos, pkg, "err", errType))
+		unRes := types.NewTuple(types.NewVar(token.NoPos, pkg, "", errType))
+		unSig := types.NewSignatureType(nil, nil, nil, unArgs, unRes, false)
+		pkg.Scope().Insert(types.NewFunc(token.NoPos, pkg, "Unwrap", unSig))
 		pkg.MarkComplete()
 		im.errPkg = pkg
 		return pkg, nil

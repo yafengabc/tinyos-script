@@ -44,7 +44,8 @@ enum {
     R_ALLOC, R_MEMCPY, R_MEMSET, R_PANIC,
     R_AND, R_OR, R_XOR, R_ANDNOT, R_SHL, R_SHR,
     R_STRJOIN, R_STRSLICE, R_PUTCHAR, R_CALLR,
-    R_PANICSET, R_PANICJ, R_RECOVER, R_PANICEND
+    R_PANICSET, R_PANICJ, R_RECOVER, R_PANICEND,
+    R_STRALLOC, R_STRTOP, R_STRSETTOP
 };
 
 /* The RIR2 image is read in 4 KiB blocks.  Both passes scan the instruction

@@ -1,0 +1,19 @@
+bad 42
+plain
+outer: mid: inner
+mid: inner
+inner
+end
+custom: mine
+mine
+hi -7 ff FF Z true
+0007|7   |0001f|    a|b    |
+  5|5  |005| -5
+ 5|5 |05
+  A|B  |
+0|-5|true|false
+0|-2147483648|ffffffff
+100% ok
+
+x: %!w(<nil>)
+no-unwrap

@@ -80,6 +80,11 @@ source.go --gsc--> RIR3 --rvm--> run
   `%08x`, `%-4d`, `%6s`).  `%x` prints the 32-bit two's complement, so a
   negative value has no sign prefix; `%c` writes a single byte.  Width is not
   accepted for `%v` or `%t`.
+- `fmt.Errorf` with the same verbs/flags/width.  It builds the message in the
+  arena, supports `%w`, and `errors.Unwrap` returns the wrapped error (`nil`
+  when there is none).  `%w` with a nil error formats as `%!w(<nil>)`.
+  `errors.Is` and `errors.As` are not supported.  Error messages are never
+  reclaimed, so creating errors in a long loop eventually panics with code 8.
 - String indexing (`s[i]`), `len(string)`, `==`/`!=`, concatenation with `+`
   (including `+=`), substring slicing `s[lo:hi]`, `s[lo:]` and `s[:hi]` with
   bounds checks, and numeric `int`-family conversions.
@@ -156,8 +161,9 @@ Generated RV32 native images (LZ4TOS, stored):
 | `decls` | 6 384 | 7 230 |
 | `defer` | 18 292 | 19 184 |
 | `embed` | 15 488 | 16 357 |
-| `errors` | 10 076 | 10 944 |
-| `errors2` | 16 936 | 17 831 |
+| `errorf` | 62 408 | 63 670 |
+| `errors` | 10 124 | 10 992 |
+| `errors2` | 17 008 | 17 895 |
 | `fallthrough` | 5 952 | 6 784 |
 | `fmt` | 5 180 | 6 021 |
 | `fmtwidth` | 13 000 | 14 012 |
@@ -196,7 +202,7 @@ Generated RV32 native images (LZ4TOS, stored):
 | `typeswitch` | 40 972 | 42 074 |
 | `variadic` | 17 984 | 18 883 |
 
-All forty-nine were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All fifty were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test
@@ -242,6 +248,6 @@ a **64 KiB window** instead of 32 KiB.  C3/RP2350 have room; the RP2040's
 ## Next steps
 
 1. RIR3 in the two Thumb backends, then measure the 64K window on RP2040/M33.
-2. `fmt.Errorf` / `%w`.
+2. `errors.Is` / `errors.As` and reclamation of dead arena strings.
 3. Port `gsc` to C only if the on-board edit/compile workflow is required;
    the RIR/VM split means TinyOS already runs the output.
