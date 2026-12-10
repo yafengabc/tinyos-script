@@ -60,6 +60,7 @@ type gen struct {
 
 	loops      []loopCtx
 	breakStack []int
+	fallStack  []int
 }
 
 type loopCtx struct {
@@ -1161,9 +1162,15 @@ func (g *gen) compileSwitch(st *ast.SwitchStmt) {
 	}
 	g.jmp(defaultL)
 	g.breakStack = append(g.breakStack, end)
-	for _, it := range items {
+	for i, it := range items {
 		g.mark(it.body)
+		next := end
+		if i+1 < len(items) {
+			next = items[i+1].body
+		}
+		g.fallStack = append(g.fallStack, next)
 		g.compileStmt(&ast.BlockStmt{List: it.clause.Body, Lbrace: it.clause.Pos()})
+		g.fallStack = g.fallStack[:len(g.fallStack)-1]
 		g.jmp(end)
 	}
 	g.breakStack = g.breakStack[:len(g.breakStack)-1]
@@ -1304,6 +1311,10 @@ func (g *gen) compileBranch(st *ast.BranchStmt) {
 	case token.CONTINUE:
 		if len(g.loops) > 0 {
 			l = g.loops[len(g.loops)-1].contL
+		}
+	case token.FALLTHROUGH:
+		if len(g.fallStack) > 0 {
+			l = g.fallStack[len(g.fallStack)-1]
 		}
 	default:
 		g.die(st.Pos(), "unsupported branch %s", st.Tok)

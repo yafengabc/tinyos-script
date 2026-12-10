@@ -15,8 +15,8 @@ source.go --gsc--> RIR3 --rvm--> run
 - `var`, `const` (package and local, including `iota`), local `type`
   declarations, `:=`, single and multiple assignment, compound assignment,
   `_`, `x, err :=` redeclaring an existing name, and `++`/`--`.
-- `if`/`else`, all `for` forms, `range` over `[]int` and `string`, `switch`,
-  `break`/`continue`.
+- `if`/`else`, all `for` forms, `range` over slices, arrays, maps and
+  `string`, `switch` (including `fallthrough`), `break`/`continue`.
 - `+ - * / %`, comparisons, `&&`/`||`, `!`, unary `-`, and the bitwise
   operators `& | ^ &^ << >>` (including `^x`, variable shift counts and the
   compound forms `&= |= ^= &^= <<= >>=`).
@@ -118,9 +118,10 @@ Generated RV32 native images (LZ4TOS, stored):
 | `defer` | 15 384 | 15 739 |
 | `decls` | 5 712 | 6 037 |
 | `appends` | 27 484 | 27 882 |
+| `fallthrough` | 5 280 | 5 587 |
 
-All thirty were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello` etc.)
-and matched `rvm`.
+All thirty-one were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+etc.) and matched `rvm`.
 
 ## Build and test
 
