@@ -50,6 +50,8 @@ type gen struct {
 	addrLocals []types.Object
 	mapPtrSlot slot
 
+	namedResults []types.Object
+
 	defers    map[*ast.DeferStmt]*deferInfo
 	deferList []*deferInfo
 
@@ -227,6 +229,21 @@ func (g *gen) compile() {
 		g.retPtr = slot{base: g.localTop, size: 1}
 		g.localTop++
 	}
+	if sig.Results().Len() > 0 && sig.Results().At(0).Name() != "" {
+		for i := 0; i < sig.Results().Len(); i++ {
+			o := sig.Results().At(i)
+			size := g.words(o.Type(), o.Pos())
+			if g.addressed[o] || g.containsArray(o.Type()) {
+				g.vars[o] = slot{base: g.localTop, size: 1}
+				g.localTop++
+				g.addrLocals = append(g.addrLocals, o)
+			} else {
+				g.vars[o] = slot{base: g.localTop, size: size}
+				g.localTop += size
+			}
+			g.namedResults = append(g.namedResults, o)
+		}
+	}
 
 	// All local variables get a slot before any code, so temporaries never
 	// collide with a variable that is defined later in the body.
@@ -313,6 +330,9 @@ func (g *gen) compile() {
 		}
 		for _, obj := range g.addrLocals {
 			g.allocCell(obj, obj.Type())
+		}
+		for _, o := range g.namedResults {
+			g.zeroObject(o)
 		}
 		for _, d := range g.deferList {
 			g.emit(opCONST, 0, 0, 0, 0)
@@ -616,6 +636,10 @@ func (g *gen) compileStmt(s ast.Stmt) {
 	case *ast.SwitchStmt:
 		g.compileSwitch(st)
 	case *ast.ReturnStmt:
+		if len(g.namedResults) > 0 {
+			g.compileNamedReturn(st)
+			break
+		}
 		if g.retWords > 1 {
 			var vals []value
 			if len(st.Results) == 1 {
@@ -1392,6 +1416,75 @@ func (g *gen) zeroObject(obj types.Object) {
 		return
 	}
 	g.zero(g.vars[obj])
+}
+
+func (g *gen) objectValue(obj types.Object) value {
+	s := g.vars[obj]
+	if g.cellObject(obj) {
+		n := g.words(obj.Type(), g.fd.Pos())
+		dst := g.alloc(n)
+		for j := 0; j < n; j++ {
+			g.load(s, 0)
+			if j != 0 {
+				g.emit(opADDI, 0, j, 0, 0)
+			}
+			g.emit(opLOADA, 0, 0, g.gsize(), 1)
+			g.store(1, slot{base: dst.base + j, size: 1})
+		}
+		return value{slot: dst, typ: obj.Type()}
+	}
+	return value{slot: s, typ: obj.Type()}
+}
+
+func (g *gen) compileNamedReturn(st *ast.ReturnStmt) {
+	if len(st.Results) > 0 {
+		var vals []value
+		if len(st.Results) == 1 {
+			v := g.evalExpr(st.Results[0])
+			if v.multi != nil {
+				vals = v.multi
+			} else {
+				vals = []value{v}
+			}
+		} else {
+			for _, e := range st.Results {
+				vals = append(vals, g.evalExpr(e))
+			}
+		}
+		if len(vals) != len(g.namedResults) {
+			g.die(st.Pos(), "return has %d values, want %d", len(vals), len(g.namedResults))
+		}
+		for i, v := range vals {
+			if v.multi != nil {
+				g.die(st.Pos(), "nested multi-value return is not supported")
+			}
+			g.storeObject(g.namedResults[i], v)
+		}
+	}
+	g.emitDefers()
+	off := 0
+	for _, o := range g.namedResults {
+		v := g.objectValue(o)
+		n := g.words(o.Type(), st.Pos())
+		if g.retWords > 1 {
+			for j := 0; j < n; j++ {
+				g.load(g.retPtr, 0)
+				g.emit(opADDI, 0, off+j, 0, 1)
+				g.load(slot{base: v.slot.base + j, size: 1}, 2)
+				g.emit(opSTOREA, 0, 1, 2, g.gsize())
+			}
+		} else {
+			g.load(v.slot, 0)
+		}
+		off += n
+	}
+	if off != g.retWords {
+		g.die(st.Pos(), "return has %d words, want %d", off, g.retWords)
+	}
+	if g.retWords > 1 {
+		g.emit(opCONST, 0, 0, 0, 0)
+	}
+	g.emit(opRET, 0, 0, 0, 0)
 }
 
 func (g *gen) storeObject(obj types.Object, v value) {

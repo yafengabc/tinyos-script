@@ -40,9 +40,10 @@ source.go --gsc--> RIR3 --rvm--> run
   keys compare by contents, all other keys by word equality.  The table has
   a fixed eight-slot capacity per map; inserting into a full map panics with
   code 7.
-- Package-level `var`s, `init()` functions, multiple return values, struct
-  parameters/returns, value-receiver methods, struct field writes through
-  slice elements.
+- Package-level `var`s, `init()` functions, multiple return values, named
+  results (bare `return`, zero initialization, and `defer` can update them
+  before they are copied out), struct parameters/returns, value-receiver
+  methods, struct field writes through slice elements.
 - `defer` with user function and method calls.  Arguments (and a value
   receiver) are evaluated at the `defer` statement, and deferred calls run
   LIFO at every return and at fall-through.  Only one instance per call site
@@ -130,8 +131,9 @@ Generated RV32 native images (LZ4TOS, stored):
 | `fallthrough` | 5 280 | 5 587 |
 | `strings` | 12 724 | 13 655 |
 | `mapint` | 15 532 | 16 409 |
+| `named` | 12 836 | 13 707 |
 
-All thirty-three were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All thirty-four were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test
