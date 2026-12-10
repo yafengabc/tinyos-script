@@ -6,11 +6,11 @@ instruction record, the function table and the string/arena sections, so
 
 `rcc` has two levels in this branch:
 
-- **RV32** accepts RIR3 and implements `ALLOC/MEMCPY/MEMSET/PANIC` with a
-  bump allocator over the same `g[hbase..gsize]` words.  It does **not**
-  collect: programs that rely on the heap being reused still need `rvm`.
-  `gsc`'s `hello/arith/slice/append` match on TinyOS QEMU; the GC stress
-  tests are rvm-only.
+- **RV32** accepts RIR3 and implements `ALLOC/MEMCPY/MEMSET/PANIC` with the
+  same conservative mark-sweep heap.  Its roots are the native stack from the
+  current SP to the initial SP, `ARG`, and static globals; the stack already
+  contains RIR spill slots and saved registers.  All `tests/gsc` cases,
+  including the GC stress programs, match `rvm` on TinyOS QEMU.
 - **Thumb-1/Thumb-2** still accept RIR2 only; an RIR3 image is rejected with
   `RIR3 is RV32-only in this branch`.
 
@@ -63,9 +63,10 @@ PANIC   code_reg
 
 Roots are:
 
-- static globals `g[0..hbase)`;
-- every register and spill slot of every frame (active and stale);
-- the 16-word `ARG` staging buffer.
+- `rvm`: static globals `g[0..hbase)`, every frame's registers and spill
+  slots, and the 16-word `ARG` buffer;
+- `rcc` RV32: static globals, the native stack from the current SP to the
+  initial SP (RIR spills and saved registers included), and `ARG`.
 
 A root word that points at a payload word is marked; marked object payloads
 are scanned the same way.  This is why the collector is conservative: an

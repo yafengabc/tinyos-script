@@ -62,20 +62,17 @@ def main() -> int:
             print("  want:", repr(want))
             failed += 1
             continue
-        # The RV32 native backend has a bump allocator but no collector yet;
-        # GC-reuse cases are rvm-only.  Still verify that non-GC images link.
-        if name in {"hello", "arith", "lang", "slice", "append"}:
-            tos = BUILD / (name + ".tos")
-            if tos.exists():
-                tos.unlink()
-            p = run([str(rcc), str(img), str(tos)])
-            if p.returncode or not tos.exists() or tos.read_bytes()[:6] != b"LZ4TOS":
-                print(f"FAIL {name}: rcc\n{p.stdout}")
-                failed += 1
-                continue
-            print(f"PASS {name} (+rcc)")
-        else:
-            print(f"PASS {name} (rvm-only: native GC pending)")
+        # rcc RV32 now has the native collector too; the runner can only
+        # validate the image, execution is the QEMU acceptance step.
+        tos = BUILD / (name + ".tos")
+        if tos.exists():
+            tos.unlink()
+        p = run([str(rcc), str(img), str(tos)])
+        if p.returncode or not tos.exists() or tos.read_bytes()[:6] != b"LZ4TOS":
+            print(f"FAIL {name}: rcc\n{p.stdout}")
+            failed += 1
+            continue
+        print(f"PASS {name} (+rcc image)")
     print("GSC TESTS " + ("FAILED" if failed else "PASS"))
     return 1 if failed else 0
 

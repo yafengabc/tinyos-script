@@ -73,6 +73,11 @@ static int hdr_size = 28;
 static int hbase;
 static int rir3;
 static int data_g_bytes;
+
+/* RIR3 RV32 native heap metadata, directly after g[]: gc_sp, gc_failed,
+ * stack_top, then the mark stack.  Keep in step with rv32.inc. */
+#define GC_STACK_WORDS 1024
+#define GC_META_BYTES  (16 + GC_STACK_WORDS * 4)
 static const uint8_t *strpool;
 static int strsize;
 static const uint8_t *arena;
@@ -504,9 +509,8 @@ static void generate(void)
     if (g_bytes <= 0)
         g_bytes = 4;
     data_g_bytes = g_bytes;
-    /* RIR3: the bump pointer sits after g[].  It is part of .bss, not the
-     * file image, and starts at zero; ALLOC treats zero as "first free". */
-    argbuf_off = (g_bytes + 4 + 3) & ~3;
+    /* RIR3: heap metadata (gc_sp/failed/stack top + mark stack) after g[]. */
+    argbuf_off = (g_bytes + GC_META_BYTES + 3) & ~3;
     pwm_off = argbuf_off + 64;
     bss = pwm_off + 12 + 8;
 

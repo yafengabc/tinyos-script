@@ -11,6 +11,15 @@ enum {
     X_T3 = 28, X_T4, X_T5, X_T6
 };
 
+#define GC_SP_OFF    (data_g_bytes + 0)
+#define GC_FAIL_OFF  (data_g_bytes + 4)
+#define GC_TOP_OFF   (data_g_bytes + 8)
+#define GC_STACK_OFF (data_g_bytes + 16)
+
+#define HB_ALLOC 0x40000000u
+#define HB_MARK  0x80000000u
+#define HB_MASK  0x3fffffffu
+
 static int rreg(int n)
 {
     if (n >= 0 && n <= 1)
@@ -199,7 +208,7 @@ static void cond_jump_zero(int rs, int target)
 
 /* ---- emission -------------------------------------------------------- */
 
-static int L_bounds, L_pi, L_pin, L_picommon, L_par, L_capture;
+static int L_bounds, L_pi, L_pin, L_picommon, L_par, L_capture, L_gc;
 static int L_scmp, L_slen, L_scpy, L_scat, L_atoi;
 static int L_fmul, L_fdiv, L_fix, L_fixn0, L_fixn;
 static int rodata_msg, rodata_p10, rodata_empty;
@@ -435,6 +444,75 @@ static void emit_native_argbuf(int id, int dst)
     }
     if (dst >= 0)
         e_mv(rreg(dst), X_A0);
+}
+
+/* Scan the free list for a block of at least need words and allocate it.
+ * Jumps to done on success (payload in rreg(d)) or fail_label on exhaustion.
+ * Clobbers t3-t6 and a0-a4; RIR values live in s0..s11/gp/t0..t2. */
+static void emit_alloc_scan(int a, int d, int fail_label, int done_label)
+{
+    int loop = new_label(), next = new_label(), nosplit = new_label();
+    int zloop = new_label(), alloc_done = new_label(), zloop_setup = new_label();
+
+    e_addi(X_T6, rreg(a), 1);           /* header + payload */
+    e_li(X_T3, hbase);
+    e_li(X_A3, gsize);
+    e_li(X_A4, 2);
+    bind_label(loop);
+    e_branch_to(7, X_T3, X_A3, fail_label);  /* p >= gsize */
+    e_la(X_A0, data_g);
+    e_slli(X_A1, X_T3, 2);
+    e_add(X_A0, X_A0, X_A1);
+    e_lw(X_T4, 0, X_A0);                /* header */
+    e_li(X_A1, HB_MASK);
+    e_and(X_T5, X_T4, X_A1);            /* size */
+    e_branch_to(0, X_T5, X_ZERO, fail_label); /* corrupt/zero size */
+    e_li(X_A1, HB_ALLOC);
+    e_and(X_A1, X_T4, X_A1);
+    e_branch_to(1, X_A1, X_ZERO, next); /* allocated */
+    e_branch_to(6, X_T5, X_T6, next);   /* size < need */
+    /* found: split if remainder >= 2 words */
+    e_sub(X_A0, X_T5, X_T6);
+    e_branch_to(6, X_A0, X_A4, nosplit);
+    e_li(X_A1, HB_ALLOC);
+    e_or(X_A1, X_T6, X_A1);
+    e_la(X_A2, data_g);
+    e_slli(X_A4, X_T3, 2);
+    e_add(X_A2, X_A2, X_A4);
+    e_sw(X_A1, 0, X_A2);
+    e_add(X_A1, X_T3, X_T6);
+    e_slli(X_A1, X_A1, 2);
+    e_la(X_A2, data_g);
+    e_add(X_A1, X_A1, X_A2);
+    e_sw(X_A0, 0, X_A1);                /* remainder header */
+    e_j(zloop_setup);
+    bind_label(nosplit);
+    e_mv(X_T6, X_T5);
+    e_li(X_A1, HB_ALLOC);
+    e_or(X_A1, X_T6, X_A1);
+    e_la(X_A2, data_g);
+    e_slli(X_A4, X_T3, 2);
+    e_add(X_A2, X_A2, X_A4);
+    e_sw(X_A1, 0, X_A2);
+    bind_label(zloop_setup);
+    /* zero payload: data_g + (p+1)*4, need-1 words */
+    e_addi(X_A0, X_T3, 1);
+    e_slli(X_A0, X_A0, 2);
+    e_la(X_A1, data_g);
+    e_add(X_A0, X_A0, X_A1);
+    e_addi(X_A1, X_T6, -1);
+    bind_label(zloop);
+    e_branch_to(0, X_A1, X_ZERO, alloc_done);
+    e_sw(X_ZERO, 0, X_A0);
+    e_addi(X_A0, X_A0, 4);
+    e_addi(X_A1, X_A1, -1);
+    e_j(zloop);
+    bind_label(alloc_done);
+    e_addi(rreg(d), X_T3, 1);
+    e_j(done_label);
+    bind_label(next);
+    e_add(X_T3, X_T3, X_T5);
+    e_j(loop);
 }
 
 static void emit_insn(int fid, int pc)
@@ -735,37 +813,15 @@ static void emit_insn(int fid, int pc)
         e_call(L_fixn);
         break;
     case R_ALLOC: {
-        int have = new_label(), zloop = new_label(), zdone = new_label();
-        int ok = new_label(), fail = new_label();
+        int retry = new_label(), fail = new_label(), done = new_label();
 
-        /* t3 = &heap_ptr, immediately after g[] */
-        e_la(X_T3, data_g);
-        e_li(X_T6, data_g_bytes);
-        e_add(X_T3, X_T3, X_T6);
-        e_lw(X_T4, 0, X_T3);                 /* bump pointer */
-        e_branch_to(1, X_T4, X_ZERO, have);  /* bne -> have */
-        e_li(X_T4, 1);                        /* reserve word 0 */
-        bind_label(have);
-        e_add(X_T5, X_T4, rreg(a));          /* end = ptr + words */
-        e_li(X_T6, gsize + 1);
-        e_branch_to(7, X_T5, X_T6, fail);    /* end >= gsize+1 */
-        e_sw(X_T5, 0, X_T3);                 /* heap_ptr = end */
-        e_la(X_T6, data_g);
-        e_slli(X_T5, X_T4, 2);
-        e_add(X_T6, X_T6, X_T5);             /* &g[ptr] */
-        e_mv(X_T5, rreg(a));                 /* zero count */
-        bind_label(zloop);
-        e_branch_to(0, X_T5, X_ZERO, zdone); /* beq count,0,done */
-        e_sw(X_ZERO, 0, X_T6);
-        e_addi(X_T6, X_T6, 4);
-        e_addi(X_T5, X_T5, -1);
-        e_j(zloop);
-        bind_label(zdone);
-        e_mv(rreg(d), X_T4);
-        e_j(ok);
+        emit_alloc_scan(a, d, retry, done);
+        bind_label(retry);
+        e_call(L_gc);
+        emit_alloc_scan(a, d, fail, done);
         bind_label(fail);
         e_li(rreg(d), 0);
-        bind_label(ok);
+        bind_label(done);
         break;
     }
     case R_MEMCPY: {
@@ -806,6 +862,8 @@ static void emit_insn(int fid, int pc)
         break;
     }
     case R_PANIC:
+        e_mv(X_A0, rreg(a));
+        e_call(L_pi);                   /* print the code, then exit */
         e_li(X_A0, 1);
         e_li(X_A7, 0);
         e_ecall();
@@ -1414,9 +1472,258 @@ static void emit_capture_helper(void)
     e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
 }
 
+/* Mark one candidate word (a0).  Clobbers t0-t6; keeps s0-s3 and a1. */
+static void emit_mark_value(void)
+{
+    int skip = new_label(), ovf = new_label();
+
+    e_li(X_T0, 1);
+    e_branch_to(4, X_A0, X_T0, skip);       /* value < 1 */
+    e_li(X_T0, gsize);
+    e_branch_to(7, X_A0, X_T0, skip);       /* value >= gsize */
+    e_addi(X_T0, X_A0, -1);
+    e_slli(X_T0, X_T0, 2);
+    e_la(X_T1, data_g);
+    e_add(X_T0, X_T0, X_T1);                /* &header */
+    e_lw(X_T1, 0, X_T0);
+    e_li(X_T2, HB_ALLOC);
+    e_and(X_T2, X_T1, X_T2);
+    e_branch_to(0, X_T2, X_ZERO, skip);     /* free block */
+    e_li(X_T2, HB_MARK);
+    e_and(X_T2, X_T1, X_T2);
+    e_branch_to(1, X_T2, X_ZERO, skip);     /* already marked */
+    e_li(X_T2, HB_MARK);
+    e_or(X_T1, X_T1, X_T2);
+    e_sw(X_T1, 0, X_T0);                    /* set mark */
+
+    e_la(X_T0, data_g);
+    e_li(X_T1, GC_SP_OFF);
+    e_add(X_T0, X_T0, X_T1);
+    e_lw(X_T1, 0, X_T0);                    /* mark sp */
+    e_li(X_T2, GC_STACK_WORDS);
+    e_branch_to(7, X_T1, X_T2, ovf);
+    e_la(X_T2, data_g);
+    e_li(X_T3, GC_STACK_OFF);
+    e_add(X_T2, X_T2, X_T3);
+    e_slli(X_T3, X_T1, 2);
+    e_add(X_T2, X_T2, X_T3);
+    e_sw(X_A0, 0, X_T2);
+    e_addi(X_T1, X_T1, 1);
+    e_sw(X_T1, 0, X_T0);
+    e_j(skip);
+
+    bind_label(ovf);
+    e_la(X_T0, data_g);
+    e_li(X_T1, GC_FAIL_OFF);
+    e_add(X_T0, X_T0, X_T1);
+    e_li(X_T1, 1);
+    e_sw(X_T1, 0, X_T0);
+    bind_label(skip);
+}
+
+static void emit_gc_helper(void)
+{
+    int clear = new_label(), clear_next = new_label(), clear_done = new_label();
+    int stk = new_label(), stk_done = new_label();
+    int arg = new_label(), arg_done = new_label();
+    int again = new_label(), inner = new_label(), nextobj = new_label();
+    int sweep = new_label(), free_path = new_label(), unmarked = new_label();
+    int setprev = new_label(), advance = new_label(), sweep_done = new_label();
+    int abort_l = new_label(), epi = new_label();
+
+    bind_label(L_gc);
+    e_addi(X_SP, X_SP, -32);
+    e_sw(X_RA, 0, X_SP);
+    e_sw(X_T0, 4, X_SP);
+    e_sw(X_T1, 8, X_SP);
+    e_sw(X_T2, 12, X_SP);
+    e_sw(X_S0, 16, X_SP);
+    e_sw(X_S1, 20, X_SP);
+    e_sw(X_S2, 24, X_SP);
+    e_sw(X_S3, 28, X_SP);
+
+    /* clear marks left by a previous failed collection */
+    e_li(X_S0, hbase);
+    bind_label(clear);
+    e_li(X_T0, gsize);
+    e_branch_to(7, X_S0, X_T0, clear_done);
+    e_la(X_T0, data_g);
+    e_slli(X_T1, X_S0, 2);
+    e_add(X_T0, X_T0, X_T1);
+    e_lw(X_T2, 0, X_T0);
+    e_li(X_T3, HB_MARK);
+    e_and(X_T3, X_T2, X_T3);
+    e_branch_to(0, X_T3, X_ZERO, clear_next);
+    e_li(X_T3, HB_MASK);
+    e_and(X_T2, X_T2, X_T3);
+    e_sw(X_T2, 0, X_T0);
+    bind_label(clear_next);
+    e_li(X_T3, HB_MASK);
+    e_and(X_T2, X_T2, X_T3);
+    e_branch_to(0, X_T2, X_ZERO, clear_done);
+    e_add(X_S0, X_S0, X_T2);
+    e_j(clear);
+    bind_label(clear_done);
+
+    e_la(X_T0, data_g);
+    e_li(X_T1, GC_SP_OFF);
+    e_add(X_T0, X_T0, X_T1);
+    e_sw(X_ZERO, 0, X_T0);                  /* mark stack empty */
+    e_la(X_T0, data_g);
+    e_li(X_T1, GC_FAIL_OFF);
+    e_add(X_T0, X_T0, X_T1);
+    e_sw(X_ZERO, 0, X_T0);
+
+    /* roots: native stack from current SP to the initial SP */
+    e_mv(X_S0, X_SP);
+    bind_label(stk);
+    e_la(X_T0, data_g);
+    e_li(X_T1, GC_TOP_OFF);
+    e_add(X_T0, X_T0, X_T1);
+    e_lw(X_T1, 0, X_T0);
+    e_branch_to(7, X_S0, X_T1, stk_done);
+    e_lw(X_A0, 0, X_S0);
+    emit_mark_value();
+    e_addi(X_S0, X_S0, 4);
+    e_j(stk);
+    bind_label(stk_done);
+
+    /* roots: ARG staging buffer */
+    e_la(X_S0, data_argbuf);
+    e_li(X_S1, 16);
+    bind_label(arg);
+    e_branch_to(0, X_S1, X_ZERO, arg_done);
+    e_lw(X_A0, 0, X_S0);
+    emit_mark_value();
+    e_addi(X_S0, X_S0, 4);
+    e_addi(X_S1, X_S1, -1);
+    e_j(arg);
+    bind_label(arg_done);
+
+    /* static globals below hbase (gsc has hbase 0, but keep the loop) */
+    if (hbase > 0) {
+        e_li(X_S0, 0);
+        int gl = new_label(), gd = new_label();
+        bind_label(gl);
+        e_li(X_T0, hbase);
+        e_branch_to(7, X_S0, X_T0, gd);
+        e_la(X_T0, data_g);
+        e_slli(X_T1, X_S0, 2);
+        e_add(X_T0, X_T0, X_T1);
+        e_lw(X_A0, 0, X_T0);
+        emit_mark_value();
+        e_addi(X_S0, X_S0, 1);
+        e_j(gl);
+        bind_label(gd);
+    }
+
+    e_la(X_T0, data_g);
+    e_li(X_T1, GC_FAIL_OFF);
+    e_add(X_T0, X_T0, X_T1);
+    e_lw(X_T1, 0, X_T0);
+    e_branch_to(1, X_T1, X_ZERO, abort_l);
+
+    /* drain the mark stack */
+    bind_label(again);
+    e_la(X_T0, data_g);
+    e_li(X_T1, GC_SP_OFF);
+    e_add(X_T0, X_T0, X_T1);
+    e_lw(X_T1, 0, X_T0);
+    e_branch_to(0, X_T1, X_ZERO, sweep);
+    e_addi(X_T1, X_T1, -1);
+    e_sw(X_T1, 0, X_T0);
+    e_la(X_T2, data_g);
+    e_li(X_T3, GC_STACK_OFF);
+    e_add(X_T2, X_T2, X_T3);
+    e_slli(X_T3, X_T1, 2);
+    e_add(X_T2, X_T2, X_T3);
+    e_lw(X_A0, 0, X_T2);                    /* payload */
+    e_addi(X_S0, X_A0, -1);                 /* header index */
+    e_la(X_T0, data_g);
+    e_slli(X_T1, X_S0, 2);
+    e_add(X_T0, X_T0, X_T1);
+    e_lw(X_S1, 0, X_T0);
+    e_li(X_T2, HB_MASK);
+    e_and(X_S1, X_S1, X_T2);                /* size */
+    e_li(X_S2, 1);                          /* payload word index */
+    bind_label(inner);
+    e_branch_to(7, X_S2, X_S1, nextobj);
+    e_add(X_T0, X_S0, X_S2);
+    e_slli(X_T0, X_T0, 2);
+    e_la(X_T1, data_g);
+    e_add(X_T0, X_T0, X_T1);
+    e_lw(X_A0, 0, X_T0);
+    emit_mark_value();
+    e_addi(X_S2, X_S2, 1);
+    e_j(inner);
+    bind_label(nextobj);
+    e_j(again);
+
+    /* sweep and coalesce adjacent free blocks */
+    bind_label(sweep);
+    e_li(X_S0, hbase);
+    e_li(X_S1, -1);                         /* previous free block */
+    bind_label(free_path);
+    e_li(X_T0, gsize);
+    e_branch_to(7, X_S0, X_T0, sweep_done);
+    e_la(X_T0, data_g);
+    e_slli(X_T1, X_S0, 2);
+    e_add(X_T0, X_T0, X_T1);
+    e_lw(X_T2, 0, X_T0);                    /* header */
+    e_li(X_T3, HB_MASK);
+    e_and(X_T3, X_T2, X_T3);                /* size */
+    e_branch_to(0, X_T3, X_ZERO, sweep_done);
+    e_li(X_T4, HB_ALLOC);
+    e_and(X_T4, X_T2, X_T4);
+    e_branch_to(0, X_T4, X_ZERO, unmarked); /* not allocated: already free */
+    e_li(X_T4, HB_MARK);
+    e_and(X_T4, X_T2, X_T4);
+    e_branch_to(0, X_T4, X_ZERO, unmarked); /* allocated, unmarked: free it */
+    e_li(X_T4, 0x7fffffffu);
+    e_and(X_T2, X_T2, X_T4);
+    e_sw(X_T2, 0, X_T0);
+    e_li(X_S1, -1);
+    e_j(advance);
+    bind_label(unmarked);
+    e_li(X_T4, HB_MASK);
+    e_and(X_T2, X_T2, X_T4);
+    e_sw(X_T2, 0, X_T0);                    /* mark it free */
+    e_li(X_T4, -1);
+    e_branch_to(0, X_S1, X_T4, setprev);
+    e_la(X_T4, data_g);
+    e_slli(X_T5, X_S1, 2);
+    e_add(X_T4, X_T4, X_T5);
+    e_lw(X_T5, 0, X_T4);
+    e_add(X_T5, X_T5, X_T3);
+    e_sw(X_T5, 0, X_T4);
+    e_j(advance);
+    bind_label(setprev);
+    e_mv(X_S1, X_S0);
+    bind_label(advance);
+    e_add(X_S0, X_S0, X_T3);
+    e_j(free_path);
+    bind_label(sweep_done);
+    e_j(epi);
+
+    bind_label(abort_l);
+    bind_label(epi);
+    e_lw(X_RA, 0, X_SP);
+    e_lw(X_T0, 4, X_SP);
+    e_lw(X_T1, 8, X_SP);
+    e_lw(X_T2, 12, X_SP);
+    e_lw(X_S0, 16, X_SP);
+    e_lw(X_S1, 20, X_SP);
+    e_lw(X_S2, 24, X_SP);
+    e_lw(X_S3, 28, X_SP);
+    e_addi(X_SP, X_SP, 32);
+    e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
+}
+
 static void emit_helpers(void)
 {
     emit_capture_helper();
+    if (rir3)
+        emit_gc_helper();
     bind_label(L_bounds);
     e_la(X_A1, rodata_msg);
     e_li(X_A2, 7);
@@ -1545,6 +1852,19 @@ void rcc_arch_emit_body(void)
     int i, halt;
     text_len = 0;
     halt = new_label();
+    if (rir3) {
+        e_la(X_T3, data_g);
+        if (hbase) {
+            e_li(X_T4, hbase * 4);
+            e_add(X_T3, X_T3, X_T4);
+        }
+        e_li(X_T4, gsize - hbase);
+        e_sw(X_T4, 0, X_T3);                 /* one free heap block */
+        e_la(X_T3, data_g);
+        e_li(X_T4, GC_TOP_OFF);
+        e_add(X_T3, X_T3, X_T4);
+        e_sw(X_SP, 0, X_T3);                 /* stack high-water mark */
+    }
     e_call(func_label_for(main_fid));
     e_li(X_A7, 0);
     e_ecall();
@@ -1576,6 +1896,7 @@ void rcc_arch_init_labels(void)
     rodata_p10 = new_label();
     rodata_empty = new_label();
     L_capture = new_label();
+    L_gc = new_label();
 }
 
 int rcc_arch_data_align(void) { return 16; }
