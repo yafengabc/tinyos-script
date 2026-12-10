@@ -83,7 +83,8 @@ source.go --gsc--> RIR3 --rvm--> run
 - `fmt.Errorf` with the same verbs/flags/width.  It builds the message in the
   arena, supports `%w`, and `errors.Unwrap` returns the wrapped error (`nil`
   when there is none).  `%w` with a nil error formats as `%!w(<nil>)`.
-  `errors.Is` and `errors.As` are not supported.  Error messages are never
+  `errors.Is` and `errors.As` walk the unwrap chain; custom `Is`/`As` methods
+  are rejected.  Error messages are never
   reclaimed, so creating errors in a long loop eventually panics with code 8.
 - String indexing (`s[i]`), `len(string)`, `==`/`!=`, concatenation with `+`
   (including `+=`), substring slicing `s[lo:hi]`, `s[lo:]` and `s[:hi]` with
@@ -109,11 +110,11 @@ rules as `fmt.Print`/`fmt.Println`.
 ## Not supported yet
 
 Map keys containing strings, promoted fields through pointer embedding,
-value-receiver error types, promoted methods in interface values, interface
-method values, non-nil interface equality, assertions to non-empty
-interfaces, non-empty interface cases and `error` in type switches, printing
-interface values, method expressions, goroutines, channels, floats, `int64`
-and imports other than `fmt`/`errors` are not supported.  Pointer arithmetic is not
+value-receiver error types, custom `Is`/`As` methods, promoted methods in
+interface values, interface method values, non-nil interface equality,
+assertions to non-empty interfaces, non-empty interface cases and `error` in
+type switches, printing interface values, method expressions, goroutines,
+channels, floats, `int64` and imports other than `fmt`/`errors` are not supported.  Pointer arithmetic is not
 available; pointers only address variables, fields, slice elements and `new`
 cells.  The frontend rejects unsupported constructs with a source position
 instead of miscompiling.  A function may use at most 48 spill words (RIR3);
@@ -161,9 +162,10 @@ Generated RV32 native images (LZ4TOS, stored):
 | `decls` | 6 384 | 7 230 |
 | `defer` | 18 292 | 19 184 |
 | `embed` | 15 488 | 16 357 |
-| `errorf` | 62 408 | 63 670 |
+| `errorf` | 62 460 | 63 718 |
 | `errors` | 10 124 | 10 992 |
-| `errors2` | 17 008 | 17 895 |
+| `errors2` | 17 216 | 18 104 |
+| `errorsis` | 22 144 | 23 100 |
 | `fallthrough` | 5 952 | 6 784 |
 | `fmt` | 5 180 | 6 021 |
 | `fmtwidth` | 13 000 | 14 012 |
@@ -202,7 +204,7 @@ Generated RV32 native images (LZ4TOS, stored):
 | `typeswitch` | 40 972 | 42 074 |
 | `variadic` | 17 984 | 18 883 |
 
-All fifty were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All fifty-one were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test
@@ -248,6 +250,6 @@ a **64 KiB window** instead of 32 KiB.  C3/RP2350 have room; the RP2040's
 ## Next steps
 
 1. RIR3 in the two Thumb backends, then measure the 64K window on RP2040/M33.
-2. `errors.Is` / `errors.As` and reclamation of dead arena strings.
+2. Reclamation of dead arena strings and non-empty interface cases.
 3. Port `gsc` to C only if the on-board edit/compile workflow is required;
    the RIR/VM split means TinyOS already runs the output.

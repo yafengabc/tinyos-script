@@ -467,6 +467,23 @@ func (im *fmtImporter) Import(path string) (*types.Package, error) {
 		unRes := types.NewTuple(types.NewVar(token.NoPos, pkg, "", errType))
 		unSig := types.NewSignatureType(nil, nil, nil, unArgs, unRes, false)
 		pkg.Scope().Insert(types.NewFunc(token.NoPos, pkg, "Unwrap", unSig))
+		boolType := types.Typ[types.Bool]
+		isArgs := types.NewTuple(
+			types.NewVar(token.NoPos, pkg, "err", errType),
+			types.NewVar(token.NoPos, pkg, "target", errType),
+		)
+		isRes := types.NewTuple(types.NewVar(token.NoPos, pkg, "", boolType))
+		isSig := types.NewSignatureType(nil, nil, nil, isArgs, isRes, false)
+		pkg.Scope().Insert(types.NewFunc(token.NoPos, pkg, "Is", isSig))
+		empty := types.NewInterfaceType(nil, nil)
+		empty.Complete()
+		asArgs := types.NewTuple(
+			types.NewVar(token.NoPos, pkg, "err", errType),
+			types.NewVar(token.NoPos, pkg, "target", empty),
+		)
+		asRes := types.NewTuple(types.NewVar(token.NoPos, pkg, "", boolType))
+		asSig := types.NewSignatureType(nil, nil, nil, asArgs, asRes, false)
+		pkg.Scope().Insert(types.NewFunc(token.NoPos, pkg, "As", asSig))
 		pkg.MarkComplete()
 		im.errPkg = pkg
 		return pkg, nil
