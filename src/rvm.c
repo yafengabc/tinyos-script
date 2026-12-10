@@ -23,7 +23,7 @@ enum {
     R_AND, R_OR, R_XOR, R_ANDNOT, R_SHL, R_SHR,
     R_STRJOIN, R_STRSLICE, R_PUTCHAR, R_CALLR,
     R_PANICSET, R_PANICJ, R_RECOVER, R_PANICEND,
-    R_STRALLOC, R_STRTOP, R_STRSETTOP
+    R_STRALLOC
 };
 
 enum {
@@ -82,7 +82,7 @@ static int spill_limit = 16;    /* RIR2 window; RIR3 raises it */
 static int global_limit = 512;
 static int panic_flag, panic_tag, panic_val;
 
-#define AMAX 1024
+#define AMAX 2048
 static uint8_t arena[AMAX];
 static uint8_t arena_init[AMAX];
 static int arena_size;
@@ -172,10 +172,39 @@ static int arena_cat(int dst, int src, int cap)
     return dl + sl;
 }
 
-/* RIR3 dynamic strings: the last four arena bytes are a little-endian bump
- * top, and STRJOIN/STRSLICE append NUL-terminated bytes after the literals
- * (offset 0 is the empty string). */
-static int arena_top(void)
+/* RIR3 dynamic strings use a first-fit block allocator over the bytes after
+ * the literals.  A 4-byte header precedes each payload: size in bytes (a
+ * multiple of four), an allocated flag and a mark bit.  Offset 0 is the empty
+ * string.  Dead strings are reclaimed by a conservative mark-sweep pass when
+ * allocation fails. */
+#define AB_SIZE_MASK 0x3fffffffu
+#define AB_ALLOC     0x40000000u
+#define AB_MARK      0x80000000u
+
+static int arena_start;
+
+static unsigned ablk_get(int p)
+{
+    return (unsigned)arena[p] | ((unsigned)arena[p + 1] << 8) |
+           ((unsigned)arena[p + 2] << 16) | ((unsigned)arena[p + 3] << 24);
+}
+
+static void ablk_set(int p, unsigned h)
+{
+    arena[p] = (uint8_t)h;
+    arena[p + 1] = (uint8_t)(h >> 8);
+    arena[p + 2] = (uint8_t)(h >> 16);
+    arena[p + 3] = (uint8_t)(h >> 24);
+}
+
+static int ablk_size(unsigned h)
+{
+    return (int)(h & AB_SIZE_MASK);
+}
+
+static void arena_gc(void);
+
+static int arena_initial(void)
 {
     int b = arena_size - 4;
 
@@ -185,25 +214,50 @@ static int arena_top(void)
                  ((uint32_t)arena[b + 2] << 16) | ((uint32_t)arena[b + 3] << 24));
 }
 
-static void arena_set_top(int t)
+static void arena_reset(void)
 {
-    int b = arena_size - 4;
+    int used = arena_initial();
+    int start = (used + 3) & ~3;
 
-    arena[b] = (uint8_t)t;
-    arena[b + 1] = (uint8_t)(t >> 8);
-    arena[b + 2] = (uint8_t)(t >> 16);
-    arena[b + 3] = (uint8_t)(t >> 24);
+    if (start < 4)
+        start = 4;
+    if (start + 8 > arena_size) {
+        arena_start = arena_size;
+        return;
+    }
+    arena_start = start;
+    ablk_set(start, (unsigned)((arena_size - start) & ~3));
 }
 
 static int arena_alloc(int n)
 {
-    int t = arena_top();
-    int limit = arena_size - 4;
+    int need, pass, p, limit = arena_size;
 
-    if (limit < 1 || n < 0 || t < 1 || t > limit || n > limit - t)
+    if (n < 0)
         return -1;
-    arena_set_top(t + n);
-    return t;
+    need = (n + 4 + 3) & ~3;
+    for (pass = 0; pass < 2; pass++) {
+        for (p = arena_start; p + 4 <= limit; ) {
+            unsigned h = ablk_get(p);
+            int sz = ablk_size(h);
+
+            if (sz < 4 || p + sz > limit)
+                return -1;
+            if (!(h & AB_ALLOC) && sz >= need) {
+                if (sz - need >= 8) {
+                    ablk_set(p, (unsigned)need | AB_ALLOC);
+                    ablk_set(p + need, (unsigned)(sz - need));
+                } else {
+                    ablk_set(p, (unsigned)sz | AB_ALLOC);
+                }
+                return p + 4;
+            }
+            p += sz;
+        }
+        if (pass == 0)
+            arena_gc();
+    }
+    return -1;
 }
 
 static int arena_join(int a, int b)
@@ -458,6 +512,110 @@ static void gc_collect(void)
     gc_count++;
 }
 
+static void arena_mark_value(int w)
+{
+    int p, limit = arena_size;
+
+    if (w < arena_start + 4 || w >= limit)
+        return;
+    for (p = arena_start; p + 4 <= limit; ) {
+        unsigned h = ablk_get(p);
+        int sz = ablk_size(h);
+
+        if (sz < 4 || p + sz > limit)
+            return;
+        if ((h & AB_ALLOC) && p + 4 == w) {
+            ablk_set(p, h | AB_MARK);
+            return;
+        }
+        p += sz;
+    }
+}
+
+static void arena_gc(void)
+{
+    int p, limit = arena_size;
+
+    if (arena_start + 4 > limit)
+        return;
+    gc_collect();
+    for (p = arena_start; p + 4 <= limit; ) {
+        unsigned h = ablk_get(p);
+        int sz = ablk_size(h);
+
+        if (sz < 4 || p + sz > limit)
+            return;
+        ablk_set(p, h & ~AB_MARK);
+        p += sz;
+    }
+
+    for (p = 0; p < heap_base; p++)
+        arena_mark_value(g[p]);
+    for (int f = 0; f < NFRAME; f++) {
+        for (int i = 0; i < NREG; i++)
+            arena_mark_value(frames[f].r[i]);
+        for (int i = 0; i < NSPILL; i++)
+            arena_mark_value(frames[f].spill[i]);
+    }
+    for (int i = 0; i < 16; i++)
+        arena_mark_value(argbuf[i]);
+    if (panic_flag && panic_tag == 2)
+        arena_mark_value(panic_val);
+    for (p = heap_base; p < heap_end; ) {
+        unsigned h = (unsigned)g[p];
+        int sz = (int)(h & HB_SIZE_MASK);
+
+        if (sz < 2 || p + sz > heap_end)
+            break;
+        if (h & HB_ALLOC) {
+            for (int i = 1; i < sz; i++)
+                arena_mark_value(g[p + i]);
+        }
+        p += sz;
+    }
+
+    p = arena_start;
+    while (p + 4 <= limit) {
+        unsigned h = ablk_get(p);
+        int sz = ablk_size(h);
+
+        if (sz < 4 || p + sz > limit)
+            break;
+        if (!(h & AB_MARK))
+            h &= ~AB_ALLOC;
+        else
+            h &= ~AB_MARK;
+        ablk_set(p, h);
+        p += sz;
+    }
+
+    p = arena_start;
+    {
+        int prev_free = -1;
+
+        while (p + 4 <= limit) {
+            unsigned h = ablk_get(p);
+            int sz = ablk_size(h);
+
+            if (sz < 4 || p + sz > limit)
+                break;
+            if (!(h & AB_ALLOC)) {
+                if (prev_free >= 0) {
+                    unsigned ph = ablk_get(prev_free);
+
+                    ablk_set(prev_free, (unsigned)(ablk_size(ph) + sz));
+                    p += sz;
+                    continue;
+                }
+                prev_free = p;
+            } else {
+                prev_free = -1;
+            }
+            p += sz;
+        }
+    }
+}
+
 static int heap_alloc(int words)
 {
     int need, p;
@@ -668,6 +826,7 @@ int main(int argc, char **argv)
         memset(arena, 0, sizeof arena);
         if (arena_size > 0)
             memcpy(arena, arena_init, (size_t)arena_size);
+        arena_reset();
         panic_flag = 0;
         nframe = 0;
         regs = frames[0].r;
@@ -839,19 +998,6 @@ int main(int argc, char **argv)
                     return 1;
                 }
                 r[q.d] = p;
-                break;
-            }
-            case R_STRTOP:
-                r[q.d] = arena_top();
-                break;
-            case R_STRSETTOP: {
-                int t = r[q.a];
-
-                if (t < 1 || t > arena_size - 4) {
-                    puts("arena bounds\n");
-                    return 1;
-                }
-                arena_set_top(t);
                 break;
             }
             case R_LOADL:

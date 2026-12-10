@@ -121,7 +121,8 @@ register allocator's spill slots, starting after the nine RIR slots.
 
 The RIR2 input is **not** held in memory: the instruction array is read
 through a 4 KiB sliding block, and the function table, string pool (1 KiB) and
-arena (512 B) are each copied once.  `RIR_MAX` stays as an input size check, so
+arena (512 B for RIR2 `csc` images, 2 KiB for RIR3 `gsc` images) are each
+copied once.  `RIR_MAX` stays as an input size check, so
 the accepted images are the same as before; only the buffer is gone.  On the
 board that moved `rcc`'s BSS from 71.9 KiB to 37.6 KiB and the window from
 124 KiB to 88 KiB, for about 2% more compile time on the host (nine extra

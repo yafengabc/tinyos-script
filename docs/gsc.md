@@ -84,8 +84,9 @@ source.go --gsc--> RIR3 --rvm--> run
   arena, supports `%w`, and `errors.Unwrap` returns the wrapped error (`nil`
   when there is none).  `%w` with a nil error formats as `%!w(<nil>)`.
   `errors.Is` and `errors.As` walk the unwrap chain; custom `Is`/`As` methods
-  are rejected.  Error messages are never
-  reclaimed, so creating errors in a long loop eventually panics with code 8.
+  are rejected.  Error messages are ordinary arena blocks and are reclaimed
+  when unreachable; conservative marking can still retain some under heavy
+  mixed workloads, and true exhaustion panics with code 8.
 - String indexing (`s[i]`), `len(string)`, `==`/`!=`, concatenation with `+`
   (including `+=`), substring slicing `s[lo:hi]`, `s[lo:]` and `s[:hi]` with
   bounds checks, and numeric `int`-family conversions.
@@ -124,12 +125,15 @@ very large bodies must be split into helper functions.
 it does not.  `gsc` clears temporaries and registers between statements so the
 conservative collector does not pin dead slices.
 
-Strings live in a 1 KiB arena.  Offset 0 is the empty string, literals follow,
-and `+`/substring results grow forward from there into 512 bytes of reserved
-space; the last four bytes hold the bump top.  Dynamic strings are never
-reclaimed, so a long loop that concatenates will eventually panic with code 8;
-the arena resets when the program restarts.  The same limit bounds total
-literal bytes.
+Strings live in a 2 KiB arena.  Offset 0 is the empty string and literals
+follow.  Dynamic strings are blocks with a four-byte header after the
+literals; `+`, substrings and `fmt.Errorf` use a first-fit allocator.  When
+allocation fails, a conservative mark-sweep over globals, heap payloads,
+frames, the ARG buffer and the panic value frees unreachable blocks and
+coalesces neighbours.  Marking uses untagged offsets, so some dead strings
+can be retained under heavy mixed workloads; true exhaustion still panics
+with code 8, and the arena resets when the program restarts.  The same limit
+bounds total literal bytes.
 
 ## Native backend
 
@@ -152,59 +156,61 @@ Generated RV32 native images (LZ4TOS, stored):
 
 | case | text | .tos |
 |---|---:|---:|
-| `alloc` | 6 456 | 7 298 |
-| `append` | 7 240 | 8 085 |
-| `appends` | 28 156 | 29 079 |
-| `arith` | 6 752 | 7 587 |
-| `array` | 30 260 | 31 199 |
-| `bitops` | 8 136 | 8 984 |
-| `closure` | 16 644 | 17 530 |
-| `decls` | 6 384 | 7 230 |
-| `defer` | 18 292 | 19 184 |
-| `embed` | 15 488 | 16 357 |
-| `errorf` | 62 460 | 63 718 |
-| `errors` | 10 124 | 10 992 |
-| `errors2` | 17 216 | 18 104 |
-| `errorsis` | 22 144 | 23 100 |
-| `fallthrough` | 5 952 | 6 784 |
-| `fmt` | 5 180 | 6 021 |
-| `fmtwidth` | 13 000 | 14 012 |
-| `fnval` | 18 436 | 19 353 |
-| `gc` | 6 504 | 7 346 |
-| `gc2` | 10 076 | 10 928 |
-| `gcappend` | 7 840 | 8 679 |
-| `genslice` | 14 636 | 15 510 |
-| `global` | 5 492 | 6 342 |
-| `globalgc` | 7 588 | 8 438 |
-| `hello` | 4 592 | 5 427 |
-| `iface` | 37 012 | 38 086 |
-| `lang` | 6 464 | 7 310 |
-| `loopcapture` | 27 772 | 28 693 |
-| `map` | 13 076 | 13 976 |
-| `mapint` | 15 712 | 16 586 |
-| `mapk` | 6 348 | 7 185 |
-| `mapkey` | 18 500 | 19 393 |
-| `maplit` | 5 992 | 6 836 |
-| `mapok` | 9 272 | 10 137 |
-| `maprange` | 11 316 | 12 189 |
-| `mapval` | 10 912 | 11 775 |
-| `methodval` | 26 360 | 27 292 |
-| `multi` | 10 460 | 11 314 |
-| `named` | 14 428 | 15 297 |
-| `nested` | 20 020 | 20 919 |
-| `panic` | 7 904 | 8 804 |
-| `ptr` | 13 356 | 14 221 |
-| `range` | 6 992 | 7 832 |
-| `rangeint` | 7 104 | 7 940 |
-| `slice` | 9 656 | 10 510 |
-| `stridx` | 5 868 | 6 708 |
-| `strings` | 12 996 | 13 928 |
-| `struct` | 7 492 | 8 342 |
-| `switch` | 7 948 | 8 796 |
-| `typeswitch` | 40 972 | 42 074 |
-| `variadic` | 17 984 | 18 883 |
+| `alloc` | 8 008 | 10 390 |
+| `append` | 8 792 | 11 177 |
+| `appends` | 29 708 | 32 171 |
+| `arenagc` | 7 580 | 9 956 |
+| `arith` | 8 304 | 10 679 |
+| `array` | 31 812 | 34 291 |
+| `bitops` | 9 688 | 12 077 |
+| `closure` | 18 196 | 20 622 |
+| `decls` | 7 936 | 10 310 |
+| `defer` | 19 852 | 22 276 |
+| `embed` | 17 040 | 19 449 |
+| `errorf` | 60 200 | 62 787 |
+| `errorgc` | 9 516 | 11 900 |
+| `errors` | 11 676 | 14 068 |
+| `errors2` | 18 768 | 21 184 |
+| `errorsis` | 22 696 | 25 136 |
+| `fallthrough` | 7 504 | 9 876 |
+| `fmt` | 6 732 | 9 105 |
+| `fmtwidth` | 14 552 | 16 960 |
+| `fnval` | 19 988 | 22 421 |
+| `gc` | 8 056 | 10 438 |
+| `gc2` | 11 628 | 14 020 |
+| `gcappend` | 9 392 | 11 771 |
+| `genslice` | 16 188 | 18 598 |
+| `global` | 7 052 | 9 426 |
+| `globalgc` | 9 148 | 11 530 |
+| `hello` | 6 144 | 8 511 |
+| `iface` | 38 564 | 41 070 |
+| `lang` | 8 016 | 10 390 |
+| `loopcapture` | 29 324 | 31 785 |
+| `map` | 14 628 | 17 040 |
+| `mapint` | 17 264 | 19 674 |
+| `mapk` | 7 900 | 10 277 |
+| `mapkey` | 20 052 | 22 485 |
+| `maplit` | 7 544 | 9 924 |
+| `mapok` | 10 824 | 13 217 |
+| `maprange` | 12 868 | 15 273 |
+| `mapval` | 12 464 | 14 855 |
+| `methodval` | 27 912 | 30 372 |
+| `multi` | 12 012 | 14 406 |
+| `named` | 15 980 | 18 389 |
+| `nested` | 21 572 | 24 011 |
+| `panic` | 9 456 | 11 836 |
+| `ptr` | 14 916 | 17 329 |
+| `range` | 8 544 | 10 920 |
+| `rangeint` | 8 656 | 11 032 |
+| `slice` | 11 208 | 13 602 |
+| `stridx` | 7 432 | 9 812 |
+| `strings` | 14 552 | 16 960 |
+| `struct` | 9 044 | 11 434 |
+| `switch` | 9 500 | 11 884 |
+| `typeswitch` | 42 524 | 45 037 |
+| `variadic` | 19 536 | 21 955 |
 
-All fifty-one were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All fifty-three were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test
@@ -242,14 +248,15 @@ python tools/check_target_build.py --tos ../TinyOS
 | `.bss` | 19 812 | 35 212 |
 
 The extra BSS is `g[]` 2048 words (8 KiB), 32 frames × (16+48) words
-(8 KiB), the 1024-entry mark stack (4 KiB), the 1 KiB string arena and a few
-counters.  With the 8 KiB stack and code, the RIR3 interpreter needs roughly
+(8 KiB), the 1024-entry mark stack (4 KiB), the 2 KiB string arena plus its
+initial image copy, and a few counters.  With the 8 KiB stack and code, the
+RIR3 interpreter needs roughly
 a **64 KiB window** instead of 32 KiB.  C3/RP2350 have room; the RP2040's
 136 KiB user area also fits.
 
 ## Next steps
 
 1. RIR3 in the two Thumb backends, then measure the 64K window on RP2040/M33.
-2. Reclamation of dead arena strings and non-empty interface cases.
+2. Tagged string offsets for precise reclamation, and non-empty interface cases.
 3. Port `gsc` to C only if the on-board edit/compile workflow is required;
    the RIR/VM split means TinyOS already runs the output.

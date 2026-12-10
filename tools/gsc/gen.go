@@ -4494,9 +4494,6 @@ func (g *gen) evalErrorf(x *ast.CallExpr) value {
 	box := g.alloc(1)
 	accSlot := g.alloc(1)
 	wrapSlot := g.alloc(1)
-	arenaStart := g.alloc(1)
-	g.emit(opSTRTOP, 0, 0, 0, 0)
-	g.store(0, arenaStart)
 	haveAcc := false
 	cv := g.c.info.Types[x.Args[0]].Value
 	if cv == nil || cv.Kind() != constant.String {
@@ -4655,20 +4652,9 @@ func (g *gen) evalErrorf(x *ast.CallExpr) value {
 		g.emit(opCONST, 0, 0, 0, 0)
 		g.store(0, accSlot)
 	}
-	base := g.tempTop
-	l := g.alloc(1)
-	g.load(accSlot, 0)
-	g.emit(opSTRLEN, 0, 0, 0, 1)
-	g.store(1, l)
-	g.copyStringAt(value{slot: accSlot, typ: types.Typ[types.String]}, arenaStart, l)
-	g.storeByteAt(g.addSlots(arenaStart, l), 0)
-	next := g.addConstSlot(g.addSlots(arenaStart, l), 1)
-	g.load(next, 0)
-	g.emit(opSTRSETTOP, 0, 0, 0, 0)
-	g.tempTop = base
-	msg := value{slot: arenaStart, typ: types.Typ[types.String]}
+	msg := value{slot: accSlot, typ: types.Typ[types.String]}
 	out := g.makeError(box, msg, wrapped, hasWrap)
-	g.tempTop = saved + 4
+	g.tempTop = saved + 3
 	return out
 }
 

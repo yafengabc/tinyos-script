@@ -17,7 +17,7 @@ import (
 const (
 	magicRIR3 = 0x33524952 // "RIR3" little-endian
 	maxGSize  = 2048
-	maxDSize  = 1024
+	maxDSize  = 2048
 	maxSlots  = 48
 )
 
@@ -306,18 +306,15 @@ func (c *compiler) write(path string) error {
 		return fmt.Errorf("string data too large (arena %d bytes, max %d)",
 			len(c.im.arena), maxDSize-4)
 	}
-	// Reserve 512 bytes of dynamic string space and keep four bytes at the
-	// end of the arena for the bump top.
+	// Fill the image's arena to the maximum size; the bytes after the
+	// literals are the managed dynamic-string region.
 	used := len(c.im.arena)
 	if used < 1 {
 		return fmt.Errorf("internal: string arena header missing")
 	}
-	target := used + 512 + 4
-	if target > maxDSize {
-		target = maxDSize
-	}
+	target := maxDSize
 	if target < used+4 {
-		target = used + 4
+		return fmt.Errorf("string data too large (arena %d bytes, max %d)", used, maxDSize)
 	}
 	if len(c.im.arena) < target {
 		c.im.arena = append(c.im.arena, make([]byte, target-len(c.im.arena))...)

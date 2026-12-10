@@ -33,7 +33,7 @@ the program's own output, so tests that compare both sides strip this line.
 | Instructions (whole program) | paged from the image; header cap 65,536 |
 | Global words | 512 |
 | String pool | 1024 B |
-| Mutable arena | 512 B |
+| Mutable arena | 512 B (RIR2), 2 KiB (RIR3) |
 | Functions | 256 |
 | Spill slots per frame | 16 |
 | Call frames | 32 |

@@ -14,6 +14,7 @@ enum {
 #define GC_SP_OFF    (data_g_bytes + 0)
 #define GC_FAIL_OFF  (data_g_bytes + 4)
 #define GC_TOP_OFF   (data_g_bytes + 8)
+#define ARENA_START_OFF (data_g_bytes + 12)
 #define GC_STACK_OFF (data_g_bytes + 16)
 
 #define HB_ALLOC 0x40000000u
@@ -213,6 +214,7 @@ static void cond_jump_zero(int rs, int target)
 static int L_bounds, L_pi, L_pin, L_picommon, L_par, L_capture, L_gc;
 static int L_scmp, L_slen, L_scpy, L_scat, L_atoi;
 static int L_join, L_slice, L_salloc, L_bcopy, L_pchar, L_functab;
+static int L_agc;
 static int L_fmul, L_fdiv, L_fix, L_fixn0, L_fixn;
 static int rodata_msg, rodata_p10, rodata_empty, rodata_panic;
 static int data_bss_size;
@@ -865,18 +867,6 @@ static void emit_insn(int fid, int pc)
         e_la(X_T3, data_arena);
         e_sub(rreg(d), X_A0, X_T3);
         break;
-    case R_STRTOP:
-        e_la(X_T3, data_arena);
-        e_li(X_T4, dsize - 4);
-        e_add(X_T3, X_T3, X_T4);
-        e_lw(rreg(d), 0, X_T3);
-        break;
-    case R_STRSETTOP:
-        e_la(X_T3, data_arena);
-        e_li(X_T4, dsize - 4);
-        e_add(X_T3, X_T3, X_T4);
-        e_sw(rreg(a), 0, X_T3);
-        break;
     case R_FMUL:
         e_mv(X_A0, rreg(a));
         e_mv(X_A1, rreg(b));
@@ -1313,22 +1303,74 @@ static void emit_string_helpers(void)
         e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
     }
 
-    /* A0 = bytes, returns the new string pointer in A0. */
+    /* A0 = payload bytes, returns the new string pointer in A0. */
     bind_label(L_salloc);
     {
-        int fail = new_label();
-        e_la(X_T0, data_arena);
-        e_li(X_T3, dsize - 4);            /* dynamic limit */
-        e_add(X_T0, X_T0, X_T3);          /* address of the bump top */
-        e_lw(X_T1, 0, X_T0);
-        e_add(X_T2, X_T1, X_A0);          /* new top */
-        e_branch_to(6, X_T2, X_T1, fail); /* overflow */
-        e_branch_to(6, X_T3, X_T2, fail); /* limit < new top */
-        e_sw(X_T2, 0, X_T0);
-        e_la(X_T4, data_arena);
-        e_add(X_A0, X_T4, X_T1);
+        int retry = new_label(), aloop = new_label(), nextb = new_label();
+        int whole = new_label(), got = new_label(), fail = new_label();
+        int panic8 = new_label();
+
+        e_addi(X_SP, X_SP, -32);
+        e_sw(X_RA, 28, X_SP);
+        e_sw(X_A0, 0, X_SP);
+        e_sw(X_S0, 4, X_SP);
+        e_sw(X_S1, 8, X_SP);
+        e_sw(X_S2, 12, X_SP);
+        e_addi(X_T0, X_A0, 7);
+        e_srli(X_T0, X_T0, 2);
+        e_slli(X_T0, X_T0, 2);           /* need = align4(n + 4) */
+        e_li(X_S2, 0);                   /* retry flag */
+
+        bind_label(retry);
+        e_la(X_T1, data_g);
+        e_li(X_T2, ARENA_START_OFF);
+        e_add(X_T1, X_T1, X_T2);
+        e_lw(X_S1, 0, X_T1);             /* start offset */
+        e_la(X_S0, data_arena);
+        e_mv(X_T6, X_S1);                /* p */
+
+        bind_label(aloop);
+        e_li(X_T1, dsize);
+        e_branch_to(7, X_T6, X_T1, fail);
+        e_add(X_T2, X_S0, X_T6);
+        e_lw(X_T3, 0, X_T2);             /* header */
+        e_li(X_T4, HB_MASK);
+        e_and(X_T1, X_T3, X_T4);         /* size */
+        e_li(X_T4, HB_ALLOC);
+        e_and(X_T5, X_T3, X_T4);
+        e_branch_to(1, X_T5, X_ZERO, nextb);
+        e_branch_to(6, X_T1, X_T0, nextb);
+        e_sub(X_T5, X_T1, X_T0);         /* extra */
+        e_li(X_T4, 8);
+        e_branch_to(6, X_T5, X_T4, whole);
+        e_li(X_T4, HB_ALLOC);
+        e_or(X_T4, X_T4, X_T0);
+        e_sw(X_T4, 0, X_T2);
+        e_add(X_T4, X_T2, X_T0);
+        e_sw(X_T5, 0, X_T4);
+        e_j(got);
+        bind_label(whole);
+        e_li(X_T4, HB_ALLOC);
+        e_or(X_T4, X_T3, X_T4);
+        e_sw(X_T4, 0, X_T2);
+        bind_label(got);
+        e_add(X_A0, X_S0, X_T6);
+        e_addi(X_A0, X_A0, 4);
+        e_lw(X_RA, 28, X_SP);
+        e_lw(X_S0, 4, X_SP);
+        e_lw(X_S1, 8, X_SP);
+        e_lw(X_S2, 12, X_SP);
+        e_addi(X_SP, X_SP, 32);
         e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
+        bind_label(nextb);
+        e_add(X_T6, X_T6, X_T1);
+        e_j(aloop);
         bind_label(fail);
+        e_branch_to(1, X_S2, X_ZERO, panic8);
+        e_li(X_S2, 1);
+        e_call(L_agc);
+        e_j(retry);
+        bind_label(panic8);
         e_li(X_A0, 8);
         e_call(L_pi);
         e_li(X_A0, 1);
@@ -1805,6 +1847,250 @@ static void emit_mark_value(void)
     bind_label(skip);
 }
 
+static void emit_arena_mark_value(void)
+{
+    int loop = new_label(), next = new_label(), done = new_label();
+
+    e_la(X_T0, data_g);
+    e_li(X_T1, ARENA_START_OFF);
+    e_add(X_T0, X_T0, X_T1);
+    e_lw(X_T0, 0, X_T0);                 /* start */
+    e_addi(X_T1, X_T0, 4);
+    e_branch_to(6, X_A0, X_T1, done);    /* value < start + 4 */
+    e_li(X_T2, dsize);
+    e_branch_to(7, X_A0, X_T2, done);    /* value >= dsize */
+    e_la(X_T3, data_arena);
+    bind_label(loop);
+    e_li(X_T1, dsize);
+    e_branch_to(7, X_T0, X_T1, done);    /* p >= dsize */
+    e_add(X_T1, X_T3, X_T0);
+    e_lw(X_T4, 0, X_T1);                 /* header */
+    e_li(X_T5, HB_MASK);
+    e_and(X_T2, X_T4, X_T5);             /* size */
+    e_li(X_T5, HB_ALLOC);
+    e_and(X_T5, X_T4, X_T5);
+    e_branch_to(0, X_T5, X_ZERO, next);  /* free block */
+    e_addi(X_T5, X_T0, 4);
+    e_branch_to(1, X_T5, X_A0, next);    /* payload mismatch */
+    e_li(X_T5, HB_MARK);
+    e_or(X_T4, X_T4, X_T5);
+    e_sw(X_T4, 0, X_T1);
+    e_j(done);
+    bind_label(next);
+    e_add(X_T0, X_T0, X_T2);
+    e_j(loop);
+    bind_label(done);
+}
+
+static void emit_arena_gc_helper(void)
+{
+    int clear = new_label(), clear_done = new_label();
+    int glob = new_label(), glob_done = new_label();
+    int stk = new_label(), stk_done = new_label();
+    int arg = new_label(), arg_done = new_label();
+    int heap = new_label(), heap_next = new_label(), heap_done = new_label();
+    int pay = new_label();
+    int sweep = new_label(), unmarked = new_label(), store = new_label();
+    int sweep_done = new_label();
+    int coal = new_label(), coal_next = new_label(), coal_alloc = new_label();
+    int coal_merge = new_label(), coal_done = new_label();
+
+    bind_label(L_agc);
+    e_addi(X_SP, X_SP, -56);
+    e_sw(X_RA, 0, X_SP);
+    e_sw(X_T0, 4, X_SP);
+    e_sw(X_T1, 8, X_SP);
+    e_sw(X_T2, 12, X_SP);
+    e_sw(X_T3, 16, X_SP);
+    e_sw(X_T4, 20, X_SP);
+    e_sw(X_T5, 24, X_SP);
+    e_sw(X_T6, 28, X_SP);
+    e_sw(X_S0, 32, X_SP);
+    e_sw(X_S1, 36, X_SP);
+    e_sw(X_S2, 40, X_SP);
+    e_sw(X_S3, 44, X_SP);
+
+    e_call(L_gc);
+
+    /* clear marks */
+    e_la(X_S1, data_arena);
+    e_la(X_T0, data_g);
+    e_li(X_T1, ARENA_START_OFF);
+    e_add(X_T0, X_T0, X_T1);
+    e_lw(X_S0, 0, X_T0);
+    bind_label(clear);
+    e_li(X_T0, dsize);
+    e_branch_to(7, X_S0, X_T0, clear_done);
+    e_add(X_T1, X_S1, X_S0);
+    e_lw(X_T2, 0, X_T1);
+    e_li(X_T3, 0x7fffffff);
+    e_and(X_T2, X_T2, X_T3);
+    e_sw(X_T2, 0, X_T1);
+    e_add(X_S0, X_S0, X_T2);
+    e_j(clear);
+    bind_label(clear_done);
+
+    /* roots: static globals */
+    e_li(X_S0, 0);
+    bind_label(glob);
+    e_li(X_T0, hbase);
+    e_branch_to(7, X_S0, X_T0, glob_done);
+    e_la(X_T1, data_g);
+    e_slli(X_T2, X_S0, 2);
+    e_add(X_T1, X_T1, X_T2);
+    e_lw(X_A0, 0, X_T1);
+    emit_arena_mark_value();
+    e_addi(X_S0, X_S0, 1);
+    e_j(glob);
+    bind_label(glob_done);
+
+    /* roots: native stack from SP to the high-water mark */
+    e_mv(X_S0, X_SP);
+    e_la(X_T0, data_g);
+    e_li(X_T1, GC_TOP_OFF);
+    e_add(X_T0, X_T0, X_T1);
+    e_lw(X_S2, 0, X_T0);
+    bind_label(stk);
+    e_branch_to(7, X_S0, X_S2, stk_done);
+    e_lw(X_A0, 0, X_S0);
+    emit_arena_mark_value();
+    e_addi(X_S0, X_S0, 4);
+    e_j(stk);
+    bind_label(stk_done);
+
+    /* roots: ARG buffer */
+    e_li(X_S0, 0);
+    bind_label(arg);
+    e_li(X_T0, 16);
+    e_branch_to(7, X_S0, X_T0, arg_done);
+    e_la(X_T1, data_argbuf);
+    e_slli(X_T2, X_S0, 2);
+    e_add(X_T1, X_T1, X_T2);
+    e_lw(X_A0, 0, X_T1);
+    emit_arena_mark_value();
+    e_addi(X_S0, X_S0, 1);
+    e_j(arg);
+    bind_label(arg_done);
+
+    /* roots: payload words of every allocated heap block */
+    e_la(X_T0, data_g);
+    if (hbase) {
+        e_li(X_T1, hbase * 4);
+        e_add(X_T0, X_T0, X_T1);
+    }
+    e_lw(X_S0, 0, X_T0);                 /* p = first heap word */
+    bind_label(heap);
+    e_li(X_T0, gsize);
+    e_branch_to(7, X_S0, X_T0, heap_done);
+    e_la(X_T1, data_g);
+    e_slli(X_T2, X_S0, 2);
+    e_add(X_T1, X_T1, X_T2);
+    e_mv(X_S2, X_T1);                    /* header address */
+    e_lw(X_T2, 0, X_T1);                 /* header */
+    e_li(X_T3, HB_MASK);
+    e_and(X_S3, X_T2, X_T3);             /* size */
+    e_li(X_T3, 2);
+    e_branch_to(6, X_S3, X_T3, heap_done);
+    e_lw(X_T3, 0, X_T1);
+    e_li(X_T4, HB_ALLOC);
+    e_and(X_T3, X_T3, X_T4);
+    e_branch_to(0, X_T3, X_ZERO, heap_next);
+    e_li(X_T4, 1);
+    e_sw(X_T4, 48, X_SP);                /* i */
+    bind_label(pay);
+    e_lw(X_T4, 48, X_SP);
+    e_branch_to(7, X_T4, X_S3, heap_next);
+    e_slli(X_T5, X_T4, 2);
+    e_add(X_T5, X_S2, X_T5);
+    e_lw(X_A0, 0, X_T5);
+    emit_arena_mark_value();
+    e_lw(X_T4, 48, X_SP);
+    e_addi(X_T4, X_T4, 1);
+    e_sw(X_T4, 48, X_SP);
+    e_j(pay);
+    bind_label(heap_next);
+    e_add(X_S0, X_S0, X_S3);
+    e_j(heap);
+    bind_label(heap_done);
+
+    /* sweep: unmarked blocks become free; clear all mark bits */
+    e_la(X_T0, data_g);
+    e_li(X_T1, ARENA_START_OFF);
+    e_add(X_T0, X_T0, X_T1);
+    e_lw(X_S0, 0, X_T0);
+    bind_label(sweep);
+    e_li(X_T0, dsize);
+    e_branch_to(7, X_S0, X_T0, sweep_done);
+    e_add(X_T1, X_S1, X_S0);
+    e_lw(X_T2, 0, X_T1);
+    e_li(X_T3, HB_MARK);
+    e_and(X_T4, X_T2, X_T3);
+    e_branch_to(0, X_T4, X_ZERO, unmarked);
+    e_li(X_T3, 0x7fffffff);
+    e_and(X_T2, X_T2, X_T3);
+    e_j(store);
+    bind_label(unmarked);
+    e_li(X_T3, HB_MASK);
+    e_and(X_T2, X_T2, X_T3);
+    bind_label(store);
+    e_sw(X_T2, 0, X_T1);
+    e_li(X_T3, HB_MASK);
+    e_and(X_T3, X_T2, X_T3);
+    e_add(X_S0, X_S0, X_T3);
+    e_j(sweep);
+    bind_label(sweep_done);
+
+    /* coalesce adjacent free blocks */
+    e_la(X_T0, data_g);
+    e_li(X_T1, ARENA_START_OFF);
+    e_add(X_T0, X_T0, X_T1);
+    e_lw(X_S0, 0, X_T0);
+    e_li(X_S2, -1);                      /* previous free offset */
+    bind_label(coal);
+    e_li(X_T0, dsize);
+    e_branch_to(7, X_S0, X_T0, coal_done);
+    e_add(X_T1, X_S1, X_S0);
+    e_lw(X_T2, 0, X_T1);
+    e_li(X_T3, HB_MASK);
+    e_and(X_T4, X_T2, X_T3);             /* size */
+    e_li(X_T3, HB_ALLOC);
+    e_and(X_T5, X_T2, X_T3);
+    e_branch_to(1, X_T5, X_ZERO, coal_alloc);
+    e_li(X_T3, -1);
+    e_branch_to(1, X_S2, X_T3, coal_merge);
+    e_mv(X_S2, X_S0);
+    e_j(coal_next);
+    bind_label(coal_merge);
+    e_add(X_T3, X_S1, X_S2);
+    e_lw(X_T5, 0, X_T3);
+    e_li(X_T6, HB_MASK);
+    e_and(X_T5, X_T5, X_T6);
+    e_add(X_T5, X_T5, X_T4);
+    e_sw(X_T5, 0, X_T3);
+    e_j(coal_next);
+    bind_label(coal_alloc);
+    e_li(X_S2, -1);
+    bind_label(coal_next);
+    e_add(X_S0, X_S0, X_T4);
+    e_j(coal);
+    bind_label(coal_done);
+
+    e_lw(X_RA, 0, X_SP);
+    e_lw(X_T0, 4, X_SP);
+    e_lw(X_T1, 8, X_SP);
+    e_lw(X_T2, 12, X_SP);
+    e_lw(X_T3, 16, X_SP);
+    e_lw(X_T4, 20, X_SP);
+    e_lw(X_T5, 24, X_SP);
+    e_lw(X_T6, 28, X_SP);
+    e_lw(X_S0, 32, X_SP);
+    e_lw(X_S1, 36, X_SP);
+    e_lw(X_S2, 40, X_SP);
+    e_lw(X_S3, 44, X_SP);
+    e_addi(X_SP, X_SP, 56);
+    e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
+}
+
 static void emit_gc_helper(void)
 {
     int clear = new_label(), clear_next = new_label(), clear_done = new_label();
@@ -2008,6 +2294,8 @@ static void emit_helpers(void)
     emit_capture_helper();
     if (rir3)
         emit_gc_helper();
+    if (rir3)
+        emit_arena_gc_helper();
     bind_label(L_bounds);
     e_la(X_A1, rodata_msg);
     e_li(X_A2, 7);
@@ -2151,6 +2439,45 @@ void rcc_arch_emit_body(void)
         e_li(X_T4, GC_TOP_OFF);
         e_add(X_T3, X_T3, X_T4);
         e_sw(X_SP, 0, X_T3);                 /* stack high-water mark */
+
+        /* initialise the managed string region after the literals */
+        {
+            int astart = new_label(), aspace = new_label(), adone = new_label();
+            int anone = new_label();
+
+            e_la(X_T3, data_arena);
+            e_li(X_T4, dsize - 4);
+            e_add(X_T3, X_T3, X_T4);
+            e_lw(X_T4, 0, X_T3);             /* initial literal end */
+            e_addi(X_T4, X_T4, 3);
+            e_srli(X_T4, X_T4, 2);
+            e_slli(X_T4, X_T4, 2);
+            e_li(X_T5, 4);
+            e_branch_to(7, X_T4, X_T5, astart);
+            e_li(X_T4, 4);
+            bind_label(astart);
+            e_addi(X_T5, X_T4, 8);
+            e_li(X_T6, dsize);
+            e_branch_to(6, X_T5, X_T6, aspace);
+            e_mv(X_T4, X_T6);
+            e_j(anone);
+            bind_label(aspace);
+            e_li(X_T5, dsize);
+            e_sub(X_T5, X_T5, X_T4);
+            e_srli(X_T5, X_T5, 2);
+            e_slli(X_T5, X_T5, 2);
+            e_la(X_T6, data_arena);
+            e_add(X_T6, X_T6, X_T4);
+            e_sw(X_T5, 0, X_T6);             /* one free string block */
+            e_j(adone);
+            bind_label(anone);
+            e_li(X_T4, dsize);
+            bind_label(adone);
+            e_la(X_T5, data_g);
+            e_li(X_T6, ARENA_START_OFF);
+            e_add(X_T5, X_T5, X_T6);
+            e_sw(X_T4, 0, X_T5);
+        }
     }
     e_call(func_label_for(main_fid));
     e_li(X_A7, 0);
@@ -2187,6 +2514,7 @@ void rcc_arch_init_labels(void)
     L_join = new_label();
     L_slice = new_label();
     L_salloc = new_label();
+    L_agc = new_label();
     L_bcopy = new_label();
     L_pchar = new_label();
     L_functab = new_label();

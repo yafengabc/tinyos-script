@@ -97,8 +97,6 @@ const (
 	opRECOVER
 	opPANICEND
 	opSTRALLOC
-	opSTRTOP
-	opSTRSETTOP
 )
 
 type ins struct {

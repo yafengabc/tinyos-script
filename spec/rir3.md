@@ -72,9 +72,7 @@ PANICSET val, tag            ; set the panic (tag 1 = int, 2 = string)
 PANICJ  target               ; branch when a panic is active
 RECOVER dst                  ; dst = 1 and clear the panic when active
 PANICEND                     ; print "panic: <value>" and exit
-STRALLOC n -> d              ; reserve n arena bytes, return their offset
-STRTOP dst                   ; read the arena bump top
-STRSETTOP src                ; write the arena bump top
+STRALLOC n -> d              ; allocate n arena bytes as a managed block
 ```
 
 `gsc` compiles panic/recover cooperatively: a `PANICSET` is followed by a
@@ -85,14 +83,14 @@ caller's `PANICJ` continues the unwind.  `main` ends with `PANICEND` when the
 flag survives.
 
 `gsc` images use the mutable arena for strings.  Offset 0 is the empty
-string, literals follow, and the last four arena bytes hold a little-endian
-bump top.  `STRJOIN`/`STRSLICE` append a NUL-terminated result at the top
-until the four-byte header is reached.  Exhaustion panics with code 8;
-nothing is reclaimed, and the image is reloaded from its initial bytes for
-each `rvm` rep.  `fmt.Errorf` builds its message in temporary arena space and
-then copies it down to the saved `STRTOP`, restoring the top with
-`STRSETTOP`; only the finished message survives.  Errors created in a long
-loop still accumulate their messages and eventually panic with code 8.
+string and literals follow.  Dynamic strings are allocated as blocks with a
+four-byte header (size plus allocated/mark bits) after the literals;
+`STRJOIN`/`STRSLICE`/`STRALLOC` use a first-fit allocator.  When allocation
+fails, a conservative mark-sweep over globals, heap payloads, frames, the ARG
+buffer and the panic value frees unreachable blocks and coalesces neighbours.
+Exhaustion still panics with code 8, and the image is reloaded from its initial
+bytes for each `rvm` rep.  `fmt.Errorf` builds its message from ordinary
+blocks, so messages become collectable once the error value dies.
 
 ## Roots and collection
 
@@ -123,6 +121,7 @@ overflow aborts the collection instead of freeing anything.
 | global words | 512 | 2048 |
 | spill slots | 16 | 48 |
 | heap | none | `gsize-hbase` words |
+| arena bytes | 512 | 2048 |
 | frames | 32 | 32 |
 | instruction cap | 65 536 | 65 536 |
 
