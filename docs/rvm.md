@@ -82,6 +82,31 @@ the interpreter is only for the small programs it can hold in memory.
 Exit status is 0 on success, 1 for a load error or a bounds failure, 2 for a
 usage error.
 
+## Interpreter speed
+
+The dispatch loop is a dense `switch` over the opcode enum; at `-O2` gcc
+turns it into a jump table and the loop costs roughly 14 cycles per RIR
+instruction on an ESP32-C3 at 160 MHz.  Two measurements on that board
+(`exec_ms`, `loop` = 2M iterations of `%`, `fib` = `fib(28)`, `array` =
+512x500):
+
+| rvm build | `.text` | `loop` x3 | `fib` x3 | `array` x3 |
+|---|---:|---:|---:|---:|
+| `-Oz` (C3 default) | 5,320 | 22,832 | 7,420 | 4,033 |
+| `-O2` | 6,478 | 20,862 | 6,953 | 3,692 |
+| `-O3` | 7,044 | 20,861 | — | 3,692 |
+
+`-O2` is 6-9% faster than `-Oz` for 1.2 KiB more text; `-O3` adds nothing.
+TinyOS selects the level with `user/rvm/opt` (the same per-program file
+`csa`, `py` and `sh` use).
+
+Structural variants measured on the same board were neutral or worse: a
+local `RIR` copy versus a `const RIR *` fetch (the pointer form defeats
+alias analysis and was ~0-4% slower), keeping the register-window pointer
+across iterations (gcc already does it), and turning the 32-bit immediates
+into a pool.  The remaining cost is dispatch itself; cutting instructions
+(superinstructions) is the lever, not the field width.
+
 ## Role in testing
 
 `rvm` is the golden model for `csc` and for the native backends: for every
