@@ -213,6 +213,10 @@ static void bind_label(int l)
 
 static int data_strpool, data_arena, data_g, data_argbuf, data_pwmreq;
 static int data_statbuf, data_panic;
+static int data_move_from, data_move_to;
+/* RV32 tagged-string compaction table (two word arrays). */
+#define MOVE_MAX   512
+#define MOVE_BYTES (MOVE_MAX * 4)
 static int data_va;
 
 /* ---- RIR program analysis ------------------------------------------- */
@@ -506,7 +510,11 @@ static void generate(void)
     int text_final, span, blen, fd;
 
     if (tagged)
-        die("tagged string images need --target x64 (RV32 backend not ported)");
+#if !defined(__riscv) && !defined(RCC_ARCH_RV32)
+        die("tagged string images need the RV32 or x64 backend");
+#else
+        ;   /* RV32 accepts tagged images; see rv32.inc */
+#endif
 
     data_strpool = new_label();
     data_arena = new_label();
@@ -515,6 +523,8 @@ static void generate(void)
     data_pwmreq = new_label();
     data_statbuf = new_label();
     data_panic = new_label();
+    data_move_from = new_label();
+    data_move_to = new_label();
     analyze();
     rcc_arch_init_labels();
     label_base = label_next;
@@ -538,7 +548,8 @@ static void generate(void)
     argbuf_off = (g_bytes + GC_META_BYTES + 3) & ~3;
     pwm_off = argbuf_off + 64;
     int panic_off = pwm_off + 12 + 8;
-    bss = panic_off + 12;
+    int move_off = panic_off + 12;
+    bss = move_off + (tagged ? 2 * MOVE_BYTES : 0);
 
     label_off[data_arena] = data_va;
     label_off[data_g] = data_va + arena_bytes;
@@ -546,6 +557,10 @@ static void generate(void)
     label_off[data_pwmreq] = data_va + arena_bytes + pwm_off;
     label_off[data_statbuf] = data_va + arena_bytes + pwm_off + 12;
     label_off[data_panic] = data_va + arena_bytes + panic_off;
+    if (tagged) {
+        label_off[data_move_from] = data_va + arena_bytes + move_off;
+        label_off[data_move_to] = data_va + arena_bytes + move_off + MOVE_BYTES;
+    }
     data_bss_size = bss;
 
     out_len = data_off + data_filesz;

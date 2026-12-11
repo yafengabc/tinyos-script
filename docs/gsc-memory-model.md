@@ -1,10 +1,9 @@
 # gsc memory model: tagged strings and compacting GC
 
-Status: phase 1 (tagged handles) and phase 3 (non-moving compaction) are
-implemented in `rvm` and the x64 backend, gated behind `gsc -tags`.  The RV32
-and Thumb backends reject tagged images with an explicit error until the
-assembly port lands.  Untagged images and the default test matrix are
-unchanged.
+Status: phase 1 (tagged handles) and phases 3/4 (non-moving compaction) are
+implemented in `rvm`, the x64 backend and the RV32 backend, gated behind
+`gsc -tags`.  The Thumb backends reject tagged images with an explicit error.
+Untagged images and the default test matrix are unchanged.
 
 This document is the plan for replacing the current conservative arena sweep
 with a precise, compacting collector.  It is deliberately separate from
@@ -163,8 +162,13 @@ This is an optimisation for precision, not a prerequisite for compaction.
 - **Phase 3**: done in x64 and `rvm` (mark, plan, fix roots, forward move,
   tail-free block).  The mixed 150-error + 300-concatenation workload now
   prints `item 149: ok` / `600` on both, with identical `gc=71`.
-- **Phase 4**: not started.  RV32/Thumb reject tagged images explicitly; the
-  assembly port can follow the working C reference in `src/x64rt.h`.
+- **Phase 4**: done in RV32.  The same mark/plan/fix/move algorithm is emitted
+  by `rv32.inc`; `tgcmix` (150 errors + 300 concatenations) and the tagged
+  `arenagc`/`errorgc`/`errorlive` cases pass on TinyOS QEMU.  While porting,
+  the arena collector's heap-payload scan was found to start from `g[hbase]`
+  (the block header) instead of word `hbase`, so no heap word was ever
+  scanned; tagged error messages in boxes exposed it.  Thumb still rejects
+  tagged images.
 
 ## Phases
 

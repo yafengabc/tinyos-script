@@ -21,6 +21,12 @@ enum {
 #define HB_MARK  0x80000000u
 #define HB_MASK  0x3fffffffu
 
+/* Tagged dynamic-string handles: bit 29 set, low bits are the payload
+ * offset.  Only emitted for images built with gsc -tags; untagged images
+ * never set the tag bit. */
+#define ARENA_TAG  0x20000000u
+#define ARENA_MASK 0x1fffffffu
+
 static int rreg(int n)
 {
     if (n >= 0 && n <= 1)
@@ -207,6 +213,33 @@ static void cond_jump_zero(int rs, int target)
     e_branch_to(1, rs, X_ZERO, skip);     /* bne rs, zero, skip */
     e_j(target);
     bind_label(skip);
+}
+
+/* Mask a (possibly tagged) string handle in place.  Emitted as nothing for
+ * untagged images, so their code is byte-for-byte unchanged. */
+static void e_smask(int reg)
+{
+    int skip;
+
+    if (!tagged)
+        return;
+    skip = new_label();
+    e_branch_to(4, reg, X_ZERO, skip);       /* blt reg, zero, skip */
+    e_li(X_T5, ARENA_TAG);
+    e_and(X_T5, reg, X_T5);
+    e_branch_to(0, X_T5, X_ZERO, skip);      /* beq, no tag */
+    e_li(X_T5, ARENA_MASK);
+    e_and(reg, reg, X_T5);
+    bind_label(skip);
+}
+
+/* Convert a raw arena payload offset in reg to a tagged handle. */
+static void e_tag(int reg)
+{
+    if (!tagged)
+        return;
+    e_li(X_T5, ARENA_TAG);
+    e_or(reg, reg, X_T5);
 }
 
 /* ---- emission -------------------------------------------------------- */
@@ -818,6 +851,7 @@ static void emit_insn(int fid, int pc)
         e_branch_to(4, rreg(b), X_ZERO, fail);   /* blt idx, zero, fail */
         e_li(X_T4, a);
         e_add(X_T4, X_T4, rreg(b));
+        e_smask(X_T4);
         e_li(X_T3, dsize);
         e_branch_to(6, X_T4, X_T3, ok);          /* bltu base+idx, dsize, ok */
         bind_label(fail);
@@ -866,6 +900,7 @@ static void emit_insn(int fid, int pc)
         e_call(L_salloc);
         e_la(X_T3, data_arena);
         e_sub(rreg(d), X_A0, X_T3);
+        e_tag(rreg(d));
         break;
     case R_FMUL:
         e_mv(X_A0, rreg(a));
@@ -1034,6 +1069,7 @@ static void emit_string_helpers(void)
 {
     int ret, loop;
     bind_label(L_slen);
+    e_smask(X_A0);
     ret = new_label();
     loop = new_label();
     e_li(X_T0, 0);
@@ -1054,6 +1090,8 @@ static void emit_string_helpers(void)
     e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
 
     bind_label(L_scmp);
+    e_smask(X_A0);
+    e_smask(X_A1);
     {
         int aempty = new_label(), aok = new_label();
         int bempty = new_label(), bok = new_label();
@@ -1110,6 +1148,8 @@ static void emit_string_helpers(void)
     }
 
     bind_label(L_scpy);
+    e_smask(X_A0);
+    e_smask(X_A1);
     {
         int r = new_label(), z = new_label(), src = new_label();
         int l = new_label(), term = new_label(), nn = new_label();
@@ -1165,6 +1205,8 @@ static void emit_string_helpers(void)
     }
 
     bind_label(L_scat);
+    e_smask(X_A0);
+    e_smask(X_A1);
     {
         int r = new_label(), z = new_label(), src = new_label();
         int l = new_label(), term = new_label(), nn = new_label();
@@ -1227,6 +1269,7 @@ static void emit_string_helpers(void)
     }
 
     bind_label(L_atoi);
+    e_smask(X_A0);
     {
         int zero = new_label(), skip = new_label(), s1 = new_label(), sign = new_label();
         int plus = new_label(), digits = new_label(), l = new_label();
@@ -1396,6 +1439,7 @@ static void emit_string_helpers(void)
         e_call(L_salloc);
         e_sw(X_A0, 16, X_SP);             /* destination */
         e_lw(X_A1, 0, X_SP);
+        e_smask(X_A1);
         e_la(X_T0, data_arena);
         e_add(X_A1, X_T0, X_A1);
         e_lw(X_A0, 16, X_SP);
@@ -1405,6 +1449,7 @@ static void emit_string_helpers(void)
         e_lw(X_T0, 8, X_SP);
         e_add(X_A0, X_A0, X_T0);
         e_lw(X_A1, 4, X_SP);
+        e_smask(X_A1);
         e_la(X_T0, data_arena);
         e_add(X_A1, X_T0, X_A1);
         e_lw(X_A2, 12, X_SP);
@@ -1418,6 +1463,7 @@ static void emit_string_helpers(void)
         e_lw(X_A0, 16, X_SP);
         e_la(X_T0, data_arena);
         e_sub(X_A0, X_A0, X_T0);
+        e_tag(X_A0);
         e_lw(X_RA, 28, X_SP);
         e_addi(X_SP, X_SP, 32);
         e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
@@ -1443,6 +1489,7 @@ static void emit_string_helpers(void)
         e_call(L_salloc);
         e_sw(X_A0, 12, X_SP);
         e_lw(X_A1, 0, X_SP);
+        e_smask(X_A1);
         e_la(X_T0, data_arena);
         e_add(X_A1, X_T0, X_A1);
         e_lw(X_T0, 4, X_SP);
@@ -1461,6 +1508,7 @@ static void emit_string_helpers(void)
         e_lw(X_A0, 12, X_SP);
         e_la(X_T0, data_arena);
         e_sub(X_A0, X_A0, X_T0);
+        e_tag(X_A0);
         e_lw(X_RA, 28, X_SP);
         e_addi(X_SP, X_SP, 32);
         e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
@@ -1851,6 +1899,14 @@ static void emit_arena_mark_value(void)
 {
     int loop = new_label(), next = new_label(), done = new_label();
 
+    if (tagged) {
+        e_branch_to(4, X_A0, X_ZERO, done);      /* negative */
+        e_li(X_T5, ARENA_TAG);
+        e_and(X_T5, X_A0, X_T5);
+        e_branch_to(0, X_T5, X_ZERO, done);      /* untagged */
+        e_li(X_T5, ARENA_MASK);
+        e_and(X_A0, X_A0, X_T5);
+    }
     e_la(X_T0, data_g);
     e_li(X_T1, ARENA_START_OFF);
     e_add(X_T0, X_T0, X_T1);
@@ -1882,21 +1938,175 @@ static void emit_arena_mark_value(void)
     bind_label(done);
 }
 
-static void emit_arena_gc_helper(void)
+/* Rewrite a root word after compaction.  A1 points at the word; S3 = number
+ * of move entries.  Clobbers T0-T5 and A0, leaves A1/S registers alone. */
+static void emit_arena_fix_value(void)
 {
-    int clear = new_label(), clear_done = new_label();
+    int loop = new_label(), next = new_label(), done = new_label();
+
+    if (!tagged)
+        return;
+    e_lw(X_A0, 0, X_A1);
+    e_branch_to(4, X_A0, X_ZERO, done);
+    e_li(X_T5, ARENA_TAG);
+    e_and(X_T5, X_A0, X_T5);
+    e_branch_to(0, X_T5, X_ZERO, done);
+    e_li(X_T5, ARENA_MASK);
+    e_and(X_A0, X_A0, X_T5);             /* old raw offset */
+    e_li(X_T0, 0);
+    bind_label(loop);
+    e_branch_to(5, X_T0, X_S3, done);    /* i >= n */
+    e_la(X_T1, data_move_from);
+    e_slli(X_T2, X_T0, 2);
+    e_add(X_T1, X_T1, X_T2);
+    e_lw(X_T2, 0, X_T1);
+    e_branch_to(1, X_T2, X_A0, next);    /* from[i] != old */
+    e_la(X_T1, data_move_to);
+    e_slli(X_T2, X_T0, 2);
+    e_add(X_T1, X_T1, X_T2);
+    e_lw(X_T2, 0, X_T1);
+    e_li(X_T5, ARENA_TAG);
+    e_or(X_T2, X_T2, X_T5);
+    e_sw(X_T2, 0, X_A1);
+    e_j(done);
+    bind_label(next);
+    e_addi(X_T0, X_T0, 1);
+    e_j(loop);
+    bind_label(done);
+}
+
+/* Walk the same roots as the mark pass.  fix=0 loads each word into A0 and
+ * marks it; fix=1 passes its address in A1 to emit_arena_fix_value. */
+static void emit_arena_scan_roots(int fix)
+{
     int glob = new_label(), glob_done = new_label();
     int stk = new_label(), stk_done = new_label();
     int arg = new_label(), arg_done = new_label();
     int heap = new_label(), heap_next = new_label(), heap_done = new_label();
     int pay = new_label();
+
+    if (tagged) {
+        e_la(X_A1, data_panic);
+        if (fix) {
+            emit_arena_fix_value();
+        } else {
+            e_lw(X_A0, 0, X_A1);
+            emit_arena_mark_value();
+        }
+    }
+
+    /* static globals below hbase */
+    e_li(X_S0, 0);
+    bind_label(glob);
+    e_li(X_T0, hbase);
+    e_branch_to(7, X_S0, X_T0, glob_done);
+    e_la(X_T1, data_g);
+    e_slli(X_T2, X_S0, 2);
+    e_add(X_T1, X_T1, X_T2);
+    if (fix) {
+        e_mv(X_A1, X_T1);
+        emit_arena_fix_value();
+    } else {
+        e_lw(X_A0, 0, X_T1);
+        emit_arena_mark_value();
+    }
+    e_addi(X_S0, X_S0, 1);
+    e_j(glob);
+    bind_label(glob_done);
+
+    /* native stack from SP to the high-water mark */
+    e_mv(X_S0, X_SP);
+    e_la(X_T0, data_g);
+    e_li(X_T1, GC_TOP_OFF);
+    e_add(X_T0, X_T0, X_T1);
+    e_lw(X_S2, 0, X_T0);
+    bind_label(stk);
+    e_branch_to(7, X_S0, X_S2, stk_done);
+    if (fix) {
+        e_mv(X_A1, X_S0);
+        emit_arena_fix_value();
+    } else {
+        e_lw(X_A0, 0, X_S0);
+        emit_arena_mark_value();
+    }
+    e_addi(X_S0, X_S0, 4);
+    e_j(stk);
+    bind_label(stk_done);
+
+    /* ARG buffer */
+    e_li(X_S0, 0);
+    bind_label(arg);
+    e_li(X_T0, 16);
+    e_branch_to(7, X_S0, X_T0, arg_done);
+    e_la(X_T1, data_argbuf);
+    e_slli(X_T2, X_S0, 2);
+    e_add(X_T1, X_T1, X_T2);
+    if (fix) {
+        e_mv(X_A1, X_T1);
+        emit_arena_fix_value();
+    } else {
+        e_lw(X_A0, 0, X_T1);
+        emit_arena_mark_value();
+    }
+    e_addi(X_S0, X_S0, 1);
+    e_j(arg);
+    bind_label(arg_done);
+
+    /* payload words of every allocated heap block */
+    e_li(X_S0, hbase);
+    bind_label(heap);
+    e_li(X_T0, gsize);
+    e_branch_to(7, X_S0, X_T0, heap_done);
+    e_la(X_T1, data_g);
+    e_slli(X_T2, X_S0, 2);
+    e_add(X_T1, X_T1, X_T2);
+    e_mv(X_S2, X_T1);                    /* header address */
+    e_lw(X_T2, 0, X_T1);
+    e_li(X_T3, HB_MASK);
+    e_and(X_T2, X_T2, X_T3);             /* size */
+    e_sw(X_T2, 52, X_SP);
+    e_li(X_T3, 2);
+    e_branch_to(6, X_T2, X_T3, heap_done);
+    e_lw(X_T3, 0, X_T1);
+    e_li(X_T4, HB_ALLOC);
+    e_and(X_T3, X_T3, X_T4);
+    e_branch_to(0, X_T3, X_ZERO, heap_next);
+    e_li(X_T4, 1);
+    e_sw(X_T4, 48, X_SP);
+    bind_label(pay);
+    e_lw(X_T4, 48, X_SP);
+    e_lw(X_T2, 52, X_SP);
+    e_branch_to(5, X_T4, X_T2, heap_next);
+    e_slli(X_T5, X_T4, 2);
+    e_add(X_T5, X_S2, X_T5);
+    if (fix) {
+        e_mv(X_A1, X_T5);
+        emit_arena_fix_value();
+    } else {
+        e_lw(X_A0, 0, X_T5);
+        emit_arena_mark_value();
+    }
+    e_lw(X_T4, 48, X_SP);
+    e_addi(X_T4, X_T4, 1);
+    e_sw(X_T4, 48, X_SP);
+    e_j(pay);
+    bind_label(heap_next);
+    e_lw(X_T2, 52, X_SP);
+    e_add(X_S0, X_S0, X_T2);
+    e_j(heap);
+    bind_label(heap_done);
+}
+
+static void emit_arena_gc_helper(void)
+{
+    int clear = new_label(), clear_done = new_label();
     int sweep = new_label(), unmarked = new_label(), store = new_label();
     int sweep_done = new_label();
     int coal = new_label(), coal_next = new_label(), coal_alloc = new_label();
     int coal_merge = new_label(), coal_done = new_label();
 
     bind_label(L_agc);
-    e_addi(X_SP, X_SP, -56);
+    e_addi(X_SP, X_SP, -64);
     e_sw(X_RA, 0, X_SP);
     e_sw(X_T0, 4, X_SP);
     e_sw(X_T1, 8, X_SP);
@@ -1932,88 +2142,107 @@ static void emit_arena_gc_helper(void)
     e_j(clear);
     bind_label(clear_done);
 
-    /* roots: static globals */
-    e_li(X_S0, 0);
-    bind_label(glob);
-    e_li(X_T0, hbase);
-    e_branch_to(7, X_S0, X_T0, glob_done);
-    e_la(X_T1, data_g);
-    e_slli(X_T2, X_S0, 2);
-    e_add(X_T1, X_T1, X_T2);
-    e_lw(X_A0, 0, X_T1);
-    emit_arena_mark_value();
-    e_addi(X_S0, X_S0, 1);
-    e_j(glob);
-    bind_label(glob_done);
+    emit_arena_scan_roots(0);
 
-    /* roots: native stack from SP to the high-water mark */
-    e_mv(X_S0, X_SP);
-    e_la(X_T0, data_g);
-    e_li(X_T1, GC_TOP_OFF);
-    e_add(X_T0, X_T0, X_T1);
-    e_lw(X_S2, 0, X_T0);
-    bind_label(stk);
-    e_branch_to(7, X_S0, X_S2, stk_done);
-    e_lw(X_A0, 0, X_S0);
-    emit_arena_mark_value();
-    e_addi(X_S0, X_S0, 4);
-    e_j(stk);
-    bind_label(stk_done);
+    if (tagged) {
+        int plan = new_label(), plan_done = new_label(), plan_next = new_label();
+        int plan_bad = new_label(), mov = new_label(), mov_done = new_label();
+        int mov_hdr = new_label(), tail_done = new_label();
 
-    /* roots: ARG buffer */
-    e_li(X_S0, 0);
-    bind_label(arg);
-    e_li(X_T0, 16);
-    e_branch_to(7, X_S0, X_T0, arg_done);
-    e_la(X_T1, data_argbuf);
-    e_slli(X_T2, X_S0, 2);
-    e_add(X_T1, X_T1, X_T2);
-    e_lw(X_A0, 0, X_T1);
-    emit_arena_mark_value();
-    e_addi(X_S0, X_S0, 1);
-    e_j(arg);
-    bind_label(arg_done);
-
-    /* roots: payload words of every allocated heap block */
-    e_la(X_T0, data_g);
-    if (hbase) {
-        e_li(X_T1, hbase * 4);
+        /* plan: pack live blocks down from arena_start */
+        e_la(X_S1, data_arena);
+        e_la(X_T0, data_g);
+        e_li(X_T1, ARENA_START_OFF);
         e_add(X_T0, X_T0, X_T1);
+        e_lw(X_S0, 0, X_T0);             /* p */
+        e_mv(X_S2, X_S0);                /* pack */
+        e_li(X_S3, 0);                   /* n */
+        bind_label(plan);
+        e_li(X_T0, dsize);
+        e_branch_to(7, X_S0, X_T0, plan_done);
+        e_add(X_T1, X_S1, X_S0);
+        e_lw(X_T2, 0, X_T1);             /* header */
+        e_li(X_T3, HB_MASK);
+        e_and(X_T4, X_T2, X_T3);         /* size */
+        e_li(X_T3, 4);
+        e_branch_to(6, X_T4, X_T3, plan_bad);
+        e_add(X_T3, X_S0, X_T4);
+        e_li(X_T5, dsize);
+        e_branch_to(6, X_T5, X_T3, plan_bad);
+        e_li(X_T3, HB_MARK);
+        e_and(X_T3, X_T2, X_T3);
+        e_branch_to(0, X_T3, X_ZERO, plan_next);
+        e_li(X_T3, MOVE_MAX);
+        e_branch_to(5, X_S3, X_T3, plan_bad);
+        e_la(X_T3, data_move_from);
+        e_slli(X_T5, X_S3, 2);
+        e_add(X_T3, X_T3, X_T5);
+        e_addi(X_T5, X_S0, 4);
+        e_sw(X_T5, 0, X_T3);
+        e_la(X_T3, data_move_to);
+        e_slli(X_T5, X_S3, 2);
+        e_add(X_T3, X_T3, X_T5);
+        e_addi(X_T5, X_S2, 4);
+        e_sw(X_T5, 0, X_T3);
+        e_addi(X_S3, X_S3, 1);
+        e_add(X_S2, X_S2, X_T4);
+        bind_label(plan_next);
+        e_add(X_S0, X_S0, X_T4);
+        e_j(plan);
+        bind_label(plan_done);
+
+        /* rewrite roots while old offsets are still in the chain */
+        e_sw(X_S2, 56, X_SP);
+        emit_arena_scan_roots(1);
+        e_lw(X_S2, 56, X_SP);
+
+        /* move payloads down and rewrite headers */
+        e_li(X_S0, 0);
+        bind_label(mov);
+        e_branch_to(5, X_S0, X_S3, mov_done);
+        e_la(X_T1, data_move_from);
+        e_slli(X_T2, X_S0, 2);
+        e_add(X_T1, X_T1, X_T2);
+        e_lw(X_T1, 0, X_T1);             /* from */
+        e_la(X_T3, data_move_to);
+        e_slli(X_T2, X_S0, 2);
+        e_add(X_T3, X_T3, X_T2);
+        e_lw(X_T3, 0, X_T3);             /* to */
+        e_add(X_T4, X_S1, X_T1);
+        e_addi(X_T4, X_T4, -4);
+        e_lw(X_T5, 0, X_T4);
+        e_li(X_T6, HB_MASK);
+        e_and(X_T5, X_T5, X_T6);         /* size */
+        e_sw(X_T5, 48, X_SP);
+        e_branch_to(0, X_T1, X_T3, mov_hdr);
+        e_add(X_A0, X_S1, X_T3);
+        e_add(X_A1, X_S1, X_T1);
+        e_addi(X_A2, X_T5, -4);
+        e_call(L_bcopy);
+        e_lw(X_T5, 48, X_SP);
+        e_add(X_T4, X_S1, X_T3);
+        e_addi(X_T4, X_T4, -4);
+        bind_label(mov_hdr);
+        e_li(X_T6, HB_ALLOC);
+        e_or(X_T5, X_T5, X_T6);
+        e_sw(X_T5, 0, X_T4);
+        e_addi(X_S0, X_S0, 1);
+        e_j(mov);
+        bind_label(mov_done);
+
+        /* one free block covers the unused tail */
+        e_li(X_T0, dsize);
+        e_sub(X_T0, X_T0, X_S2);
+        e_li(X_T1, 4);
+        e_branch_to(6, X_T0, X_T1, tail_done);
+        e_add(X_T1, X_S1, X_S2);
+        e_sw(X_T0, 0, X_T1);
+        bind_label(tail_done);
+        e_j(coal_done);
+
+        bind_label(plan_bad);
+        e_j(sweep);
     }
-    e_lw(X_S0, 0, X_T0);                 /* p = first heap word */
-    bind_label(heap);
-    e_li(X_T0, gsize);
-    e_branch_to(7, X_S0, X_T0, heap_done);
-    e_la(X_T1, data_g);
-    e_slli(X_T2, X_S0, 2);
-    e_add(X_T1, X_T1, X_T2);
-    e_mv(X_S2, X_T1);                    /* header address */
-    e_lw(X_T2, 0, X_T1);                 /* header */
-    e_li(X_T3, HB_MASK);
-    e_and(X_S3, X_T2, X_T3);             /* size */
-    e_li(X_T3, 2);
-    e_branch_to(6, X_S3, X_T3, heap_done);
-    e_lw(X_T3, 0, X_T1);
-    e_li(X_T4, HB_ALLOC);
-    e_and(X_T3, X_T3, X_T4);
-    e_branch_to(0, X_T3, X_ZERO, heap_next);
-    e_li(X_T4, 1);
-    e_sw(X_T4, 48, X_SP);                /* i */
-    bind_label(pay);
-    e_lw(X_T4, 48, X_SP);
-    e_branch_to(7, X_T4, X_S3, heap_next);
-    e_slli(X_T5, X_T4, 2);
-    e_add(X_T5, X_S2, X_T5);
-    e_lw(X_A0, 0, X_T5);
-    emit_arena_mark_value();
-    e_lw(X_T4, 48, X_SP);
-    e_addi(X_T4, X_T4, 1);
-    e_sw(X_T4, 48, X_SP);
-    e_j(pay);
-    bind_label(heap_next);
-    e_add(X_S0, X_S0, X_S3);
-    e_j(heap);
-    bind_label(heap_done);
 
     /* sweep: unmarked blocks become free; clear all mark bits */
     e_la(X_T0, data_g);
@@ -2089,7 +2318,7 @@ static void emit_arena_gc_helper(void)
     e_lw(X_S1, 36, X_SP);
     e_lw(X_S2, 40, X_SP);
     e_lw(X_S3, 44, X_SP);
-    e_addi(X_SP, X_SP, 56);
+    e_addi(X_SP, X_SP, 64);
     e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
 }
 
@@ -2358,6 +2587,7 @@ static void emit_helpers(void)
     }
 
     bind_label(L_par);
+    e_smask(X_A0);
     {
         int ret = new_label(), loop = new_label(), done = new_label();
         e_branch_to(4, X_A0, X_ZERO, ret);      /* blt a0, zero, ret */

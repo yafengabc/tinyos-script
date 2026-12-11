@@ -54,8 +54,8 @@ Requirements and behaviour:
   current directory, or from `RCC_X64_INC`.
 - Both RIR2 and RIR3 images are accepted.  An opcode with no x64 lowering is
   a hard error, never a silent miscompile.
-- Tagged-string images (`gsc -tags`) are accepted and use the compacting
-  collector in `src/x64rt.h`; the RV32 backend rejects them until ported.
+- Tagged-string images (`gsc -tags`) are accepted; the RV32 and x64 backends
+  both use the compacting collector.  The Thumb backends reject them.
 - This target is for debugging and differential testing, not for TinyOS.
   The board images still use RV32/Thumb.
 

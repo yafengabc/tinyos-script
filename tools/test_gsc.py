@@ -25,7 +25,7 @@ def main() -> int:
                          "run the PE (needs a host C compiler)")
     ap.add_argument("--tags", action="store_true",
                     help="build tagged-string images (gsc -tags); implies "
-                         "--x64 and skips the RV32 image")
+                         "--x64 and also builds the RV32 image")
     args = ap.parse_args()
     if args.tags:
         args.x64 = True
@@ -88,20 +88,11 @@ def main() -> int:
         tos = BUILD / (name + ".tos")
         if tos.exists():
             tos.unlink()
-        if args.tags:
-            # The RV32 backend is not ported to tagged handles yet; it must
-            # say so instead of emitting an image that misreads every string.
-            p = run([str(rcc), str(img), str(tos)])
-            if p.returncode == 0 or "tagged string images" not in p.stdout:
-                print(f"FAIL {name}: rcc accepted a tagged image\n{p.stdout}")
-                failed += 1
-                continue
-        else:
-            p = run([str(rcc), str(img), str(tos)])
-            if p.returncode or not tos.exists() or tos.read_bytes()[:6] != b"LZ4TOS":
-                print(f"FAIL {name}: rcc\n{p.stdout}")
-                failed += 1
-                continue
+        p = run([str(rcc), str(img), str(tos)])
+        if p.returncode or not tos.exists() or tos.read_bytes()[:6] != b"LZ4TOS":
+            print(f"FAIL {name}: rcc\n{p.stdout}")
+            failed += 1
+            continue
         if args.x64:
             exe = BUILD / (name + "-x64.exe")
             p = run([str(rcc), "--target", "x64", str(img), str(exe)])
