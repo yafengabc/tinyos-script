@@ -163,8 +163,10 @@ This is an optimisation for precision, not a prerequisite for compaction.
   tail-free block).  The mixed 150-error + 300-concatenation workload now
   prints `item 149: ok` / `600` on both, with identical `gc=71`.
 - **Phase 4**: done in RV32.  The same mark/plan/fix/move algorithm is emitted
-  by `rv32.inc`; `tgcmix` (150 errors + 300 concatenations) and the tagged
-  `arenagc`/`errorgc`/`errorlive` cases pass on TinyOS QEMU.  While porting,
+  by `rv32.inc`; all 56 tagged cases (55 `tests/gsc` programs plus
+  `tests/gsc/tagged/errorlive.go`) pass on TinyOS QEMU rv32.  `tgcmix`
+  (150 errors + 300 concatenations) and the tagged
+  `arenagc`/`errorgc`/`errorlive` cases cover the stress paths.  While porting,
   the arena collector's heap-payload scan was found to start from `g[hbase]`
   (the block header) instead of word `hbase`, so no heap word was ever
   scanned; tagged error messages in boxes exposed it.  Thumb still rejects
