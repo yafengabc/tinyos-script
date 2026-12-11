@@ -1926,7 +1926,9 @@ static void emit_arena_gc_helper(void)
     e_li(X_T3, 0x7fffffff);
     e_and(X_T2, X_T2, X_T3);
     e_sw(X_T2, 0, X_T1);
-    e_add(X_S0, X_S0, X_T2);
+    e_li(X_T3, HB_MASK);
+    e_and(X_T3, X_T2, X_T3);
+    e_add(X_S0, X_S0, X_T3);
     e_j(clear);
     bind_label(clear_done);
 
