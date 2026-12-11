@@ -19,6 +19,10 @@ const (
 	maxGSize  = 2048
 	maxDSize  = 2048
 	maxSlots  = 48
+	// tagFlagRIR3 marks an image whose dynamic string handles carry
+	// arenaTag in bit 30 (RIR3 header hbase).  Untagged images keep
+	// hbase unchanged, so old decoders and old images are unaffected.
+	tagFlagRIR3 = 0x40000000
 )
 
 type compiler struct {
@@ -46,6 +50,8 @@ type compiler struct {
 	globals     map[types.Object]slot
 	globalWords int
 	globalInits []globalInit
+
+	tagged bool
 }
 
 type globalInit struct {
@@ -74,9 +80,10 @@ type ifaceKey struct {
 func main() {
 	out := flag.String("o", "", "output image")
 	heap := flag.Int("heap", 1024, "GC heap words")
+	tags := flag.Bool("tags", false, "tagged dynamic strings (needs rvm/x64)")
 	flag.Parse()
 	if flag.NArg() != 1 || *out == "" {
-		fmt.Fprintln(os.Stderr, "usage: gsc -o out.rir [-heap words] source.go")
+		fmt.Fprintln(os.Stderr, "usage: gsc -o out.rir [-heap words] [-tags] source.go")
 		os.Exit(2)
 	}
 	if *heap < 16 || *heap > maxGSize-1 {
@@ -129,6 +136,7 @@ func main() {
 		globals: make(map[types.Object]slot),
 	}
 	c.im.heapWords = *heap
+	c.tagged = *tags
 
 	// Package-level variables live in g[0..hbase).  Initializers run at the
 	// start of main, before init().
@@ -354,6 +362,9 @@ func (c *compiler) write(path string) error {
 	hdr[5] = int32(len(c.im.strpool))
 	hdr[6] = int32(len(c.im.arena))
 	hdr[7] = int32(c.im.hbase)
+	if c.tagged {
+		hdr[7] |= tagFlagRIR3
+	}
 
 	f, err := os.Create(path)
 	if err != nil {

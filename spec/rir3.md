@@ -32,6 +32,14 @@ instruction record, the function table and the string/arena sections, so
 | 24 | dsize | initial mutable-arena bytes |
 | 28 | hbase | first heap word; `g[0..hbase)` are static globals |
 
+Bit 30 of `hbase` is the tagged-string marker written by `gsc -tags`; decoders
+mask it off before using the heap split.  Tagged images store dynamic string
+handles as `0x20000000 | payload_offset` (bit 29), while static literals and
+the empty string stay untagged.  `rvm` and the x64 backend mask the tag in
+every string operation, use it to identify arena roots precisely, and compact
+live blocks when allocation fails.  The RV32/Thumb backends reject a tagged
+RIR3 image instead of misreading every handle.
+
 Layout is unchanged after the header: `nir * 20` instruction records,
 `nfuncs * 4` entry PCs, `strsize` bytes, `dsize` bytes.
 

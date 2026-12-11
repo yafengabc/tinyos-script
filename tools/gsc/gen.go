@@ -3607,7 +3607,11 @@ func (g *gen) evalCall(x *ast.CallExpr) value {
 				g.load(box, 1)
 				g.emit(opADDI, 1, 1, 0, 1)
 				g.load(v.slot, 2)
-				g.emit(opADDI, 2, 1, 0, 2)
+				if !g.c.tagged {
+					// Tagged images store the handle itself; the old
+					// untagged encoding biases it by one.
+					g.emit(opADDI, 2, 1, 0, 2)
+				}
 				g.emit(opSTOREA, 0, 1, 2, g.gsize())
 				return value{slot: box, typ: g.c.typeOf(x)}
 			}
@@ -3859,7 +3863,9 @@ func (g *gen) errorString(ev value) value {
 	g.load(ev.slot, 1)
 	g.emit(opADDI, 1, 1, 0, 1)
 	g.emit(opLOADA, 0, 1, g.gsize(), 2)
-	g.emit(opSUBI, 2, 1, 0, 2)
+	if !g.c.tagged {
+		g.emit(opSUBI, 2, 1, 0, 2)
+	}
 	g.store(2, res)
 	g.jmp(done)
 	g.mark(nilL)
@@ -4576,7 +4582,9 @@ func (g *gen) makeError(box slot, msg value, wrapped value, hasWrap bool) value 
 	g.load(box, 1)
 	g.emit(opADDI, 1, 1, 0, 1)
 	g.load(msg.slot, 2)
-	g.emit(opADDI, 2, 1, 0, 2)
+	if !g.c.tagged {
+		g.emit(opADDI, 2, 1, 0, 2)
+	}
 	g.emit(opSTOREA, 0, 1, 2, g.gsize())
 	g.load(box, 1)
 	g.emit(opADDI, 1, 2, 0, 1)

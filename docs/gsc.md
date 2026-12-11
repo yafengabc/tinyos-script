@@ -134,10 +134,11 @@ follow.  Dynamic strings are blocks with a four-byte header after the
 literals; `+`, substrings and `fmt.Errorf` use a first-fit allocator.  When
 allocation fails, a conservative mark-sweep over globals, heap payloads,
 frames, the ARG buffer and the panic value frees unreachable blocks and
-coalesces neighbours.  Marking uses untagged offsets, so some dead strings
-can be retained under heavy mixed workloads; true exhaustion still panics
-with code 8, and the arena resets when the program restarts.  The same limit
-bounds total literal bytes.
+coalesces neighbours.  Untagged images mark raw offsets, so some dead strings
+can be retained under heavy mixed workloads; `gsc -tags` removes that false
+positive and compacts instead (see below).  True exhaustion still panics with
+code 8, and the arena resets when the program restarts.  The same limit bounds
+total literal bytes.
 
 ## Native backend
 
@@ -160,6 +161,14 @@ RIR3.
 C (one RIR function per C function, one label per instruction) and compiles it
 with `src/x64rt.h` into a Windows PE.  `python tools/test_gsc.py --x64` runs
 the same golden comparison through that executable.  See `docs/rcc.md`.
+
+`gsc -tags` switches the image to tagged dynamic-string handles (`hbase` bit
+30 in the header).  `rvm` and the x64 runtime then mask the tag in every string
+operation, mark only tagged words as arena roots, and compact live blocks when
+a first-fit allocation fails.  The mixed error + concatenation workload that
+runs out of contiguous space in untagged mode now passes; the tagged-only
+`tests/gsc/tagged/errorlive.go` covers the older `message+1` bug where a live
+error message could be reclaimed.  RV32 and Thumb still reject tagged images.
 
 Generated RV32 native images (LZ4TOS, stored):
 
@@ -268,7 +277,8 @@ a **64 KiB window** instead of 32 KiB.  C3/RP2350 have room; the RP2040's
 ## Next steps
 
 1. RIR3 in the two Thumb backends, then measure the 64K window on RP2040/M33.
-2. Compacting arena GC (see [`gsc-memory-model.md`](gsc-memory-model.md)) and
-   error method values.
+2. Port tagged strings and the compacting collector to `rcc` RV32 (the
+   reference is implemented in `rvm` and `src/x64rt.h` behind `gsc -tags`),
+   and add error method values.
 3. Port `gsc` to C only if the on-board edit/compile workflow is required;
    the RIR/VM split means TinyOS already runs the output.

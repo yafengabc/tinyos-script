@@ -208,6 +208,8 @@ static void xc_emit_func(int fid)
             "    rt.prev = rt_roots;\n"
             "    rt.r = r;\n"
             "    rt.spill = sp;\n"
+            "    rt.nr = 16;\n"
+            "    rt.ns = 48;\n"
             "    rt_roots = &rt;\n"
             "    for (i = 0; i < 16; i++) r[i] = 0;\n"
             "    for (i = 0; i < 48; i++) sp[i] = 0;\n"
@@ -310,7 +312,7 @@ static void xc_generate(void)
             "int main(void)\n"
             "{\n"
             "    int ret;\n"
-            "    rt_init(%d, %d, %d, xc_arena, xc_strpool);\n"
+            "    rt_init(%d, %d, %d, xc_arena, xc_strpool, %d);\n"
             "    ret = xfn%d(0);\n"
             "    printf(\"result=%%d ir=%%d reps=1\", ret, %d);\n"
             "    if (rt_gc_enabled)\n"
@@ -318,7 +320,7 @@ static void xc_generate(void)
             "    printf(\" exec_ms=%%d\\n\", rt_elapsed_ms());\n"
             "    return 0;\n"
             "}\n",
-            gsize, hbase, dsize, main_fid, nir);
+            gsize, hbase, dsize, tagged, main_fid, nir);
     fclose(xc_f);
     xc_f = NULL;
 

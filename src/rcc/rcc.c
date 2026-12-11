@@ -76,6 +76,7 @@ static int nfunc;
 static int hdr_size = 28;
 static int hbase;
 static int rir3;
+static int tagged;      /* RIR3 images built with gsc -tags */
 static int data_g_bytes;
 
 /* RIR3 RV32 native heap metadata, directly after g[]: gc_sp, gc_failed,
@@ -436,6 +437,9 @@ static void parse_rir(void)
         hdr_size = 32;
         rir3 = 1;
         hbase = (int)get32(h + 28);
+        tagged = (hbase & 0x40000000) != 0;
+        if (tagged)
+            hbase &= ~0x40000000;
     } else if (magic == 0x32524952u) {    /* "RIR2" */
         rir_read(h, 0, 28);
         hdr_size = 28;
@@ -500,6 +504,9 @@ static void generate(void)
 {
     int data_off, data_filesz, bss, g_bytes, arena_bytes, argbuf_off, pwm_off;
     int text_final, span, blen, fd;
+
+    if (tagged)
+        die("tagged string images need --target x64 (RV32 backend not ported)");
 
     data_strpool = new_label();
     data_arena = new_label();

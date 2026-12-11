@@ -23,7 +23,12 @@ def main() -> int:
     ap.add_argument("--x64", action="store_true",
                     help="also compile every case with `rcc --target x64` and "
                          "run the PE (needs a host C compiler)")
+    ap.add_argument("--tags", action="store_true",
+                    help="build tagged-string images (gsc -tags); implies "
+                         "--x64 and skips the RV32 image")
     args = ap.parse_args()
+    if args.tags:
+        args.x64 = True
     BUILD.mkdir(exist_ok=True)
     gsc = BUILD / ("gsc" + EXE)
     rvm = BUILD / ("rvm-gsc" + EXE)
@@ -49,10 +54,17 @@ def main() -> int:
         return 1
 
     failed = 0
-    for src in sorted((ROOT / "tests" / "gsc").glob("*.go")):
+    sources = sorted((ROOT / "tests" / "gsc").glob("*.go"))
+    if args.tags:
+        sources += sorted((ROOT / "tests" / "gsc" / "tagged").glob("*.go"))
+    for src in sources:
         name = src.stem
         img = BUILD / (name + ".rir")
-        p = run([str(gsc), "-o", str(img), str(src)])
+        gsc_cmd = [str(gsc), "-o", str(img)]
+        if args.tags:
+            gsc_cmd.append("-tags")
+        gsc_cmd.append(str(src))
+        p = run(gsc_cmd)
         if p.returncode:
             print(f"FAIL {name}: gsc\n{p.stdout}")
             failed += 1
@@ -76,11 +88,20 @@ def main() -> int:
         tos = BUILD / (name + ".tos")
         if tos.exists():
             tos.unlink()
-        p = run([str(rcc), str(img), str(tos)])
-        if p.returncode or not tos.exists() or tos.read_bytes()[:6] != b"LZ4TOS":
-            print(f"FAIL {name}: rcc\n{p.stdout}")
-            failed += 1
-            continue
+        if args.tags:
+            # The RV32 backend is not ported to tagged handles yet; it must
+            # say so instead of emitting an image that misreads every string.
+            p = run([str(rcc), str(img), str(tos)])
+            if p.returncode == 0 or "tagged string images" not in p.stdout:
+                print(f"FAIL {name}: rcc accepted a tagged image\n{p.stdout}")
+                failed += 1
+                continue
+        else:
+            p = run([str(rcc), str(img), str(tos)])
+            if p.returncode or not tos.exists() or tos.read_bytes()[:6] != b"LZ4TOS":
+                print(f"FAIL {name}: rcc\n{p.stdout}")
+                failed += 1
+                continue
         if args.x64:
             exe = BUILD / (name + "-x64.exe")
             p = run([str(rcc), "--target", "x64", str(img), str(exe)])

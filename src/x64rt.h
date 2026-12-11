@@ -41,6 +41,7 @@ typedef struct RtRoots {
     struct RtRoots *prev;
     int *r;
     int *spill;
+    int nr, ns;
 } RtRoots;
 
 static RtRoots *rt_roots;
@@ -55,6 +56,13 @@ static int rt_gc_count, rt_gc_failed;
 static int rt_panic_flag, rt_panic_tag, rt_panic_val;
 static int rt_argbuf[16];
 static int rt_arena_start;
+
+/* Compaction side table: one entry per live block, built when allocation
+ * fails.  2048-byte arena / 4-byte minimum block = 512 entries. */
+#define RT_MOVE_MAX 520
+static int rt_move_from[RT_MOVE_MAX];
+static int rt_move_to[RT_MOVE_MAX];
+static int rt_move_n;
 static clock_t rt_clock0;
 
 #ifdef RT_TRACE
@@ -102,10 +110,28 @@ static void rt_print_n(int off, int n)
 #define RT_AB_ALLOC     0x40000000u
 #define RT_AB_MARK      0x80000000u
 
+/* Tagged dynamic-string handles; see docs/gsc-memory-model.md. */
+#define RT_ARENA_TAG  0x20000000
+#define RT_ARENA_MASK 0x1fffffff
+static int rt_tagged;
+
+static int rt_smask(int off)
+{
+    if (off < 0)
+        return off;
+    if (rt_tagged && (off & RT_ARENA_TAG)) {
+        int raw = off & RT_ARENA_MASK;
+
+        return (raw < rt_arena_size && raw < RT_AMAX) ? raw : 0;
+    }
+    return off;
+}
+
 static int rt_arena_len(int off)
 {
     int n = 0;
 
+    off = rt_smask(off);
     if (off < 0 || off >= rt_arena_size)
         return 0;
     while (off + n < rt_arena_size && rt_arena[off + n])
@@ -115,18 +141,23 @@ static int rt_arena_len(int off)
 
 static void rt_arena_print(int off)
 {
-    int n = rt_arena_len(off);
-    int i;
+    int n, i;
 
+    off = rt_smask(off);
+    n = rt_arena_len(off);
     for (i = 0; i < n; i++)
         putchar(rt_arena[off + i]);
 }
 
 static int rt_arena_cmp(int a, int b)
 {
-    int la = rt_arena_len(a), lb = rt_arena_len(b);
-    int n = la < lb ? la : lb;
-    int i;
+    int la, lb, n, i;
+
+    a = rt_smask(a);
+    b = rt_smask(b);
+    la = rt_arena_len(a);
+    lb = rt_arena_len(b);
+    n = la < lb ? la : lb;
 
     for (i = 0; i < n; i++) {
         unsigned char ca = rt_arena[a + i], cb = rt_arena[b + i];
@@ -139,8 +170,10 @@ static int rt_arena_cmp(int a, int b)
 
 static int rt_arena_atoi(int off)
 {
-    int n = rt_arena_len(off), i = 0, sign = 1, v = 0;
+    int n, i = 0, sign = 1, v = 0;
 
+    off = rt_smask(off);
+    n = rt_arena_len(off);
     while (i < n && (rt_arena[off + i] == ' ' || rt_arena[off + i] == '\t'))
         i++;
     if (i < n && (rt_arena[off + i] == '-' || rt_arena[off + i] == '+')) {
@@ -157,9 +190,11 @@ static int rt_arena_atoi(int off)
 
 static int rt_arena_copy(int dst, int src, int cap)
 {
-    int sl = rt_arena_len(src);
-    int n, i;
+    int sl, n, i;
 
+    dst = rt_smask(dst);
+    src = rt_smask(src);
+    sl = rt_arena_len(src);
     if (cap > 0 && dst >= 0 && dst < rt_arena_size) {
         n = sl < cap - 1 ? sl : cap - 1;
         for (i = 0; i < n && dst + i < rt_arena_size; i++)
@@ -172,9 +207,12 @@ static int rt_arena_copy(int dst, int src, int cap)
 
 static int rt_arena_cat(int dst, int src, int cap)
 {
-    int dl = rt_arena_len(dst), sl = rt_arena_len(src);
-    int space, copy, i;
+    int dl, sl, space, copy, i;
 
+    dst = rt_smask(dst);
+    src = rt_smask(src);
+    dl = rt_arena_len(dst);
+    sl = rt_arena_len(src);
     if (cap > dl + 1 && dst >= 0 && dst < rt_arena_size) {
         space = cap - 1 - dl;
         copy = sl < space ? sl : space;
@@ -256,7 +294,7 @@ static int rt_arena_alloc(int n)
                 } else {
                     rt_ablk_set(p, (unsigned)sz | RT_AB_ALLOC);
                 }
-                return p + 4;
+                return rt_tagged ? ((p + 4) | RT_ARENA_TAG) : (p + 4);
             }
             p += sz;
         }
@@ -269,29 +307,65 @@ static int rt_arena_alloc(int n)
 
 static int rt_arena_join(int a, int b)
 {
-    int al = rt_arena_len(a), bl = rt_arena_len(b);
-    int t = rt_arena_alloc(al + bl + 1);
+    RtRoots link;
+    int ops[2];
+    int al, bl, t, raw;
 
-    if (t < 0)
-        return -1;
-    memmove(rt_arena + t, rt_arena + a, (size_t)al);
-    memmove(rt_arena + t + al, rt_arena + b, (size_t)bl);
-    rt_arena[t + al + bl] = 0;
+    ops[0] = a;
+    ops[1] = b;
+    link.prev = rt_roots;
+    link.r = ops;
+    link.spill = NULL;
+    link.nr = 2;
+    link.ns = 0;
+    rt_roots = &link;
+
+    al = rt_arena_len(ops[0]);
+    bl = rt_arena_len(ops[1]);
+    t = rt_arena_alloc(al + bl + 1);
+    if (t >= 0) {
+        raw = rt_smask(t);
+        memmove(rt_arena + raw,
+                rt_arena + ((unsigned)rt_smask(ops[0]) & (RT_AMAX - 1)),
+                (size_t)al);
+        memmove(rt_arena + raw + al,
+                rt_arena + ((unsigned)rt_smask(ops[1]) & (RT_AMAX - 1)),
+                (size_t)bl);
+        rt_arena[raw + al + bl] = 0;
+    }
+    rt_roots = link.prev;
     return t;
 }
 
 static int rt_arena_slice(int s, int lo, int hi)
 {
-    int sl = rt_arena_len(s);
-    int t;
+    RtRoots link;
+    int ops[1];
+    int sl, t, raw;
 
-    if (lo < 0 || hi < lo || hi > sl)
+    ops[0] = s;
+    link.prev = rt_roots;
+    link.r = ops;
+    link.spill = NULL;
+    link.nr = 1;
+    link.ns = 0;
+    rt_roots = &link;
+
+    sl = rt_arena_len(ops[0]);
+    if (lo < 0 || hi < lo || hi > sl) {
+        rt_roots = link.prev;
         return -2;
+    }
     t = rt_arena_alloc(hi - lo + 1);
-    if (t < 0)
-        return -1;
-    memmove(rt_arena + t, rt_arena + s + lo, (size_t)(hi - lo));
-    rt_arena[t + hi - lo] = 0;
+    if (t >= 0) {
+        raw = rt_smask(t);
+        memmove(rt_arena + raw,
+                rt_arena + (((unsigned)rt_smask(ops[0]) + (unsigned)lo) &
+                            (RT_AMAX - 1)),
+                (size_t)(hi - lo));
+        rt_arena[raw + hi - lo] = 0;
+    }
+    rt_roots = link.prev;
     return t;
 }
 
@@ -357,9 +431,9 @@ static void rt_scan_roots(void (*mark)(int))
     int i;
 
     for (x = rt_roots; x; x = x->prev) {
-        for (i = 0; i < RT_NREG; i++)
+        for (i = 0; i < x->nr; i++)
             mark(x->r[i]);
-        for (i = 0; i < RT_NSPILL; i++)
+        for (i = 0; i < x->ns; i++)
             mark(x->spill[i]);
     }
     for (i = 0; i < 16; i++)
@@ -432,6 +506,11 @@ static void rt_arena_mark_value(int w)
 {
     int p, limit = rt_arena_size;
 
+    if (rt_tagged) {
+        if (w < 0 || !(w & RT_ARENA_TAG))
+            return;
+        w &= RT_ARENA_MASK;
+    }
     if (w < rt_arena_start + 4 || w >= limit)
         return;
     for (p = rt_arena_start; p + 4 <= limit; ) {
@@ -446,6 +525,100 @@ static void rt_arena_mark_value(int w)
         }
         p += sz;
     }
+}
+
+static void rt_arena_fix_value(int *pw)
+{
+    int w = *pw;
+    int old, i;
+
+    if (w < 0 || !(w & RT_ARENA_TAG))
+        return;
+    old = w & RT_ARENA_MASK;
+    for (i = 0; i < rt_move_n; i++) {
+        if (rt_move_from[i] == old) {
+            *pw = RT_ARENA_TAG | rt_move_to[i];
+            return;
+        }
+    }
+}
+
+static void rt_fix_roots(void)
+{
+    RtRoots *x;
+    int i, p;
+
+    for (x = rt_roots; x; x = x->prev) {
+        for (i = 0; i < x->nr; i++)
+            rt_arena_fix_value(&x->r[i]);
+        for (i = 0; i < x->ns; i++)
+            rt_arena_fix_value(&x->spill[i]);
+    }
+    for (i = 0; i < 16; i++)
+        rt_arena_fix_value(&rt_argbuf[i]);
+    for (i = 0; i < rt_heap_base; i++)
+        rt_arena_fix_value(&rt_g[i]);
+    if (rt_panic_flag && rt_panic_tag == 2)
+        rt_arena_fix_value(&rt_panic_val);
+    p = rt_heap_base;
+    while (p < rt_heap_end) {
+        unsigned h = (unsigned)rt_g[p];
+        int sz = (int)(h & RT_HB_SIZE_MASK);
+
+        if (sz < 2 || p + sz > rt_heap_end)
+            break;
+        if (h & RT_HB_ALLOC) {
+            for (i = 1; i < sz; i++)
+                rt_arena_fix_value(&rt_g[p + i]);
+        }
+        p += sz;
+    }
+}
+
+/* Pack live blocks down from rt_arena_start.  Roots are rewritten while the
+ * old offsets are still in the chain; blocks only ever move down, so the
+ * payload copy is a forward memmove and a new tail-free block covers the
+ * rest. */
+static int rt_arena_compact(int limit)
+{
+    int p, pack = rt_arena_start;
+    int i;
+
+    rt_move_n = 0;
+    for (p = rt_arena_start; p + 4 <= limit; ) {
+        unsigned h = rt_ablk_get(p);
+        int sz = rt_ablk_size(h);
+
+        if (sz < 4 || p + sz > limit)
+            break;
+        if (h & RT_AB_MARK) {
+            if (rt_move_n >= RT_MOVE_MAX)
+                return 0;
+            rt_move_from[rt_move_n] = p + 4;
+            rt_move_to[rt_move_n] = pack + 4;
+            rt_move_n++;
+            pack += sz;
+        }
+        p += sz;
+    }
+
+    rt_fix_roots();
+
+    for (i = 0; i < rt_move_n; i++) {
+        int from = rt_move_from[i];
+        int to = rt_move_to[i];
+        int sz = rt_ablk_size(rt_ablk_get(from - 4));
+
+        if (from != to)
+            memmove(rt_arena + to, rt_arena + from, (size_t)(sz - 4));
+        rt_ablk_set(to - 4, (unsigned)sz | RT_AB_ALLOC);
+    }
+
+    if (limit - pack >= 4)
+        rt_ablk_set(pack, (unsigned)((limit - pack) & ~3));
+    RT_TR("agc: compacted %d blocks, used=%d\n", rt_move_n,
+          pack - rt_arena_start);
+    return 1;
 }
 
 static void rt_arena_gc(void)
@@ -484,6 +657,11 @@ static void rt_arena_gc(void)
                 rt_arena_mark_value(rt_g[p + i]);
         }
         p += sz;
+    }
+
+    if (rt_tagged && rt_arena_compact(limit)) {
+        RT_TR("agc: done\n");
+        return;
     }
 
     p = rt_arena_start;
@@ -644,18 +822,24 @@ static int rt_shr(int a, int b)
 
 static int rt_loadb(int base, int index)
 {
-    if (base < 0 || base >= rt_arena_size || index < 0 ||
-        base + index >= rt_arena_size)
+    int off = base + index;
+
+    if (rt_tagged && (off & RT_ARENA_TAG))
+        off &= RT_ARENA_MASK;
+    if (base < 0 || index < 0 || off < 0 || off >= rt_arena_size)
         rt_fatal("arena bounds\n");
-    return (unsigned char)rt_arena[base + index];
+    return (unsigned char)rt_arena[off];
 }
 
 static void rt_storeb(int base, int index, int val)
 {
-    if (base < 0 || base >= rt_arena_size || index < 0 ||
-        base + index >= rt_arena_size)
+    int off = base + index;
+
+    if (rt_tagged && (off & RT_ARENA_TAG))
+        off &= RT_ARENA_MASK;
+    if (base < 0 || index < 0 || off < 0 || off >= rt_arena_size)
         rt_fatal("arena bounds\n");
-    rt_arena[base + index] = (unsigned char)val;
+    rt_arena[off] = (unsigned char)val;
 }
 
 static int rt_loada(int base, int index, int len)
@@ -848,9 +1032,10 @@ static int rt_nativec(int op)
 
 static void rt_init(int gsize, int hbase, int dsize,
                     const unsigned char *arena_init,
-                    const unsigned char *strpool)
+                    const unsigned char *strpool, int tagged)
 {
     memset(rt_g, 0, sizeof rt_g);
+    rt_tagged = tagged;
     rt_heap_base = hbase;
     rt_heap_end = gsize;
     rt_gc_enabled = (hbase < gsize);

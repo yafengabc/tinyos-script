@@ -72,6 +72,9 @@ the interpreter is only for the small programs it can hold in memory.
 - `main` receives no arguments; `argc`/`argv` setup is a TinyOS concern.
 - `print`/`printf` write to stdout; `puts` adds a newline.
 - Strings are arena offsets; a bounds violation prints `bounds` and exits 1.
+  Tagged RIR3 images (`gsc -tags`) mask bit 29 in string handles, mark only
+  tagged arena roots, and compact live blocks on allocation failure; untagged
+  images keep the old sweep-and-coalesce path.
 - Native ids (GPIO/ADC/PWM/sleep/uptime) return 0 on the host; they exist so the
   same image links and runs — behaviour lives in `rcc`/TinyOS.
 - Divide by zero in both `/` and `%` yields 0; division follows C truncation.

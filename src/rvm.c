@@ -87,12 +87,33 @@ static uint8_t arena[AMAX];
 static uint8_t arena_init[AMAX];
 static int arena_size;
 
+/* Tagged dynamic-string handles (RIR3 images built with gsc -tags).  Bit 29
+ * marks a handle whose low bits are the arena payload offset; static literals
+ * and the empty string stay untagged.  Untagged images never enter these
+ * paths, so the old representation keeps working. */
+#define ARENA_TAG  0x20000000
+#define ARENA_MASK 0x1fffffff
+static int tagged;
+
+static int smask(int off)
+{
+    if (off < 0)
+        return off;
+    if (tagged && (off & ARENA_TAG)) {
+        int raw = off & ARENA_MASK;
+
+        return (raw < arena_size && raw < AMAX) ? raw : 0;
+    }
+    return off;
+}
+
 /* Bounded string helpers: q<0 is a null string, and reads stop at the arena
  * end even when a char array was never NUL-terminated. */
 static int arena_len(int off)
 {
     int n = 0;
 
+    off = smask(off);
     if (off < 0 || off >= arena_size)
         return 0;
     while (off + n < arena_size && arena[off + n])
@@ -102,17 +123,24 @@ static int arena_len(int off)
 
 static void arena_print(int off)
 {
-    int n = arena_len(off);
+    int n;
     int i;
 
+    off = smask(off);
+    n = arena_len(off);
     for (i = 0; i < n; i++)
         putchar(arena[off + i]);
 }
 
 static int arena_cmp(int a, int b)
 {
-    int la = arena_len(a), lb = arena_len(b);
-    int n = la < lb ? la : lb;
+    int la, lb, n;
+
+    a = smask(a);
+    b = smask(b);
+    la = arena_len(a);
+    lb = arena_len(b);
+    n = la < lb ? la : lb;
 
     for (int i = 0; i < n; i++) {
         unsigned char ca = arena[a + i], cb = arena[b + i];
@@ -124,8 +152,10 @@ static int arena_cmp(int a, int b)
 
 static int arena_atoi(int off)
 {
-    int n = arena_len(off), i = 0, sign = 1, v = 0;
+    int n, i = 0, sign = 1, v = 0;
 
+    off = smask(off);
+    n = arena_len(off);
     while (i < n && (arena[off + i] == ' ' || arena[off + i] == '\t'))
         i++;
     if (i < n && (arena[off + i] == '-' || arena[off + i] == '+')) {
@@ -143,9 +173,11 @@ static int arena_atoi(int off)
 /* strlcpy/strlcat semantics on arena offsets.  cap counts bytes. */
 static int arena_copy(int dst, int src, int cap)
 {
-    int sl = arena_len(src);
-    int n, i;
+    int sl, n, i;
 
+    dst = smask(dst);
+    src = smask(src);
+    sl = arena_len(src);
     if (cap > 0 && dst >= 0 && dst < arena_size) {
         n = sl < cap - 1 ? sl : cap - 1;
         for (i = 0; i < n && dst + i < arena_size; i++)
@@ -158,9 +190,13 @@ static int arena_copy(int dst, int src, int cap)
 
 static int arena_cat(int dst, int src, int cap)
 {
-    int dl = arena_len(dst), sl = arena_len(src);
+    int dl, sl;
     int space, copy, i;
 
+    dst = smask(dst);
+    src = smask(src);
+    dl = arena_len(dst);
+    sl = arena_len(src);
     if (cap > dl + 1 && dst >= 0 && dst < arena_size) {
         space = cap - 1 - dl;
         copy = sl < space ? sl : space;
@@ -182,6 +218,18 @@ static int arena_cat(int dst, int src, int cap)
 #define AB_MARK      0x80000000u
 
 static int arena_start;
+
+/* Operands held by arena_join/arena_slice while they allocate.  The
+ * interpreter's registers are roots already, but the helper's parameter
+ * copies are not, and compaction can move the blocks they point at. */
+static int arena_ops[2];
+static int arena_nops;
+
+/* Compaction side table: 2048-byte arena / 4-byte minimum block. */
+#define MOVE_MAX 520
+static int move_from[MOVE_MAX];
+static int move_to[MOVE_MAX];
+static int move_n;
 
 static unsigned ablk_get(int p)
 {
@@ -250,7 +298,7 @@ static int arena_alloc(int n)
                 } else {
                     ablk_set(p, (unsigned)sz | AB_ALLOC);
                 }
-                return p + 4;
+                return tagged ? (p + 4) | ARENA_TAG : p + 4;
             }
             p += sz;
         }
@@ -262,29 +310,49 @@ static int arena_alloc(int n)
 
 static int arena_join(int a, int b)
 {
-    int al = arena_len(a), bl = arena_len(b);
-    int t = arena_alloc(al + bl + 1);
+    int al, bl, t, raw;
 
-    if (t < 0)
-        return -1;
-    memmove(arena + t, arena + a, (size_t)al);
-    memmove(arena + t + al, arena + b, (size_t)bl);
-    arena[t + al + bl] = 0;
+    arena_ops[0] = a;
+    arena_ops[1] = b;
+    arena_nops = 2;
+    al = arena_len(a);
+    bl = arena_len(b);
+    t = arena_alloc(al + bl + 1);
+    if (t >= 0) {
+        raw = smask(t);
+        memmove(arena + raw,
+                arena + ((unsigned)smask(arena_ops[0]) & (AMAX - 1)),
+                (size_t)al);
+        memmove(arena + raw + al,
+                arena + ((unsigned)smask(arena_ops[1]) & (AMAX - 1)),
+                (size_t)bl);
+        arena[raw + al + bl] = 0;
+    }
+    arena_nops = 0;
     return t;
 }
 
 static int arena_slice(int s, int lo, int hi)
 {
-    int sl = arena_len(s);
-    int t;
+    int sl, t, raw;
 
-    if (lo < 0 || hi < lo || hi > sl)
+    arena_ops[0] = s;
+    arena_nops = 1;
+    sl = arena_len(s);
+    if (lo < 0 || hi < lo || hi > sl) {
+        arena_nops = 0;
         return -2;
+    }
     t = arena_alloc(hi - lo + 1);
-    if (t < 0)
-        return -1;
-    memmove(arena + t, arena + s + lo, (size_t)(hi - lo));
-    arena[t + hi - lo] = 0;
+    if (t >= 0) {
+        raw = smask(t);
+        memmove(arena + raw,
+                arena + (((unsigned)smask(arena_ops[0]) + (unsigned)lo) &
+                         (AMAX - 1)),
+                (size_t)(hi - lo));
+        arena[raw + hi - lo] = 0;
+    }
+    arena_nops = 0;
     return t;
 }
 
@@ -516,6 +584,13 @@ static void arena_mark_value(int w)
 {
     int p, limit = arena_size;
 
+    if (tagged) {
+        /* Only a tagged handle can name a dynamic block; untagged words are
+         * static literals, integers or heap pointers and must not pin one. */
+        if (!(w & ARENA_TAG))
+            return;
+        w &= ARENA_MASK;
+    }
     if (w < arena_start + 4 || w >= limit)
         return;
     for (p = arena_start; p + 4 <= limit; ) {
@@ -530,6 +605,95 @@ static void arena_mark_value(int w)
         }
         p += sz;
     }
+}
+
+static void arena_fix_value(int *pw)
+{
+    int w = *pw;
+    int old, i;
+
+    if (w < 0 || !(w & ARENA_TAG))
+        return;
+    old = w & ARENA_MASK;
+    for (i = 0; i < move_n; i++) {
+        if (move_from[i] == old) {
+            *pw = ARENA_TAG | move_to[i];
+            return;
+        }
+    }
+}
+
+static void arena_fix_roots(void)
+{
+    int f, i, p;
+
+    for (i = 0; i < arena_nops; i++)
+        arena_fix_value(&arena_ops[i]);
+    for (p = 0; p < heap_base; p++)
+        arena_fix_value(&g[p]);
+    for (f = 0; f < NFRAME; f++) {
+        for (i = 0; i < NREG; i++)
+            arena_fix_value(&frames[f].r[i]);
+        for (i = 0; i < NSPILL; i++)
+            arena_fix_value(&frames[f].spill[i]);
+    }
+    for (i = 0; i < 16; i++)
+        arena_fix_value(&argbuf[i]);
+    if (panic_flag && panic_tag == 2)
+        arena_fix_value(&panic_val);
+    p = heap_base;
+    while (p < heap_end) {
+        unsigned h = (unsigned)g[p];
+        int sz = (int)(h & HB_SIZE_MASK);
+
+        if (sz < 2 || p + sz > heap_end)
+            break;
+        if (h & HB_ALLOC) {
+            for (i = 1; i < sz; i++)
+                arena_fix_value(&g[p + i]);
+        }
+        p += sz;
+    }
+}
+
+static int arena_compact(int limit)
+{
+    int p, pack = arena_start;
+    int i;
+
+    move_n = 0;
+    for (p = arena_start; p + 4 <= limit; ) {
+        unsigned h = ablk_get(p);
+        int sz = ablk_size(h);
+
+        if (sz < 4 || p + sz > limit)
+            break;
+        if (h & AB_MARK) {
+            if (move_n >= MOVE_MAX)
+                return 0;       /* too many blocks; let sweep run */
+            move_from[move_n] = p + 4;
+            move_to[move_n] = pack + 4;
+            move_n++;
+            pack += sz;
+        }
+        p += sz;
+    }
+
+    arena_fix_roots();
+
+    for (i = 0; i < move_n; i++) {
+        int from = move_from[i];
+        int to = move_to[i];
+        int sz = ablk_size(ablk_get(from - 4));
+
+        if (from != to)
+            memmove(arena + to, arena + from, (size_t)(sz - 4));
+        ablk_set(to - 4, (unsigned)sz | AB_ALLOC);
+    }
+
+    if (limit - pack >= 4)
+        ablk_set(pack, (unsigned)((limit - pack) & ~3));
+    return 1;
 }
 
 static void arena_gc(void)
@@ -559,6 +723,8 @@ static void arena_gc(void)
     }
     for (int i = 0; i < 16; i++)
         arena_mark_value(argbuf[i]);
+    for (int i = 0; i < arena_nops; i++)
+        arena_mark_value(arena_ops[i]);
     if (panic_flag && panic_tag == 2)
         arena_mark_value(panic_val);
     for (p = heap_base; p < heap_end; ) {
@@ -573,6 +739,9 @@ static void arena_gc(void)
         }
         p += sz;
     }
+
+    if (tagged && arena_compact(limit))
+        return;
 
     p = arena_start;
     while (p + 4 <= limit) {
@@ -698,11 +867,15 @@ static int load_rir(const char *path)
         return -1;
     if (read(rir_fd, &magic, 4) != 4)
         goto bad;
+    tagged = 0;
     if (magic == 0x33524952u) {             /* "RIR3" */
         if (read(rir_fd, hdr + 1, 28) != 28)
             goto bad;
         hdr_words = 32;
         hb = (int)hdr[7];
+        tagged = (hb & 0x40000000) != 0;
+        if (tagged)
+            hb &= ~0x40000000;
         spill_limit = NSPILL;
         global_limit = GMAX;
     } else if (magic == 0x32524952u) {      /* "RIR2" */
@@ -876,23 +1049,25 @@ int main(int argc, char **argv)
                 break;
             }
             case R_LOADB: {
-                int ix = r[q.b];
-                if (q.a < 0 || q.a >= arena_size || ix < 0 ||
-                    q.a + ix >= arena_size) {
+                int off = q.a + r[q.b];
+                if (tagged && (off & ARENA_TAG))
+                    off &= ARENA_MASK;
+                if (q.a < 0 || r[q.b] < 0 || off < 0 || off >= arena_size) {
                     puts("arena bounds\n");
                     return 1;
                 }
-                r[q.d] = (unsigned char)arena[q.a + ix];
+                r[q.d] = (unsigned char)arena[off];
                 break;
             }
             case R_STOREB: {
-                int ix = r[q.b];
-                if (q.a < 0 || q.a >= arena_size || ix < 0 ||
-                    q.a + ix >= arena_size) {
+                int off = q.a + r[q.b];
+                if (tagged && (off & ARENA_TAG))
+                    off &= ARENA_MASK;
+                if (q.a < 0 || r[q.b] < 0 || off < 0 || off >= arena_size) {
                     puts("arena bounds\n");
                     return 1;
                 }
-                arena[q.a + ix] = (unsigned char)r[q.c];
+                arena[off] = (unsigned char)r[q.c];
                 break;
             }
             case R_STRCPY: r[q.d] = arena_copy(r[q.a], r[q.b], r[q.c]); break;

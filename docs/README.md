@@ -16,8 +16,8 @@ source.c --csc--> RIR2 image --rvm--> run
   the x64 RIR-to-C debug target.
 - [`gsc.md`](gsc.md) — the experimental Go-subset frontend and its RIR3 heap
   and native RV32 backend.
-- [`gsc-memory-model.md`](gsc-memory-model.md) — design for tagged dynamic
-  strings and a compacting arena GC (not implemented yet).
+- [`gsc-memory-model.md`](gsc-memory-model.md) — tagged dynamic strings and
+  the compacting arena GC (implemented in rvm and x64; RV32 pending).
 
 The byte-level image format and opcode semantics are in
 [`../spec/rir2.md`](../spec/rir2.md).  The TinyOS integration (pinned copies,

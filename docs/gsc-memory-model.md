@@ -1,9 +1,14 @@
 # gsc memory model: tagged strings and compacting GC
 
-Status: design, not implemented.  This document is the plan for replacing
-the current conservative arena sweep with a precise, compacting collector.
-It is deliberately separate from `gsc.md` because it changes the RIR3 ABI and
-both runtimes.
+Status: phase 1 (tagged handles) and phase 3 (non-moving compaction) are
+implemented in `rvm` and the x64 backend, gated behind `gsc -tags`.  The RV32
+and Thumb backends reject tagged images with an explicit error until the
+assembly port lands.  Untagged images and the default test matrix are
+unchanged.
+
+This document is the plan for replacing the current conservative arena sweep
+with a precise, compacting collector.  It is deliberately separate from
+`gsc.md` because it changes the RIR3 ABI and both runtimes.
 
 ## Why
 
@@ -147,6 +152,19 @@ This is an optimisation for precision, not a prerequisite for compaction.
 - Optional `ROOTS lo,hi` function-entry instruction (ignored by old `rvm`
   images if absent; new `rcc` falls back to "all slots").
 - No image section changes: the bitmap travels in the instruction stream.
+
+## Current state (2026-12-11)
+
+- **Phase 1**: done in `rvm` and the x64 runtime.  `gsc -tags` sets the header
+  marker, stores error messages without the `+1` bias, and every string verb
+  masks the handle.  `tests/gsc/tagged/errorlive.go` fails untagged (the live
+  message is reclaimed and the box points at the churn string) and passes
+  tagged.
+- **Phase 3**: done in x64 and `rvm` (mark, plan, fix roots, forward move,
+  tail-free block).  The mixed 150-error + 300-concatenation workload now
+  prints `item 149: ok` / `600` on both, with identical `gc=71`.
+- **Phase 4**: not started.  RV32/Thumb reject tagged images explicitly; the
+  assembly port can follow the working C reference in `src/x64rt.h`.
 
 ## Phases
 
