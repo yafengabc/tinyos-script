@@ -57,6 +57,12 @@ static int rt_argbuf[16];
 static int rt_arena_start;
 static clock_t rt_clock0;
 
+#ifdef RT_TRACE
+#define RT_TR(...) fprintf(stderr, __VA_ARGS__)
+#else
+#define RT_TR(...) ((void)0)
+#endif
+
 static void rt_fatal(const char *s)
 {
     fputs(s, stdout);
@@ -257,6 +263,7 @@ static int rt_arena_alloc(int n)
         if (pass == 0)
             rt_arena_gc();
     }
+    RT_TR("arena: alloc %d failed\n", n);
     return -1;
 }
 
@@ -365,6 +372,7 @@ static void rt_gc_collect(void)
 
     if (!rt_gc_enabled)
         return;
+    RT_TR("gc: start heap=%d..%d\n", rt_heap_base, rt_heap_end);
     rt_gc_failed = 0;
     for (p = rt_heap_base; p < rt_heap_end; ) {
         unsigned h = (unsigned)rt_g[p];
@@ -378,6 +386,7 @@ static void rt_gc_collect(void)
         rt_heap_mark(rt_g[p]);
     rt_scan_roots(rt_heap_mark);
     if (rt_gc_failed) {
+        RT_TR("gc: mark overflow, nothing freed\n");
         for (p = rt_heap_base; p < rt_heap_end; ) {
             unsigned h = (unsigned)rt_g[p];
 
@@ -416,6 +425,7 @@ static void rt_gc_collect(void)
         }
     }
     rt_gc_count++;
+    RT_TR("gc: done count=%d\n", rt_gc_count);
 }
 
 static void rt_arena_mark_value(int w)
@@ -444,6 +454,7 @@ static void rt_arena_gc(void)
 
     if (rt_arena_start + 4 > limit)
         return;
+    RT_TR("agc: start\n");
     rt_gc_collect();
     for (p = rt_arena_start; p + 4 <= limit; ) {
         unsigned h = rt_ablk_get(p);
@@ -516,6 +527,7 @@ static void rt_arena_gc(void)
             p += sz;
         }
     }
+    RT_TR("agc: done\n");
 }
 
 static int rt_heap_alloc(int words)
@@ -549,7 +561,53 @@ static int rt_heap_alloc(int words)
         if (pass == 0)
             rt_gc_collect();
     }
+    RT_TR("heap: alloc %d words failed\n", words);
     return 0;
+}
+
+/* Debugger helpers: `call rt_arena_dump()` at a breakpoint.  Not called by
+ * generated code, so they cost nothing at run time. */
+static void rt_arena_dump(void)
+{
+    int p = rt_arena_start, limit = rt_arena_size;
+
+    printf("arena: size=%d start=%d\n", rt_arena_size, rt_arena_start);
+    while (p + 4 <= limit) {
+        unsigned h = rt_ablk_get(p);
+        int sz = rt_ablk_size(h);
+
+        if (sz < 4 || p + sz > limit) {
+            printf("  %5d: bad header 0x%08x\n", p, h);
+            break;
+        }
+        printf("  %5d: size=%4d %s%s data=\"%.*s\"\n", p, sz,
+               (h & RT_AB_ALLOC) ? "alloc" : "free",
+               (h & RT_AB_MARK) ? " mark" : "",
+               sz > 4 ? sz - 4 : 0, (const char *)(rt_arena + p + 4));
+        p += sz;
+    }
+    fflush(stdout);
+}
+
+static void rt_heap_dump(void)
+{
+    int p = rt_heap_base;
+
+    printf("heap: %d..%d gc=%d\n", rt_heap_base, rt_heap_end, rt_gc_count);
+    while (p < rt_heap_end) {
+        unsigned h = (unsigned)rt_g[p];
+        int sz = (int)(h & RT_HB_SIZE_MASK);
+
+        if (sz < 2 || p + sz > rt_heap_end) {
+            printf("  %5d: bad header 0x%08x\n", p, h);
+            break;
+        }
+        printf("  %5d: size=%4d %s%s\n", p, sz,
+               (h & RT_HB_ALLOC) ? "alloc" : "free",
+               (h & RT_HB_MARK) ? " mark" : "");
+        p += sz;
+    }
+    fflush(stdout);
 }
 
 /* ---- checked operations --------------------------------------------- */

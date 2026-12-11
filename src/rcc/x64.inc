@@ -269,6 +269,7 @@ static void xc_generate(void)
 {
     const char *cc = getenv("RCC_CC");
     const char *inc = getenv("RCC_X64_INC");
+    const char *flags = getenv("RCC_X64_FLAGS");
     char srcdir[2048];
     char cmd[8192];
     int i, rc;
@@ -341,6 +342,11 @@ static void xc_generate(void)
         int used = (int)strlen(cmd);
 
         snprintf(cmd + used, sizeof cmd - used, " -I \"%s\"", inc);
+    }
+    if (flags && *flags) {
+        int used = (int)strlen(cmd);
+
+        snprintf(cmd + used, sizeof cmd - used, " %s", flags);
     }
 #if defined(_WIN32)
     {

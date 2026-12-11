@@ -71,6 +71,31 @@ gdb --args arenagc.exe
 `bt` then shows the RIR-level callers (`xfnN`) and the exact instruction
 label, which is what the RV32 assembly path could not show.
 
+Two more debug hooks:
+
+```text
+RCC_X64_FLAGS=-DRT_TRACE rcc --target x64 arenagc.rir arenagc.exe
+```
+
+`-DRT_TRACE` logs arena allocation failures, heap allocation failures and
+every collector pass to stderr, so the program's stdout stays comparable.
+`RCC_X64_FLAGS` is appended to the compiler command, so any flag the
+toolchain supports can be passed through.
+
+At a breakpoint, the runtime can print the chains itself:
+
+```text
+(gdb) call (void)rt_arena_dump()
+arena: size=2048 start=16
+     16: size=2032 free data=""
+(gdb) call (void)rt_heap_dump()
+```
+
+`-fsanitize=address,undefined` with `RCC_X64_FLAGS` requires a toolchain that
+ships libasan/libubsan.  The MSYS2 MinGW builds used for this backend do not,
+so sanitizer runs are not part of the current evidence; `-g` plus the dumps
+above are.
+
 
 ## Output image
 
