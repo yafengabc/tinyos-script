@@ -151,6 +151,101 @@ func (g *gen) patch() {
 // receiver), followed by the return buffer and the hidden environment word.
 // The environment points at the bound receiver, which the adapter reloads and
 // passes to the real method as its first argument.
+func (g *gen) compileIfaceMethodWrapper(fn *types.Func, iface types.Type, mi int) {
+	sig := fn.Type().(*types.Signature)
+	pw := 0
+	for i := 0; i < sig.Params().Len(); i++ {
+		pw += g.words(sig.Params().At(i).Type(), g.fd.Pos())
+	}
+	retWords := 0
+	for i := 0; i < sig.Results().Len(); i++ {
+		retWords += g.words(sig.Results().At(i).Type(), g.fd.Pos())
+	}
+
+	g.vars = make(map[types.Object]slot)
+	g.labels = make(map[int]int)
+	g.localTop = 0
+	paramBase := g.localTop
+	g.localTop += pw
+	retSlot := slot{}
+	if retWords > 1 {
+		retSlot = slot{base: g.localTop, size: 1}
+		g.localTop++
+	}
+	envSlot := slot{base: g.localTop, size: 1}
+	g.localTop++
+	descSlot := slot{base: g.localTop, size: 1}
+	g.localTop++
+	dataSlot := slot{base: g.localTop, size: 1}
+	g.localTop++
+	codeSlot := slot{base: g.localTop, size: 1}
+	g.localTop++
+	if g.localTop > maxSlots {
+		g.die(g.fd.Pos(), "interface method value needs %d slots (max %d)", g.localTop, maxSlots)
+	}
+	g.tempTop = g.localTop
+
+	g.entry = g.pc()
+	w := 0
+	for j := 0; j < pw; j++ {
+		g.emit(opSTOREL, w, paramBase+j, 0, 0)
+		w++
+	}
+	if retWords > 1 {
+		g.emit(opSTOREL, w, retSlot.base, 0, 0)
+		w++
+	}
+	g.emit(opSTOREL, w, envSlot.base, 0, 0)
+
+	// env points at {descriptor, data}.
+	g.load(envSlot, 0)
+	g.emit(opLOADA, 0, 0, g.gsize(), 1)
+	g.store(1, descSlot)
+	g.load(descSlot, 0)
+	nilL := g.label()
+	g.jz(0, nilL)
+	g.load(envSlot, 0)
+	g.emit(opLOADA, 1, 0, g.gsize(), 1)
+	g.store(1, dataSlot)
+	g.load(descSlot, 0)
+	g.emit(opLOADA, mi+1, 0, g.gsize(), 1)
+	g.store(1, codeSlot)
+
+	reg := 0
+	for j := 0; j < pw; j++ {
+		g.load(slot{base: paramBase + j, size: 1}, reg)
+		g.emit(opARG, reg, reg, 0, 0)
+		reg++
+	}
+	if retWords > 1 {
+		g.load(retSlot, reg)
+		g.emit(opARG, reg, reg, 0, 0)
+		reg++
+	}
+	g.load(dataSlot, reg)
+	g.emit(opARG, reg, reg, 0, 0)
+	reg++
+	if reg > 16 {
+		g.die(g.fd.Pos(), "interface method value call needs more than 16 argument words")
+	}
+	g.load(codeSlot, 15)
+	okl := g.label()
+	g.jneImm(15, 0, okl)
+	g.emit(opCONST, 9, 0, 0, 0)
+	g.emit(opPANIC, 0, 0, 0, 0)
+	g.mark(okl)
+	g.emit(opCALLR, 15, 0, reg, 0)
+	retL := g.label()
+	g.jmpIfPanicTo(retL)
+	g.mark(retL)
+	g.emit(opRET, 0, 0, 0, 0)
+
+	g.mark(nilL)
+	g.emit(opCONST, 9, 0, 0, 0)
+	g.emit(opPANIC, 0, 0, 0, 0)
+	g.patch()
+}
+
 func (g *gen) compileMethodWrapper(fn *types.Func, deref bool) {
 	sig := fn.Type().(*types.Signature)
 	recv := sig.Recv()
@@ -5680,7 +5775,45 @@ func (g *gen) evalMethodValue(x *ast.SelectorExpr, sel *types.Selection) value {
 		g.die(x.Pos(), "method value without a receiver")
 	}
 	if _, ok := r.Type().Underlying().(*types.Interface); ok {
-		g.die(x.Pos(), "interface method values are not supported")
+		if g.c.isErrorType(r.Type()) {
+			g.die(x.Pos(), "error method values are not supported")
+		}
+		iv := g.evalExpr(x.X)
+		iface := g.c.typeOf(x.X)
+		methods := ifaceMethods(iface)
+		mi := -1
+		for i, m := range methods {
+			if m.Name() == fn.Name() {
+				mi = i
+				break
+			}
+		}
+		if mi < 0 {
+			g.die(x.Pos(), "internal: interface method %s not found", fn.Name())
+		}
+		box := g.alloc(1)
+		g.emit(opCONST, 2, 0, 0, 0)
+		g.emit(opALLOC, 0, 0, 0, 0)
+		okl := g.label()
+		g.jneImm(0, 0, okl)
+		g.emit(opCONST, 3, 0, 0, 0)
+		g.emit(opPANIC, 0, 0, 0, 0)
+		g.mark(okl)
+		g.store(0, box)
+		g.load(slot{base: iv.slot.base, size: 1}, 2)
+		g.load(box, 1)
+		g.emit(opSTOREA, 0, 1, 2, g.gsize())
+		g.load(slot{base: iv.slot.base + 1, size: 1}, 2)
+		g.load(box, 1)
+		g.emit(opADDI, 1, 1, 0, 1)
+		g.emit(opSTOREA, 0, 1, 2, g.gsize())
+		wid := g.c.ifaceWrapperID(fn, iface, mi)
+		fv := g.alloc(2)
+		g.emit(opCONST, wid+1, 0, 0, 0)
+		g.store(0, slot{base: fv.base, size: 1})
+		g.load(box, 0)
+		g.store(0, slot{base: fv.base + 1, size: 1})
+		return value{slot: fv, typ: g.c.typeOf(x)}
 	}
 	rv, ok := g.methodReceiver(x.X, sel, r)
 	if !ok {
@@ -6022,7 +6155,7 @@ func (g *gen) callWords(x *ast.CallExpr, fn *types.Func, vals []value) value {
 
 func (g *gen) evalIfaceCall(x *ast.CallExpr, sel *ast.SelectorExpr, fn *types.Func, sig *types.Signature) value {
 	iv := g.evalExpr(sel.X)
-	iface := fn.Type().(*types.Signature).Recv().Type()
+	iface := g.c.typeOf(sel.X)
 	methods := ifaceMethods(iface)
 	mi := -1
 	for i, m := range methods {

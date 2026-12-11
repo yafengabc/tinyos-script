@@ -75,7 +75,9 @@ source.go --gsc--> RIR3 --rvm--> run
   comma-ok form; a failed single-value assertion panics with code 10.  Type
   switches (`switch v := x.(type)`) support `nil`, concrete types, `any`,
   such interface cases, and several types in one case; each case gets its own
-  typed variable.  Interface values can be compared to `nil`.
+  typed variable.  Interface method values (`i.M`) capture the interface
+  value and dispatch through a generated adapter; `error` method values are
+  rejected.  Interface values can be compared to `nil`.
 - `import "fmt"` with `fmt.Print/Println/Printf`.  `Printf` supports
   `%d %x %X %c %s %v %t %%`, a `-`/`0` flag and a decimal width (for example
   `%08x`, `%-4d`, `%6s`).  `%x` prints the 32-bit two's complement, so a
@@ -113,7 +115,7 @@ rules as `fmt.Print`/`fmt.Println`.
 
 Map keys containing strings, promoted fields through pointer embedding,
 value-receiver error types, custom `Is`/`As` methods, promoted methods in
-interface values, interface method values, non-nil interface equality,
+interface values, error method values, non-nil interface equality,
 `error` in type switches, printing interface values, method expressions,
 goroutines, channels, floats, `int64` and imports other than `fmt`/`errors`
 are not supported.  Pointer arithmetic is not
@@ -186,6 +188,7 @@ Generated RV32 native images (LZ4TOS, stored):
 | `hello` | 6 144 | 8 511 |
 | `iface` | 38 564 | 41 070 |
 | `ifaceassert` | 18 696 | 21 120 |
+| `ifacemv` | 20 356 | 22 790 |
 | `lang` | 8 016 | 10 390 |
 | `loopcapture` | 29 324 | 31 785 |
 | `map` | 14 628 | 17 040 |
@@ -212,7 +215,7 @@ Generated RV32 native images (LZ4TOS, stored):
 | `typeswitch` | 42 524 | 45 037 |
 | `variadic` | 19 536 | 21 955 |
 
-All fifty-four were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
+All fifty-five were run on TinyOS QEMU (`rv32`, kernel boot, shell `ghello`
 etc.) and matched `rvm`.
 
 ## Build and test
@@ -259,6 +262,6 @@ a **64 KiB window** instead of 32 KiB.  C3/RP2350 have room; the RP2040's
 ## Next steps
 
 1. RIR3 in the two Thumb backends, then measure the 64K window on RP2040/M33.
-2. Interface method values (`i.M`) and compaction-based arena GC.
+2. Compaction-based arena GC (and error method values).
 3. Port `gsc` to C only if the on-board edit/compile workflow is required;
    the RIR/VM split means TinyOS already runs the output.

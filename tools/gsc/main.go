@@ -39,6 +39,7 @@ type compiler struct {
 	captured    map[types.Object]bool
 
 	methodWrappers map[wrapperKey]int
+	ifaceWrappers  map[ifaceKey]int
 	wrapperList    []wrapperDesc
 	typeIDs        []types.Type
 
@@ -60,6 +61,14 @@ type wrapperKey struct {
 type wrapperDesc struct {
 	fn    *types.Func
 	deref bool
+	iface types.Type
+	mi    int
+}
+
+type ifaceKey struct {
+	fn    *types.Func
+	iface types.Type
+	mi    int
 }
 
 func main() {
@@ -185,6 +194,7 @@ func main() {
 	c.sigOf = make(map[*ast.FuncDecl]*types.Signature)
 	c.captured = make(map[types.Object]bool)
 	c.methodWrappers = make(map[wrapperKey]int)
+	c.ifaceWrappers = make(map[ifaceKey]int)
 	named := len(c.funcs)
 	var collect func(lit *ast.FuncLit)
 	collect = func(lit *ast.FuncLit) {
@@ -240,7 +250,11 @@ func main() {
 	}
 	for _, w := range c.wrapperList {
 		g := &gen{c: c, fd: c.funcs[c.fid[w.fn]]}
-		g.compileMethodWrapper(w.fn, w.deref)
+		if w.iface != nil {
+			g.compileIfaceMethodWrapper(w.fn, w.iface, w.mi)
+		} else {
+			g.compileMethodWrapper(w.fn, w.deref)
+		}
 		c.im.funcPC = append(c.im.funcPC, int32(g.entry))
 	}
 	mainSig, _ := info.Defs[c.funcs[c.main].Name].Type().(*types.Signature)
@@ -262,7 +276,18 @@ func (c *compiler) methodWrapperID(fn *types.Func, deref bool) int {
 	}
 	id := len(c.funcs) + len(c.wrapperList)
 	c.methodWrappers[key] = id
-	c.wrapperList = append(c.wrapperList, wrapperDesc{fn, deref})
+	c.wrapperList = append(c.wrapperList, wrapperDesc{fn: fn, deref: deref})
+	return id
+}
+
+func (c *compiler) ifaceWrapperID(fn *types.Func, iface types.Type, mi int) int {
+	key := ifaceKey{fn, iface, mi}
+	if id, ok := c.ifaceWrappers[key]; ok {
+		return id
+	}
+	id := len(c.funcs) + len(c.wrapperList)
+	c.ifaceWrappers[key] = id
+	c.wrapperList = append(c.wrapperList, wrapperDesc{fn: fn, iface: iface, mi: mi})
 	return id
 }
 
