@@ -3170,6 +3170,30 @@ static void allocate_func(int fi, int lo, int hi)
             }
         }
     }
+    /* A linear [first, last] interval is not a live range across a loop
+     * back edge: the header runs again and re-reads values whose last
+     * textual use is before a temporary defined later in the body.  Extend
+     * every vreg read anywhere in [target, branch] to the branch so the
+     * allocator cannot hand its register to such a temporary. */
+    for (int pc = lo; pc < hi; pc++) {
+        int t = -1;
+        if (ir[pc].op == R_JMP)
+            t = ir[pc].a;
+        else if (ir[pc].op == R_JZ)
+            t = ir[pc].b;
+        else if (branch_is_fused(ir[pc].op))
+            t = ir[pc].c;
+        if (t < lo || t > pc)
+            continue;
+        for (int j = t; j <= pc; j++) {
+            int f[3], n = rir_uses(&ir[j], f);
+            for (int k = 0; k < n; k++) {
+                int v = rir_get(&ir[j], f[k]);
+                if (v >= 0 && v < VREG_MAX && last[v] < pc)
+                    last[v] = pc;
+            }
+        }
+    }
     for (int v = 0; v < VREG_MAX; v++) if (first[v] >= 0) order[m++] = v;
     /* sort by interval start (insertion sort, small n) */
     for (int i = 1; i < m; i++) {
