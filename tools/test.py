@@ -28,6 +28,9 @@ def run(cmd) -> subprocess.CompletedProcess:
 
 def main() -> int:
     BUILD.mkdir(exist_ok=True)
+    # --i12 runs the same matrix through csc's 12-byte RIR4 records.
+    i12 = "--i12" in sys.argv
+    csc_flags = ["-b", "i12"] if i12 else []
     csc = BUILD / ("csc" + EXE)
     rvm = BUILD / ("rvm" + EXE)
     print("building csc ...")
@@ -102,12 +105,12 @@ def main() -> int:
         image = BUILD / name          # deliberately no extension
         if image.exists():
             image.unlink()
-        r = run([str(csc), str(src), str(image)])
+        r = run([str(csc), *csc_flags, str(src), str(image)])
         if r.returncode != 0:
             print(f"FAIL {name}: csc\n{r.stdout}")
             failed += 1
             continue
-        if not image.exists() or image.read_bytes()[:4] != b"RIR2":
+        if not image.exists() or image.read_bytes()[:4] not in (b"RIR2", b"RIR4"):
             print(f"FAIL {name}: output is not RIR2")
             failed += 1
             continue
@@ -142,7 +145,7 @@ def main() -> int:
         image = BUILD / name
         if image.exists():
             image.unlink()
-        r = run([str(csc), str(src), str(image)])
+        r = run([str(csc), *csc_flags, str(src), str(image)])
         if r.returncode != 0:
             print(f"FAIL {name}: csc\n{r.stdout}")
             failed += 1

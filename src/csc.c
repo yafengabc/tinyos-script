@@ -177,6 +177,10 @@ static int gdata_next;
 
 static RIR ir[IR_MAX];
 static int nir;
+/* -b i12 writes the same instruction stream as 12-byte records: six u16
+ * fields (op, a, b, c, d, pad) with a two-word immediate in the spare
+ * fields.  The in-memory RIR stays 20 bytes; only the file changes. */
+static int rec12;
 static int vreg;
 static int last_type;
 static int cur_rtype;
@@ -2220,7 +2224,15 @@ static int gen_expr_into(Node *n, int dst)
         a = gen_value(n->lhs);
         a = coerce_to(a, last_type, 0);
         if (n->rhs->kind == N_NUM && !n->rhs->ftype) {
-            emit(R_STOREA_I, s->offset, a, n->rhs->val, s->alen);
+            if (rec12 && (n->rhs->val < -32768 || n->rhs->val > 32767)) {
+                /* RIR4 has no fourth immediate field; materialise the
+                 * value and use the register form. */
+                int t = new_temp();
+                emit(R_CONST, n->rhs->val, 0, 0, t);
+                emit(R_STOREA, s->offset, a, t, s->alen);
+            } else {
+                emit(R_STOREA_I, s->offset, a, n->rhs->val, s->alen);
+            }
         } else {
             b = gen_value(n->rhs);
             b = coerce_to(b, last_type, 0);
@@ -3324,6 +3336,11 @@ static void put32(uint8_t *p, int v)
     p[3] = (uint8_t)(v >> 24);
 }
 
+static void put16(uint8_t *p, int v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
 static void write_u32(int fd, int v)
 {
     uint8_t b[4];
@@ -3331,10 +3348,63 @@ static void write_u32(int fd, int v)
     write_all(fd, b, 4);
 }
 
+/* Encode one record at 12 bytes.  The 32-bit immediates that RIR2 stores in
+ * a single field move to a lo/hi pair in the next free field:
+ *
+ *   CONST            a=lo b=hi
+ *   ADDI/SUBI/MULI   a=src b=lo c=hi d=dst
+ *   J*_I             a=src b=lo c=target d=hi
+ *
+ * STOREA_I has no free field; csc lowers an out-of-range value to
+ * CONST + STOREA before it gets here.  Every other field is a register,
+ * slot, offset or function id that fits a signed 16-bit word. */
+static void write_ir12(const RIR *q)
+{
+    uint8_t b[12];
+    int op = q->op, a = q->a, bb = q->b, c = q->c, d = q->d;
+    int f0 = op, f1 = a, f2 = bb, f3 = c, f4 = d;
+
+    switch (op) {
+    case R_CONST:
+        f1 = a & 0xffff;
+        f2 = (a >> 16) & 0xffff;
+        f3 = 0;
+        f4 = d;
+        break;
+    case R_ADDI: case R_SUBI: case R_MULI:
+        f1 = a;
+        f2 = bb & 0xffff;
+        f3 = (bb >> 16) & 0xffff;
+        f4 = d;
+        break;
+    case R_JLT_I: case R_JGE_I: case R_JGT_I:
+    case R_JLE_I: case R_JEQ_I: case R_JNE_I:
+        f1 = a;
+        f2 = bb & 0xffff;
+        f3 = c;
+        f4 = (bb >> 16) & 0xffff;
+        break;
+    default:
+        break;
+    }
+    put16(b + 0, f0);
+    put16(b + 2, f1);
+    put16(b + 4, f2);
+    put16(b + 6, f3);
+    put16(b + 8, f4);
+    put16(b + 10, 0);
+    write_all(out_fd, b, 12);
+}
+
 static void write_ir(const RIR *q)
 {
     uint8_t b[20];
     int v[5];
+
+    if (rec12) {
+        write_ir12(q);
+        return;
+    }
     v[0] = q->op; v[1] = q->a; v[2] = q->b; v[3] = q->c; v[4] = q->d;
     for (int k = 0; k < 5; k++)
         put32(b + k * 4, v[k]);
@@ -3363,7 +3433,7 @@ static int out_finish(int mainid)
         write_all(out_fd, arena, arena_next);
 
     memset(h, 0, sizeof h);
-    h[0] = 'R'; h[1] = 'I'; h[2] = 'R'; h[3] = '2';
+    h[0] = 'R'; h[1] = 'I'; h[2] = 'R'; h[3] = rec12 ? '4' : '2';
     put32(h + 4, out_nir);
     put32(h + 8, gdata_next);
     put32(h + 12, sigs[mainid].entry_pc);
@@ -3767,7 +3837,9 @@ int main(int argc, char **argv)
     in = argv[ai];
     out = argv[ai + 1];
 
-    if (strcmp(be, "ir")) {
+    if (!strcmp(be, "i12")) {
+        rec12 = 1;
+    } else if (strcmp(be, "ir")) {
         if (!strcmp(be, "mc"))
             puts("csc: machine-code backend not implemented yet\n");
         else

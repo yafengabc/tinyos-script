@@ -53,6 +53,11 @@ static RIR page[NSLOT][PAGE_IR];
 static int page_tag[NSLOT];
 static int rir_fd = -1;
 static int nir;
+/* RIR2 stores 20-byte records, RIR4 the same five fields as six u16s.  A
+ * 12-byte page is 3072 bytes, so it still fits a page slot. */
+static int rec_bytes = 20;
+#define REC_CHUNK 32
+static uint8_t recbuf[REC_CHUNK * 12];
 
 /* The page mapped into `cur`, as a pc range [cur_lo, cur_hi).  The dispatch
  * loop tests that range first: a sequential instruction is two subtractions
@@ -253,24 +258,78 @@ static int entry_pc;
 static int func_pc[FUNCMAX];
 static int nfunc;
 
+/* Expand one 12-byte record.  Regular fields are signed 16-bit; the three
+ * immediate forms carry a 32-bit value split over the spare fields. */
+static RIR decode12(const uint8_t *p);
+
 static int map_page(int pc)
-{
-    int pg = pc / PAGE_IR;
+{    int pg = pc / PAGE_IR;
     int base = pg * PAGE_IR;
     int n = nir - base < PAGE_IR ? nir - base : PAGE_IR;
     int slot = pg & (NSLOT - 1);
 
     if (page_tag[slot] != pg) {
-        if (lseek(rir_fd, 28L + base * 20L, 0) < 0)
+        if (lseek(rir_fd, 28L + (long)base * rec_bytes, 0) < 0)
             return 0;
-        if (read(rir_fd, page[slot], n * 20) != n * 20)
+        if (rec_bytes == 12) {
+            int i;
+
+            for (i = 0; i < n; i += REC_CHUNK) {
+                int k = n - i < REC_CHUNK ? n - i : REC_CHUNK;
+                int j;
+
+                if (read(rir_fd, recbuf, k * 12) != k * 12)
+                    return 0;
+                for (j = 0; j < k; j++)
+                    page[slot][i + j] = decode12(recbuf + j * 12);
+            }
+        } else if (read(rir_fd, page[slot], n * 20) != n * 20) {
             return 0;
+        }
         page_tag[slot] = pg;
     }
     cur = page[slot];
     cur_lo = base;
     cur_hi = base + n;
     return 1;
+}
+
+/* Expand one 12-byte record.  Regular fields are signed 16-bit; the three
+ * immediate forms carry a 32-bit value split over the spare fields. */
+static RIR decode12(const uint8_t *p)
+{
+    RIR q;
+
+    q.op = p[0] | (p[1] << 8);
+    q.a = (int16_t)(p[2] | (p[3] << 8));
+    q.b = (int16_t)(p[4] | (p[5] << 8));
+    q.c = (int16_t)(p[6] | (p[7] << 8));
+    q.d = (int16_t)(p[8] | (p[9] << 8));
+    switch (q.op) {
+    case R_CONST:
+        q.a = (int)((uint32_t)(p[2] | (p[3] << 8)) |
+                    ((uint32_t)(p[4] | (p[5] << 8)) << 16));
+        break;
+    case R_ADDI: case R_SUBI: case R_MULI:
+        q.b = (int)((uint32_t)(p[4] | (p[5] << 8)) |
+                    ((uint32_t)(p[6] | (p[7] << 8)) << 16));
+        break;
+    case R_JLT_I: case R_JGE_I: case R_JGT_I:
+    case R_JLE_I: case R_JEQ_I: case R_JNE_I:
+        q.b = (int)((uint32_t)(p[4] | (p[5] << 8)) |
+                    ((uint32_t)(p[8] | (p[9] << 8)) << 16));
+        q.c = p[6] | (p[7] << 8);      /* target: 0..65535 */
+        break;
+    case R_JMP:
+        q.a = p[2] | (p[3] << 8);      /* target: 0..65535 */
+        break;
+    case R_JZ:
+        q.b = p[4] | (p[5] << 8);      /* target: 0..65535 */
+        break;
+    default:
+        break;
+    }
+    return q;
 }
 
 /* rvm deliberately keeps a small window of globals, strings and frames so it
@@ -298,7 +357,11 @@ static int load_rir(const char *path)
     rir_fd = open(path);
     if (rir_fd < 0)
         return -1;
-    if (read(rir_fd, hdr, 28) != 28 || hdr[0] != 0x32524952u)
+    if (read(rir_fd, hdr, 28) != 28)
+        goto bad;
+    if (hdr[0] == 0x34524952u)         /* "RIR4": 12-byte records */
+        rec_bytes = 12;
+    else if (hdr[0] != 0x32524952u)    /* "RIR2" */
         goto bad;
     m = (int)hdr[1];
     gs = (int)hdr[2];
@@ -326,9 +389,9 @@ static int load_rir(const char *path)
      * Refuse a header that claims more bytes than the file holds, so a
      * truncated image still fails at load time rather than mid-run. */
     fsize = lseek(rir_fd, 0, 2);
-    if (fsize < 28L + (long)m * 20 + (long)nfunc * 4 + ss + as)
+    if (fsize < 28L + (long)m * rec_bytes + (long)nfunc * 4 + ss + as)
         goto bad;
-    if (lseek(rir_fd, 28L + (long)m * 20, 0) < 0)
+    if (lseek(rir_fd, 28L + (long)m * rec_bytes, 0) < 0)
         goto bad;
     for (i = 0; i < nfunc; i++) {
         uint32_t v;

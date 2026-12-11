@@ -27,8 +27,7 @@ TOS_STACK(16 * 1024);
 #define TEXT_OFF  0x100
 
 enum {
-    R_CONST, R_MOV, R_ADD, R_SUB, R_MUL, R_DIV,
-    R_LT, R_GT, R_EQ, R_JZ, R_JMP, R_RET, R_HALT,
+    R_CONST, R_MOV, R_ADD, R_SUB, R_MUL, R_DIV,    R_LT, R_GT, R_EQ, R_JZ, R_JMP, R_RET, R_HALT,
     R_LOADG, R_STOREG, R_LOADA, R_STOREA, R_PRINT,
     R_ARG, R_CALL, R_LOADL, R_STOREL,
     R_INC, R_DEC, R_ADDI, R_SUBI, R_MULI,
@@ -42,6 +41,10 @@ enum {
     R_STRLEN, R_STRCMP, R_ATOI, R_PRINTSTR,
     R_NE, R_LE, R_GE, R_NATIVEC
 };
+
+/* One decoded instruction.  The file may store it as 20 bytes (RIR2) or
+ * 12 bytes (RIR4); rir_at decodes either into this shape. */
+typedef struct { int op, a, b, c, d; } RIR;
 
 /* The RIR2 image is read in 4 KiB blocks.  Both passes scan the instruction
  * array sequentially, so a sliding window is all a compiler this size needs:
@@ -142,11 +145,78 @@ static uint32_t rir_u32(int off)
     return get32(b);
 }
 
-static int32_t ir_a(int pc) { return (int32_t)rir_u32(code_off + pc * 20 + 4); }
-static int32_t ir_b(int pc) { return (int32_t)rir_u32(code_off + pc * 20 + 8); }
-static int32_t ir_c(int pc) { return (int32_t)rir_u32(code_off + pc * 20 + 12); }
-static int32_t ir_d(int pc) { return (int32_t)rir_u32(code_off + pc * 20 + 16); }
-static int ir_op(int pc) { return (int32_t)rir_u32(code_off + pc * 20); }
+static uint32_t rir_u16(int off)
+{
+    uint8_t b[2];
+    rir_read(b, off, 2);
+    return (uint32_t)(b[0] | (b[1] << 8));
+}
+
+/* RIR2 records are five int32s; RIR4 packs the same fields into six u16s
+ * and splits the 32-bit immediates over the spare fields.  See csc's
+ * write_ir12 for the encoding. */
+static int rec_bytes = 20;
+
+static RIR decode12(const uint8_t *p)
+{
+    RIR q;
+
+    q.op = p[0] | (p[1] << 8);
+    q.a = (int16_t)(p[2] | (p[3] << 8));
+    q.b = (int16_t)(p[4] | (p[5] << 8));
+    q.c = (int16_t)(p[6] | (p[7] << 8));
+    q.d = (int16_t)(p[8] | (p[9] << 8));
+    switch (q.op) {
+    case R_CONST:
+        q.a = (int)((uint32_t)(p[2] | (p[3] << 8)) |
+                    ((uint32_t)(p[4] | (p[5] << 8)) << 16));
+        break;
+    case R_ADDI: case R_SUBI: case R_MULI:
+        q.b = (int)((uint32_t)(p[4] | (p[5] << 8)) |
+                    ((uint32_t)(p[6] | (p[7] << 8)) << 16));
+        break;
+    case R_JLT_I: case R_JGE_I: case R_JGT_I:
+    case R_JLE_I: case R_JEQ_I: case R_JNE_I:
+        q.b = (int)((uint32_t)(p[4] | (p[5] << 8)) |
+                    ((uint32_t)(p[8] | (p[9] << 8)) << 16));
+        q.c = p[6] | (p[7] << 8);      /* target: 0..65535 */
+        break;
+    case R_JMP:
+        q.a = p[2] | (p[3] << 8);      /* target: 0..65535 */
+        break;
+    case R_JZ:
+        q.b = p[4] | (p[5] << 8);      /* target: 0..65535 */
+        break;
+    default:
+        break;
+    }
+    return q;
+}
+
+static RIR rir_at(int pc)
+{
+    RIR q;
+    int off = code_off + pc * rec_bytes;
+
+    if (rec_bytes == 20) {
+        q.op = (int32_t)rir_u32(off);
+        q.a = (int32_t)rir_u32(off + 4);
+        q.b = (int32_t)rir_u32(off + 8);
+        q.c = (int32_t)rir_u32(off + 12);
+        q.d = (int32_t)rir_u32(off + 16);
+    } else {
+        uint8_t b[12];
+        rir_read(b, off, 12);
+        q = decode12(b);
+    }
+    return q;
+}
+
+static int32_t ir_a(int pc) { return rir_at(pc).a; }
+static int32_t ir_b(int pc) { return rir_at(pc).b; }
+static int32_t ir_c(int pc) { return rir_at(pc).c; }
+static int32_t ir_d(int pc) { return rir_at(pc).d; }
+static int ir_op(int pc) { return rir_at(pc).op; }
 
 static void e32(uint32_t v)
 {
@@ -403,8 +473,10 @@ static void parse_rir(void)
         die("RIR2 image too large");   /* same accepted input as the old buffer */
     rir_read(h, 0, 28);
     magic = get32(h);
-    if (magic != 0x32524952u)
-        die("not a RIR2 image");
+    if (magic == 0x34524952u)          /* "RIR4": 12-byte records */
+        rec_bytes = 12;
+    else if (magic != 0x32524952u)     /* "RIR2" */
+        die("not a RIR2/RIR4 image");
     nir = (int)get32(h + 4);
     gsize = (int)get32(h + 8);
     entry_pc = (int)get32(h + 12);
@@ -416,7 +488,7 @@ static void parse_rir(void)
         dsize < 0 || dsize > (int)sizeof arena_buf)
         die("bad RIR2 header");
     code_off = 28;
-    func_off = code_off + nir * 20;
+    func_off = code_off + nir * rec_bytes;
     str_off = func_off + nfunc * 4;
     arena_off = str_off + strsize;
     if ((int64_t)arena_off + dsize > (int64_t)rir_len)
