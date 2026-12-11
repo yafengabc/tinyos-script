@@ -262,6 +262,7 @@ a **64 KiB window** instead of 32 KiB.  C3/RP2350 have room; the RP2040's
 ## Next steps
 
 1. RIR3 in the two Thumb backends, then measure the 64K window on RP2040/M33.
-2. Compaction-based arena GC (and error method values).
+2. Compacting arena GC (see [`gsc-memory-model.md`](gsc-memory-model.md)) and
+   error method values.
 3. Port `gsc` to C only if the on-board edit/compile workflow is required;
    the RIR/VM split means TinyOS already runs the output.
