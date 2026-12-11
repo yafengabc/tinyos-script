@@ -166,11 +166,13 @@ This is an optimisation for precision, not a prerequisite for compaction.
   by `rv32.inc`; all 56 tagged cases (55 `tests/gsc` programs plus
   `tests/gsc/tagged/errorlive.go`) pass on TinyOS QEMU rv32.  `tgcmix`
   (150 errors + 300 concatenations) and the tagged
-  `arenagc`/`errorgc`/`errorlive` cases cover the stress paths.  While porting,
-  the arena collector's heap-payload scan was found to start from `g[hbase]`
-  (the block header) instead of word `hbase`, so no heap word was ever
-  scanned; tagged error messages in boxes exposed it.  Thumb still rejects
-  tagged images.
+  `arenagc`/`errorgc`/`errorlive` cases cover the stress paths.  The move
+  table is two 512-entry `uint16_t` arrays (2 KiB); a tagged image only
+  reserves it when the program contains `STRJOIN`, `STRSLICE` or `STRALLOC`,
+  so literal-only images keep the untagged window.  While porting, the arena
+  collector's heap-payload scan was found to start from `g[hbase]` (the block
+  header) instead of word `hbase`, so no heap word was ever scanned; tagged
+  error messages in boxes exposed it.  Thumb still rejects tagged images.
 
 ## Phases
 

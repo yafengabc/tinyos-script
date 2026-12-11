@@ -275,6 +275,30 @@ RIR3 interpreter needs roughly
 a **64 KiB window** instead of 32 KiB.  C3/RP2350 have room; the RP2040's
 136 KiB user area also fits.
 
+After tagged strings and compaction (2026-12), the same sources built for
+`riscv32` with `-Oz` measure:
+
+| rvm | bytes |
+|---|---:|
+| `.text` | 9,668 |
+| `.rodata` | 960 |
+| `.data` | 68 |
+| `.bss` | 39,332 |
+
+The collector's move table is two 512-entry `uint16_t` arrays (2 KiB) in the
+interpreter's BSS.  A generated image reserves its own pair only when it can
+allocate strings; a literal-only program (`hello`) keeps the untagged 20 KiB
+span.  With a 4 KiB window stack rvm is 54,124 bytes; with 8 KiB it is
+58,220 bytes, so the 64 KiB window still holds.
+
+Script image spans (LZ4TOS process window):
+
+| image | untagged | tagged |
+|---|---:|---:|
+| `hello` | 20 KiB | 20 KiB |
+| `gcmix` | 24 KiB | 28 KiB |
+| `iface` | — | 48 KiB |
+
 ## Next steps
 
 1. RIR3 in the two Thumb backends, then measure the 64K window on RP2040/M33.

@@ -99,8 +99,10 @@ static void e_slli(int rd, int rs1, int sh) { e32(enc_i(sh & 31, rd, rs1, 1, 0x1
 static void e_srli(int rd, int rs1, int sh) { e32(enc_i(sh & 31, rd, rs1, 5, 0x13)); }
 static void e_srai(int rd, int rs1, int sh) { e32(enc_i((sh & 31) | 0x400, rd, rs1, 5, 0x13)); }
 static void e_lw(int rd, int32_t off, int rs1) { e32(enc_i(off, rd, rs1, 2, 0x03)); }
+static void e_lhu(int rd, int32_t off, int rs1) { e32(enc_i(off, rd, rs1, 5, 0x03)); }
 static void e_lbu(int rd, int32_t off, int rs1) { e32(enc_i(off, rd, rs1, 4, 0x03)); }
 static void e_sw(int rs2, int32_t off, int rs1) { e32(enc_s(off, rs2, rs1, 2)); }
+static void e_sh(int rs2, int32_t off, int rs1) { e32(enc_s(off, rs2, rs1, 1)); }
 static void e_sb(int rs2, int32_t off, int rs1) { e32(enc_s(off, rs2, rs1, 0)); }
 static void e_ecall(void) { e32(0x00000073); }
 static void e_nop(void) { e_addi(X_ZERO, X_ZERO, 0); }
@@ -221,7 +223,7 @@ static void e_smask(int reg)
 {
     int skip;
 
-    if (!tagged)
+    if (!tag_code)
         return;
     skip = new_label();
     e_branch_to(4, reg, X_ZERO, skip);       /* blt reg, zero, skip */
@@ -236,7 +238,7 @@ static void e_smask(int reg)
 /* Convert a raw arena payload offset in reg to a tagged handle. */
 static void e_tag(int reg)
 {
-    if (!tagged)
+    if (!tag_code)
         return;
     e_li(X_T5, ARENA_TAG);
     e_or(reg, reg, X_T5);
@@ -1899,7 +1901,7 @@ static void emit_arena_mark_value(void)
 {
     int loop = new_label(), next = new_label(), done = new_label();
 
-    if (tagged) {
+    if (tag_code) {
         e_branch_to(4, X_A0, X_ZERO, done);      /* negative */
         e_li(X_T5, ARENA_TAG);
         e_and(X_T5, X_A0, X_T5);
@@ -1944,7 +1946,7 @@ static void emit_arena_fix_value(void)
 {
     int loop = new_label(), next = new_label(), done = new_label();
 
-    if (!tagged)
+    if (!tag_code)
         return;
     e_lw(X_A0, 0, X_A1);
     e_branch_to(4, X_A0, X_ZERO, done);
@@ -1957,14 +1959,14 @@ static void emit_arena_fix_value(void)
     bind_label(loop);
     e_branch_to(5, X_T0, X_S3, done);    /* i >= n */
     e_la(X_T1, data_move_from);
-    e_slli(X_T2, X_T0, 2);
+    e_slli(X_T2, X_T0, 1);
     e_add(X_T1, X_T1, X_T2);
-    e_lw(X_T2, 0, X_T1);
+    e_lhu(X_T2, 0, X_T1);
     e_branch_to(1, X_T2, X_A0, next);    /* from[i] != old */
     e_la(X_T1, data_move_to);
-    e_slli(X_T2, X_T0, 2);
+    e_slli(X_T2, X_T0, 1);
     e_add(X_T1, X_T1, X_T2);
-    e_lw(X_T2, 0, X_T1);
+    e_lhu(X_T2, 0, X_T1);
     e_li(X_T5, ARENA_TAG);
     e_or(X_T2, X_T2, X_T5);
     e_sw(X_T2, 0, X_A1);
@@ -1985,7 +1987,7 @@ static void emit_arena_scan_roots(int fix)
     int heap = new_label(), heap_next = new_label(), heap_done = new_label();
     int pay = new_label();
 
-    if (tagged) {
+    if (tag_code) {
         e_la(X_A1, data_panic);
         if (fix) {
             emit_arena_fix_value();
@@ -2144,7 +2146,7 @@ static void emit_arena_gc_helper(void)
 
     emit_arena_scan_roots(0);
 
-    if (tagged) {
+    if (tag_code) {
         int plan = new_label(), plan_done = new_label(), plan_next = new_label();
         int plan_bad = new_label(), mov = new_label(), mov_done = new_label();
         int mov_hdr = new_label(), tail_done = new_label();
@@ -2175,15 +2177,15 @@ static void emit_arena_gc_helper(void)
         e_li(X_T3, MOVE_MAX);
         e_branch_to(5, X_S3, X_T3, plan_bad);
         e_la(X_T3, data_move_from);
-        e_slli(X_T5, X_S3, 2);
+        e_slli(X_T5, X_S3, 1);
         e_add(X_T3, X_T3, X_T5);
         e_addi(X_T5, X_S0, 4);
-        e_sw(X_T5, 0, X_T3);
+        e_sh(X_T5, 0, X_T3);
         e_la(X_T3, data_move_to);
-        e_slli(X_T5, X_S3, 2);
+        e_slli(X_T5, X_S3, 1);
         e_add(X_T3, X_T3, X_T5);
         e_addi(X_T5, X_S2, 4);
-        e_sw(X_T5, 0, X_T3);
+        e_sh(X_T5, 0, X_T3);
         e_addi(X_S3, X_S3, 1);
         e_add(X_S2, X_S2, X_T4);
         bind_label(plan_next);
@@ -2201,13 +2203,13 @@ static void emit_arena_gc_helper(void)
         bind_label(mov);
         e_branch_to(5, X_S0, X_S3, mov_done);
         e_la(X_T1, data_move_from);
-        e_slli(X_T2, X_S0, 2);
+        e_slli(X_T2, X_S0, 1);
         e_add(X_T1, X_T1, X_T2);
-        e_lw(X_T1, 0, X_T1);             /* from */
+        e_lhu(X_T1, 0, X_T1);            /* from */
         e_la(X_T3, data_move_to);
-        e_slli(X_T2, X_S0, 2);
+        e_slli(X_T2, X_S0, 1);
         e_add(X_T3, X_T3, X_T2);
-        e_lw(X_T3, 0, X_T3);             /* to */
+        e_lhu(X_T3, 0, X_T3);            /* to */
         e_add(X_T4, X_S1, X_T1);
         e_addi(X_T4, X_T4, -4);
         e_lw(X_T5, 0, X_T4);

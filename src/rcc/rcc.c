@@ -77,6 +77,8 @@ static int hdr_size = 28;
 static int hbase;
 static int rir3;
 static int tagged;      /* RIR3 images built with gsc -tags */
+static int need_compact;/* tagged image allocates dynamic strings */
+static int tag_code;    /* emit tag handling in the generated RV32 code */
 static int data_g_bytes;
 
 /* RIR3 RV32 native heap metadata, directly after g[]: gc_sp, gc_failed,
@@ -216,7 +218,7 @@ static int data_statbuf, data_panic;
 static int data_move_from, data_move_to;
 /* RV32 tagged-string compaction table (two word arrays). */
 #define MOVE_MAX   512
-#define MOVE_BYTES (MOVE_MAX * 4)
+#define MOVE_BYTES (MOVE_MAX * 2)   /* uint16_t entries */
 static int data_va;
 
 /* ---- RIR program analysis ------------------------------------------- */
@@ -508,6 +510,7 @@ static void generate(void)
 {
     int data_off, data_filesz, bss, g_bytes, arena_bytes, argbuf_off, pwm_off;
     int text_final, span, blen, fd;
+    int i;
 
     if (tagged)
 #if !defined(__riscv) && !defined(RCC_ARCH_RV32)
@@ -526,6 +529,18 @@ static void generate(void)
     data_move_from = new_label();
     data_move_to = new_label();
     analyze();
+    need_compact = 0;
+    if (tagged) {
+        for (i = 0; i < nir; i++) {
+            int op = ir_op(i);
+
+            if (op == R_STRJOIN || op == R_STRSLICE || op == R_STRALLOC) {
+                need_compact = 1;
+                break;
+            }
+        }
+    }
+    tag_code = tagged && need_compact;
     rcc_arch_init_labels();
     label_base = label_next;
 
@@ -549,7 +564,7 @@ static void generate(void)
     pwm_off = argbuf_off + 64;
     int panic_off = pwm_off + 12 + 8;
     int move_off = panic_off + 12;
-    bss = move_off + (tagged ? 2 * MOVE_BYTES : 0);
+    bss = move_off + (tag_code ? 2 * MOVE_BYTES : 0);
 
     label_off[data_arena] = data_va;
     label_off[data_g] = data_va + arena_bytes;
@@ -557,7 +572,7 @@ static void generate(void)
     label_off[data_pwmreq] = data_va + arena_bytes + pwm_off;
     label_off[data_statbuf] = data_va + arena_bytes + pwm_off + 12;
     label_off[data_panic] = data_va + arena_bytes + panic_off;
-    if (tagged) {
+    if (tag_code) {
         label_off[data_move_from] = data_va + arena_bytes + move_off;
         label_off[data_move_to] = data_va + arena_bytes + move_off + MOVE_BYTES;
     }

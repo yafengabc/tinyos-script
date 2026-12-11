@@ -59,9 +59,9 @@ static int rt_arena_start;
 
 /* Compaction side table: one entry per live block, built when allocation
  * fails.  2048-byte arena / 4-byte minimum block = 512 entries. */
-#define RT_MOVE_MAX 520
-static int rt_move_from[RT_MOVE_MAX];
-static int rt_move_to[RT_MOVE_MAX];
+#define RT_MOVE_MAX 512
+static uint16_t rt_move_from[RT_MOVE_MAX];
+static uint16_t rt_move_to[RT_MOVE_MAX];
 static int rt_move_n;
 static clock_t rt_clock0;
 

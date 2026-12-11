@@ -226,9 +226,9 @@ static int arena_ops[2];
 static int arena_nops;
 
 /* Compaction side table: 2048-byte arena / 4-byte minimum block. */
-#define MOVE_MAX 520
-static int move_from[MOVE_MAX];
-static int move_to[MOVE_MAX];
+#define MOVE_MAX 512
+static uint16_t move_from[MOVE_MAX];
+static uint16_t move_to[MOVE_MAX];
 static int move_n;
 
 static unsigned ablk_get(int p)
