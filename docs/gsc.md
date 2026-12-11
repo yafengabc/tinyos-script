@@ -2,10 +2,11 @@
 
 `gsc` compiles a deliberately small Go subset to RIR3.  It is a host-side
 prototype on the `gsc` branch; `rvm` and `rcc` execute the image on TinyOS.
-`rcc` RIR3 is RV32-only for now.
+`rcc` RIR3 runs on RV32 and, for debugging, through the x64 C/PE target.
 
 ```text
 source.go --gsc--> RIR3 --rvm--> run
+                        \--rcc--> RV32 ELF / x64 PE
 ```
 
 ## Supported subset
@@ -154,6 +155,11 @@ one-word block headers, and the native collector is a conservative mark-sweep:
 All `tests/gsc` cases, including the three GC stress programs, now run through
 both `rvm` and `rcc` and print the same lines.  The Thumb backends still reject
 RIR3.
+
+`rcc --target x64` is the source-level debug path: it writes the image out as
+C (one RIR function per C function, one label per instruction) and compiles it
+with `src/x64rt.h` into a Windows PE.  `python tools/test_gsc.py --x64` runs
+the same golden comparison through that executable.  See `docs/rcc.md`.
 
 Generated RV32 native images (LZ4TOS, stored):
 

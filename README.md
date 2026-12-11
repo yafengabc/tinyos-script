@@ -5,6 +5,7 @@ Standalone compiler/VM experiment for TinyOS scripting:
 ```text
 source.c --csc--> RIR2 image --rvm--> run (small, portable VM)
                               \--rcc--> native RV32 ELF (C, board-side)
+                              \--rcc --target x64--> C -> Windows PE (debug)
 ```
 
 The project is deliberately independent of the TinyOS build matrix so the
@@ -16,7 +17,8 @@ host.  The TinyOS tree carries only a pinned copy/port and the board config.
 ```text
 src/csc.c            AST -> RIR2 compiler (streaming, per function)
 src/rvm.c           portable RIR2 interpreter
-src/rcc/            RIR2 -> native backend; rcc.c shared + rv32.inc
+src/rcc/            RIR2/RIR3 -> native backend; rcc.c shared + rv32/thumb/x64
+src/x64rt.h         C runtime for the x64 debug backend
 src/py/               legacy Python interpreter (frozen reference)
 include/lib.h         host shim for the TinyOS user API (desktop only)
 spec/rir2.md          RIR2 file format, opcodes, natives

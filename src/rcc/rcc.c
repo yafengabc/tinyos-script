@@ -294,16 +294,27 @@ static int frame_for(int fid)
     return (frame + 15) & ~15;
 }
 
+#if defined(RCC_ARCH_X64)
+#include "x64.inc"
+#endif
 #if defined(__riscv) || defined(RCC_ARCH_RV32)
 #include "rv32.inc"
 #elif defined(RCC_ARCH_THUMB1)
 #include "thumb1.inc"
 #elif defined(__arm__) || defined(RCC_ARCH_THUMB2)
 #include "thumb2.inc"
-#else
-#error "rcc: no backend selected (RCC_ARCH_RV32 / RCC_ARCH_THUMB1 / RCC_ARCH_THUMB2)"
+#elif !defined(RCC_ARCH_X64)
+#error "rcc: no backend selected (RCC_ARCH_RV32 / RCC_ARCH_THUMB1 / RCC_ARCH_THUMB2 / RCC_ARCH_X64)"
 #endif
 
+/* A native (ELF) backend is present in this build.  An x64-only host rcc
+ * skips the ELF writer and the LZ4 envelope entirely. */
+#if !defined(RCC_ARCH_X64) || defined(__riscv) || defined(RCC_ARCH_RV32) || \
+    defined(__arm__) || defined(RCC_ARCH_THUMB1) || defined(RCC_ARCH_THUMB2)
+#define RCC_HAS_ELF 1
+#endif
+
+#if defined(RCC_HAS_ELF)
 static void write_elf_header(int data_off, int data_filesz, int data_memsz)
 {
     uint8_t h[TEXT_OFF];
@@ -392,6 +403,7 @@ static int lz4_token(int fd, int n)
     b = (uint8_t)rem;
     return write_all_fd(fd, &b, 1);
 }
+#endif /* RCC_HAS_ELF */
 
 static int load_rir(const char *path)
 {
@@ -450,7 +462,7 @@ static void parse_rir(void)
     data_g_bytes = gsize * 4;
     if (data_g_bytes <= 0)
         data_g_bytes = 4;
-#if !defined(__riscv) && !defined(RCC_ARCH_RV32)
+#if !defined(__riscv) && !defined(RCC_ARCH_RV32) && !defined(RCC_ARCH_X64)
     if (rir3)
         die("RIR3 is RV32-only in this branch");
 #endif
@@ -469,6 +481,7 @@ static void parse_rir(void)
     arena = arena_buf;
 }
 
+#if defined(RCC_HAS_ELF)
 static int align16(int v) { return (v + 15) & ~15; }
 static int align4k(int v) { return (v + 4095) & ~4095; }
 
@@ -580,17 +593,78 @@ static void generate(void)
     putint(rcc_arch_labels());
     puts(" labels\n");
 }
+#endif /* RCC_HAS_ELF */
 
 int main(int argc, char **argv)
 {
-    if (argc < 3) {
-        puts("usage: rcc input.rir output.tos\n");
+    const char *in_path = NULL, *opt_out = NULL;
+    int target_x64 = 0, i = 1;
+
+#if defined(RCC_ARCH_X64)
+    xc_argv0 = argv[0];
+#endif
+    while (i < argc) {
+        const char *s = argv[i];
+
+        if (s[0] != '-' || !s[1])
+            break;
+        if (!strcmp(s, "--target")) {
+            if (i + 1 >= argc) {
+                puts("rcc: --target needs a value\n");
+                return 2;
+            }
+            if (!strcmp(argv[i + 1], "x64"))
+                target_x64 = 1;
+            else if (!strcmp(argv[i + 1], "rv32"))
+                target_x64 = 0;
+            else {
+                puts("rcc: unsupported target (rv32 or x64)\n");
+                return 2;
+            }
+            i += 2;
+        } else if (!strcmp(s, "-o")) {
+            if (i + 1 >= argc) {
+                puts("rcc: -o needs a value\n");
+                return 2;
+            }
+            opt_out = argv[i + 1];
+            i += 2;
+        } else if (!strcmp(s, "--")) {
+            i++;
+            break;
+        } else {
+            puts("rcc: unknown option\n");
+            return 2;
+        }
+    }
+    if (i < argc)
+        in_path = argv[i++];
+    if (!opt_out && i < argc)
+        opt_out = argv[i++];
+    if (!in_path || !opt_out || i != argc) {
+        puts("usage: rcc [--target rv32|x64] [-o out] input.rir [output]\n");
         return 2;
     }
-    out_path = argv[2];
-    if (load_rir(argv[1]) < 0)
+    out_path = opt_out;
+    if (load_rir(in_path) < 0)
         die("cannot read input");
     parse_rir();
+#if defined(RCC_ARCH_X64)
+    if (target_x64) {
+        xc_generate();
+        return 0;
+    }
+#else
+    if (target_x64) {
+        puts("rcc: this build has no x64 backend\n");
+        return 2;
+    }
+#endif
+#if defined(RCC_HAS_ELF)
     generate();
     return 0;
+#else
+    puts("rcc: this build has no rv32 backend\n");
+    return 2;
+#endif
 }

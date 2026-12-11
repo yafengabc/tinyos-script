@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build gsc + rvm and run the Go-subset golden tests."""
+import argparse
 import os
 import subprocess
 import sys
@@ -18,6 +19,11 @@ def run(cmd, cwd=None):
 
 
 def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--x64", action="store_true",
+                    help="also compile every case with `rcc --target x64` and "
+                         "run the PE (needs a host C compiler)")
+    args = ap.parse_args()
     BUILD.mkdir(exist_ok=True)
     gsc = BUILD / ("gsc" + EXE)
     rvm = BUILD / ("rvm-gsc" + EXE)
@@ -36,6 +42,7 @@ def main() -> int:
     rcc = BUILD / ("rcc-gsc" + EXE)
     p = run([CC, "-std=gnu11", "-O2", "-I", str(ROOT / "include"),
              "-I", str(ROOT / "src" / "rcc"), "-DRCC_ARCH_RV32",
+             "-DRCC_ARCH_X64",
              str(ROOT / "src" / "rcc" / "rcc.c"), "-o", str(rcc)])
     if p.returncode:
         print(p.stdout)
@@ -54,6 +61,8 @@ def main() -> int:
         lines = [ln for ln in p.stdout.splitlines()
                  if not ln.startswith("result=")]
         got = "\n".join(lines).strip()
+        summary = next((ln for ln in p.stdout.splitlines()
+                        if ln.startswith("result=")), "")
         want_path = src.with_suffix(".out")
         want = want_path.read_text(encoding="utf-8-sig").strip() if want_path.exists() else ""
         if p.returncode or got != want:
@@ -72,6 +81,31 @@ def main() -> int:
             print(f"FAIL {name}: rcc\n{p.stdout}")
             failed += 1
             continue
+        if args.x64:
+            exe = BUILD / (name + "-x64.exe")
+            p = run([str(rcc), "--target", "x64", str(img), str(exe)])
+            if p.returncode or not exe.exists():
+                print(f"FAIL {name}: rcc x64\n{p.stdout}")
+                failed += 1
+                continue
+            p = run([str(exe)])
+            lines = [ln for ln in p.stdout.splitlines()
+                     if not ln.startswith("result=")]
+            xgot = "\n".join(lines).strip()
+            xsum = next((ln for ln in p.stdout.splitlines()
+                         if ln.startswith("result=")), "")
+            if p.returncode or xgot != want:
+                print(f"FAIL {name}: x64")
+                print("  got :", repr(xgot))
+                print("  want:", repr(want))
+                failed += 1
+                continue
+            if xsum.split(" exec_ms=")[0] != summary.split(" exec_ms=")[0]:
+                print(f"FAIL {name}: x64 summary")
+                print("  got :", repr(xsum))
+                print("  want:", repr(summary))
+                failed += 1
+                continue
         print(f"PASS {name} (+rcc image)")
     print("GSC TESTS " + ("FAILED" if failed else "PASS"))
     return 1 if failed else 0

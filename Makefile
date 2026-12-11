@@ -15,8 +15,8 @@ $(BUILD)/csc: src/csc.c include/lib.h | $(BUILD)
 $(BUILD)/rvm: src/rvm.c include/lib.h | $(BUILD)
 	$(CC) $(CFLAGS) src/rvm.c -o $@
 
-$(BUILD)/rcc: src/rcc/rcc.c src/rcc/rv32.inc include/lib.h | $(BUILD)
-	$(CC) $(CFLAGS) -DRCC_ARCH_RV32 src/rcc/rcc.c -o $@
+$(BUILD)/rcc: src/rcc/rcc.c src/rcc/rv32.inc src/rcc/x64.inc src/x64rt.h include/lib.h | $(BUILD)
+	$(CC) $(CFLAGS) -DRCC_ARCH_RV32 -DRCC_ARCH_X64 src/rcc/rcc.c -o $@
 
 test: all
 	python tools/test.py

@@ -4,7 +4,7 @@ RIR3 extends the RIR2 image with a small heap.  It keeps the 20-byte
 instruction record, the function table and the string/arena sections, so
 `rvm` can share almost all of its dispatch loop.
 
-`rcc` has two levels in this branch:
+`rcc` has three levels in this branch:
 
 - **RV32** accepts RIR3 and implements `ALLOC/MEMCPY/MEMSET/PANIC` plus the
   RIR3 integer operators (`AND/OR/XOR/ANDNOT/SHL/SHR`) with the
@@ -12,6 +12,10 @@ instruction record, the function table and the string/arena sections, so
   current SP to the initial SP, `ARG`, and static globals; the stack already
   contains RIR spill slots and saved registers.  All `tests/gsc` cases,
   including the GC stress programs, match `rvm` on TinyOS QEMU.
+- **x64** (host only, `RCC_ARCH_X64`) accepts RIR2 and RIR3, emits C and
+  compiles a Windows PE with the runtime in `src/x64rt.h`.  It exists for
+  source-level debugging and differential testing against `rvm`; it is not a
+  TinyOS image.
 - **Thumb-1/Thumb-2** still accept RIR2 only; an RIR3 image is rejected with
   `RIR3 is RV32-only in this branch`.
 

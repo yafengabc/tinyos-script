@@ -12,7 +12,8 @@ source.c --csc--> RIR2 image --rvm--> run
 - [`rvm.md`](rvm.md) — the interpreter: usage, summary line, limits, exit
   codes, role as the golden model.
 - [`rcc.md`](rcc.md) — the native backend: backend selection, ELF/LZ4TOS
-  layout, RV32 and Thumb-2 ABIs, code generation, limits, QEMU procedure.
+  layout, RV32 and Thumb-2 ABIs, code generation, limits, QEMU procedure, and
+  the x64 RIR-to-C debug target.
 - [`gsc.md`](gsc.md) — the experimental Go-subset frontend and its RIR3 heap
   and native RV32 backend.
 - [`gsc-memory-model.md`](gsc-memory-model.md) — design for tagged dynamic
