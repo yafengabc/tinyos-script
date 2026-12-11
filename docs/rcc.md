@@ -139,6 +139,42 @@ comparisons, branches, calls/recursion, globals, arrays with bounds,
 Unsupported future opcodes stop with `rcc: thumb2: NN not implemented yet`
 rather than emitting wrong code.
 
+## Runtime helpers
+
+`rcc` emits only the helper groups an image actually uses.  The scan walks
+the RIR opcodes and selects:
+
+| group | selected by |
+|---|---|
+| bounds/panic | `BOUNDS`, `LOADA`, `STOREA`, `STOREA_I`, `LOADB`, `STOREB` |
+| integer printing | `PRINT`, `PRINTV`, and float printing |
+| string printing | `PRINTSTR` |
+| string length/compare/copy/cat | `STRLEN`, `STRCMP`, `STRCPY`, `STRCAT` |
+| `atoi` | `ATOI` |
+| float mul/div/print | `FMUL`, `FDIV`, `PRINTFIX`, `PRINTFIXV`, `PRINTFIXN` |
+| capture | the `capture` native |
+
+Dependencies are folded in (a string compare pulls in the length helper,
+float printing pulls in the integer printer).  A helper that is called but
+never bound is a compile error, so a missing dependency fails the build
+instead of jumping to a stale pass-1 offset.
+
+Effect on the `.tos` envelope (RV32, 53 test programs, stored LZ4):
+264,549 → 153,638 bytes (58.1%).  Small programs gain the most because the
+fixed runtime was most of their image:
+
+| case | before | after |
+|---|---:|---:|
+| `hello` | 3,595 | 527 |
+| `arith` | 3,017 | 817 |
+| `sieve3` | 3,194 | 1,025 |
+| `float3` | 3,130 | 1,909 |
+| `str` | 5,186 | 3,933 |
+| `hugeir` | 30,227 | 28,027 |
+
+The largest images are dominated by their own code (87.7% for `bigir`);
+the Thumb backends still emit every helper and are unchanged.
+
 ## Testing
 
 Host build (output can be inspected without a target):

@@ -75,6 +75,7 @@ static int dsize;
 
 static int label_off[LABEL_MAX];
 static uint8_t label_seen[LABEL_MAX];
+static uint8_t label_used[LABEL_MAX];   /* referenced by emitted code */
 static int label_next;
 static int label_total;
 static int label_base;
@@ -194,6 +195,8 @@ static int new_label(void)
 static void bind_label(int l)
 {
     label_off[l] = text_len;
+    if (emit_pass == 2)
+        label_seen[l] = 1;
 }
 
 static int data_strpool, data_arena, data_g, data_argbuf, data_pwmreq;
@@ -207,6 +210,57 @@ static int func_end[FUNC_MAX];
 static int func_order[FUNC_MAX];
 static int max_argc[FUNC_MAX];
 static int main_fid = -1;
+
+/* Which runtime helpers the image actually uses.  Emitting all of them costs
+ * about 2.5 KiB of text that a small program never calls; the backend binds
+ * only the groups selected here.  Dependencies are folded in by the scan
+ * (a string compare needs the length helper, float printing needs the
+ * integer printer). */
+static struct {
+    unsigned capture : 1, bounds : 1, pint : 1, pin : 1, print_str : 1;
+    unsigned slen : 1, scmp : 1, scpy : 1, scat : 1, atoi : 1;
+    unsigned fmul : 1, fdiv : 1, fix : 1, fixn0 : 1, fixn : 1;
+} needs;
+
+#define NAT_CAPTURE 18          /* keep in step with the NAT_* enum */
+
+static void scan_needs(void)
+{
+    int i;
+
+    memset(&needs, 0, sizeof needs);
+    for (i = 0; i < nir; i++) {
+        int op = ir_op(i);
+
+        switch (op) {
+        case R_PRINT:      needs.pint = 1; break;
+        case R_PRINTV:     needs.pin = 1; break;
+        case R_PRINTSTR:   needs.print_str = 1; break;
+        case R_BOUNDS:
+        case R_LOADB:
+        case R_STOREB:
+        case R_LOADA:
+        case R_STOREA:
+        case R_STOREA_I:   needs.bounds = 1; break;
+        case R_STRLEN:     needs.slen = 1; break;
+        case R_STRCMP:     needs.scmp = needs.slen = 1; break;
+        case R_STRCPY:     needs.scpy = needs.slen = 1; break;
+        case R_STRCAT:     needs.scat = needs.slen = 1; break;
+        case R_ATOI:       needs.atoi = 1; break;
+        case R_FMUL:       needs.fmul = 1; break;
+        case R_FDIV:       needs.fdiv = 1; break;
+        case R_PRINTFIX:   needs.fix = needs.pin = 1; break;
+        case R_PRINTFIXV:  needs.fixn0 = needs.pin = 1; break;
+        case R_PRINTFIXN:  needs.fixn = needs.pin = 1; break;
+        case R_NATIVEC:
+            if (ir_a(i) == NAT_CAPTURE)
+                needs.capture = 1;
+            break;
+        default:
+            break;
+        }
+    }
+}
 
 static void analyze(void)
 {
@@ -456,7 +510,10 @@ static void generate(void)
     data_pwmreq = new_label();
     data_statbuf = new_label();
     analyze();
+    scan_needs();
+
     rcc_arch_init_labels();
+
     label_base = label_next;
 
     emit_pass = 1;
@@ -517,9 +574,23 @@ static void generate(void)
     emit_pass = 2;
     label_next = label_base;
     memset(label_seen, 0, sizeof label_seen);
+    memset(label_used, 0, sizeof label_used);
     rcc_arch_emit_body();
     if (text_len != text_final)
         die("pass size mismatch");
+    {
+        /* A helper that is pruned but still called would silently jump to
+         * its pass-1 offset.  Make that a compile error. */
+        int l;
+
+        for (l = 0; l < label_total; l++)
+            if (label_used[l] && !label_seen[l]) {
+                puts("rcc: unbound label ");
+                putint(l);
+                puts("\n");
+                die("emitted code calls a label that was not bound");
+            }
+    }
     write_zeros(fd, data_off - (TEXT_OFF + text_final));
     if (dsize > 0 && write_all_fd(fd, arena, dsize) < 0)
         die("write failed");

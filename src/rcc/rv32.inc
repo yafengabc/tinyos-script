@@ -152,6 +152,7 @@ static void e_call(int label)
         text_len += 8;
         return;
     }
+    label_used[label] = 1;
     {
         int32_t d = label_off[label] - text_len;
         int32_t hi = (d + 0x800) >> 12;
@@ -167,6 +168,7 @@ static void e_j(int label)
         text_len += 4;
         return;
     }
+    label_used[label] = 1;
     e32(enc_j(label_off[label] - text_len, X_ZERO));
 }
 
@@ -176,6 +178,7 @@ static void e_branch_to(int f3, int rs1, int rs2, int label)
         text_len += 4;
         return;
     }
+    label_used[label] = 1;
     e32(enc_b(label_off[label] - text_len, rs1, rs2, (uint32_t)f3));
 }
 
@@ -771,6 +774,7 @@ static void emit_function(int fid)
 static void emit_string_helpers(void)
 {
     int ret, loop;
+    if (needs.slen) {
     bind_label(L_slen);
     ret = new_label();
     loop = new_label();
@@ -790,7 +794,9 @@ static void emit_string_helpers(void)
     bind_label(ret);
     e_mv(X_A0, X_T0);
     e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
+    }
 
+    if (needs.scmp) {
     bind_label(L_scmp);
     {
         int aempty = new_label(), aok = new_label();
@@ -846,7 +852,9 @@ static void emit_string_helpers(void)
         e_li(X_A0, 0);
         e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
     }
+    }
 
+    if (needs.scpy) {
     bind_label(L_scpy);
     {
         int r = new_label(), z = new_label(), src = new_label();
@@ -901,7 +909,9 @@ static void emit_string_helpers(void)
         e_addi(X_SP, X_SP, 32);
         e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
     }
+    }
 
+    if (needs.scat) {
     bind_label(L_scat);
     {
         int r = new_label(), z = new_label(), src = new_label();
@@ -963,7 +973,9 @@ static void emit_string_helpers(void)
         e_addi(X_SP, X_SP, 48);
         e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
     }
+    }
 
+    if (needs.atoi) {
     bind_label(L_atoi);
     {
         int zero = new_label(), skip = new_label(), s1 = new_label(), sign = new_label();
@@ -1025,10 +1037,12 @@ static void emit_string_helpers(void)
         e_li(X_A0, 0);
         e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
     }
+    }
 }
 
 static void emit_float_helpers(void)
 {
+    if (needs.fmul) {
     bind_label(L_fmul);
     e_xor(X_T0, X_A0, X_A1);
     e_srai(X_T0, X_T0, 31);
@@ -1058,7 +1072,9 @@ static void emit_float_helpers(void)
     e_xor(X_A0, X_A0, X_T0);
     e_sub(X_A0, X_A0, X_T0);
     e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
+    }
 
+    if (needs.fdiv) {
     bind_label(L_fdiv);
     {
         int nz = new_label(), negmax = new_label(), clamp = new_label();
@@ -1117,7 +1133,9 @@ static void emit_float_helpers(void)
         e_li(X_A0, 2147483647);
         e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
     }
+    }
 
+    if (needs.fix || needs.fixn0) {
     bind_label(L_fix);
     e_li(X_A1, 1);
     {
@@ -1194,7 +1212,9 @@ static void emit_float_helpers(void)
         e_addi(X_SP, X_SP, 32);
         e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
     }
+    }
 
+    if (needs.fixn) {
     bind_label(L_fixn);
     {
         int d0 = new_label(), d4 = new_label(), dok = new_label();
@@ -1277,6 +1297,7 @@ static void emit_float_helpers(void)
         e_addi(X_SP, X_SP, 48);
         e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
     }
+    }
 }
 
 
@@ -1338,24 +1359,17 @@ static void emit_capture_helper(void)
     e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
 }
 
-static void emit_helpers(void)
+static void emit_int_print_helpers(void)
 {
-    emit_capture_helper();
-    bind_label(L_bounds);
-    e_la(X_A1, rodata_msg);
-    e_li(X_A2, 7);
-    e_li(X_A0, 1);
-    e_li(X_A7, 1);
-    e_ecall();
-    e_li(X_A0, 1);
-    e_li(X_A7, 0);
-    e_ecall();
-
-    bind_label(L_pi);
-    e_li(X_A1, 1);
-    e_j(L_picommon);
-    bind_label(L_pin);
-    e_li(X_A1, 0);
+    if (needs.pint) {
+        bind_label(L_pi);
+        e_li(X_A1, 1);
+        e_j(L_picommon);
+    }
+    if (needs.pin) {
+        bind_label(L_pin);
+        e_li(X_A1, 0);
+    }
     bind_label(L_picommon);
     {
         int pos = new_label(), digit = new_label(), sign = new_label();
@@ -1399,36 +1413,57 @@ static void emit_helpers(void)
         e_addi(X_SP, X_SP, 32);
         e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
     }
+}
 
-    bind_label(L_par);
-    {
-        int ret = new_label(), loop = new_label(), done = new_label();
-        e_branch_to(4, X_A0, X_ZERO, ret);      /* blt a0, zero, ret */
-        e_addi(X_SP, X_SP, -16);
-        e_sw(X_RA, 12, X_SP);
-        e_la(X_T1, data_arena);
-        e_add(X_T1, X_T1, X_A0);
-        e_li(X_T2, dsize);
-        e_sub(X_T2, X_T2, X_A0);
-        e_mv(X_T3, X_T1);
-        e_li(X_T4, 0);
-        bind_label(loop);
-        e_branch_to(5, X_T4, X_T2, done);       /* bge t4, t2, done */
-        e_lbu(X_T5, 0, X_T1);
-        e_branch_to(0, X_T5, X_ZERO, done);     /* beq t5, zero, done */
-        e_addi(X_T1, X_T1, 1);
-        e_addi(X_T4, X_T4, 1);
-        e_j(loop);
-        bind_label(done);
-        e_mv(X_A1, X_T3);
-        e_mv(X_A2, X_T4);
+static void emit_helpers(void)
+{
+    if (needs.capture)
+        emit_capture_helper();
+    if (needs.bounds) {
+        bind_label(L_bounds);
+        e_la(X_A1, rodata_msg);
+        e_li(X_A2, 7);
         e_li(X_A0, 1);
         e_li(X_A7, 1);
         e_ecall();
-        e_lw(X_RA, 12, X_SP);
-        e_addi(X_SP, X_SP, 16);
-        bind_label(ret);
-        e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
+        e_li(X_A0, 1);
+        e_li(X_A7, 0);
+        e_ecall();
+    }
+
+    if (needs.pint || needs.pin)
+        emit_int_print_helpers();
+    if (needs.print_str) {
+        bind_label(L_par);
+        {
+            int ret = new_label(), loop = new_label(), done = new_label();
+            e_branch_to(4, X_A0, X_ZERO, ret);      /* blt a0, zero, ret */
+            e_addi(X_SP, X_SP, -16);
+            e_sw(X_RA, 12, X_SP);
+            e_la(X_T1, data_arena);
+            e_add(X_T1, X_T1, X_A0);
+            e_li(X_T2, dsize);
+            e_sub(X_T2, X_T2, X_A0);
+            e_mv(X_T3, X_T1);
+            e_li(X_T4, 0);
+            bind_label(loop);
+            e_branch_to(5, X_T4, X_T2, done);       /* bge t4, t2, done */
+            e_lbu(X_T5, 0, X_T1);
+            e_branch_to(0, X_T5, X_ZERO, done);     /* beq t5, zero, done */
+            e_addi(X_T1, X_T1, 1);
+            e_addi(X_T4, X_T4, 1);
+            e_j(loop);
+            bind_label(done);
+            e_mv(X_A1, X_T3);
+            e_mv(X_A2, X_T4);
+            e_li(X_A0, 1);
+            e_li(X_A7, 1);
+            e_ecall();
+            e_lw(X_RA, 12, X_SP);
+            e_addi(X_SP, X_SP, 16);
+            bind_label(ret);
+            e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));
+        }
     }
     emit_string_helpers();
     emit_float_helpers();
