@@ -1879,7 +1879,9 @@ func (g *gen) compileTypeSwitch(st *ast.TypeSwitchStmt) {
 					g.die(e.Pos(), "error cases in type switches are not supported")
 				}
 				if len(ifaceMethods(t)) != 0 {
-					g.die(e.Pos(), "interface cases other than any are not supported")
+					if _, ok := g.ifaceMap(src, t, e.Pos()); !ok {
+						g.die(e.Pos(), "interface case needs methods not exposed by %s", src)
+					}
 				}
 				g.load(tagSlot, 0)
 				g.jneImm(0, 0, match)
@@ -1908,7 +1910,14 @@ func (g *gen) compileTypeSwitch(st *ast.TypeSwitchStmt) {
 				if isUntypedNilType(t) {
 					g.zeroObject(obj)
 				} else if _, isIface := t.Underlying().(*types.Interface); isIface {
-					g.storeRawObject(obj, tagSlot)
+					if len(ifaceMethods(t)) == 0 {
+						g.storeRawObject(obj, tagSlot)
+					} else {
+						idx, _ := g.ifaceMap(src, t, it.cl.Pos())
+						tmp := g.alloc(2)
+						g.emitIfaceRetype(value{slot: tagSlot, typ: src}, t, idx, tmp)
+						g.storeRawObject(obj, tmp)
+					}
 				} else {
 					n := g.words(t, it.cl.Pos())
 					tmp := g.alloc(n)
@@ -5434,6 +5443,75 @@ func (g *gen) evalAppend(x *ast.CallExpr) value {
 	return value{slot: s, typ: g.c.typeOf(x)}
 }
 
+// ifaceMap matches dst's methods against src.  It returns the source method
+// index for each destination method.  ok is false when src does not expose a
+// method with the same name and signature.
+func (g *gen) ifaceMap(src, dst types.Type, pos token.Pos) ([]int, bool) {
+	srcM := ifaceMethods(src)
+	dstM := ifaceMethods(dst)
+	byName := make(map[string]*types.Func, len(srcM))
+	for _, m := range srcM {
+		byName[m.Name()] = m
+	}
+	idx := make([]int, 0, len(dstM))
+	for _, d := range dstM {
+		s, ok := byName[d.Name()]
+		if !ok {
+			return nil, false
+		}
+		ds := d.Type().(*types.Signature)
+		ss := s.Type().(*types.Signature)
+		if !types.Identical(ds.Params(), ss.Params()) ||
+			!types.Identical(ds.Results(), ss.Results()) {
+			return nil, false
+		}
+		for i, m := range srcM {
+			if m == s {
+				idx = append(idx, i)
+				break
+			}
+		}
+	}
+	return idx, true
+}
+
+// emitIfaceRetype builds a descriptor for dst from an existing interface value
+// whose methods are a superset of dst's.
+func (g *gen) emitIfaceRetype(iv value, dst types.Type, idx []int, out slot) {
+	desc := g.alloc(1)
+	data := g.alloc(1)
+	newDesc := g.alloc(1)
+	g.load(slot{base: iv.slot.base, size: 1}, 0)
+	g.store(0, desc)
+	g.load(slot{base: iv.slot.base + 1, size: 1}, 0)
+	g.store(0, data)
+
+	g.emit(opCONST, len(idx)+1, 0, 0, 0)
+	g.emit(opALLOC, 0, 0, 0, 0)
+	okl := g.label()
+	g.jneImm(0, 0, okl)
+	g.emit(opCONST, 3, 0, 0, 0)
+	g.emit(opPANIC, 0, 0, 0, 0)
+	g.mark(okl)
+	g.store(0, newDesc)
+
+	g.load(desc, 1)
+	g.emit(opLOADA, 0, 1, g.gsize(), 2)
+	g.load(newDesc, 1)
+	g.emit(opSTOREA, 0, 1, 2, g.gsize())
+	for k, si := range idx {
+		g.load(desc, 1)
+		g.emit(opLOADA, si+1, 1, g.gsize(), 2)
+		g.load(newDesc, 1)
+		g.emit(opADDI, 1, k+1, 0, 1)
+		g.emit(opSTOREA, 0, 1, 2, g.gsize())
+	}
+	g.load(newDesc, 0)
+	g.store(0, slot{base: out.base, size: 1})
+	g.load(data, 0)
+	g.store(0, slot{base: out.base + 1, size: 1})
+}
+
 func (g *gen) evalTypeAssert(x *ast.TypeAssertExpr, commaOK bool) value {
 	src := g.c.typeOf(x.X)
 	if !g.isIfaceValue(src) {
@@ -5450,8 +5528,17 @@ func (g *gen) evalTypeAssert(x *ast.TypeAssertExpr, commaOK bool) value {
 		g.die(x.Pos(), "internal: no assertion type")
 	}
 	if _, ok := dst.Underlying().(*types.Interface); ok {
-		if g.c.isErrorType(dst) || len(ifaceMethods(dst)) != 0 {
-			g.die(x.Pos(), "assertion to a non-empty interface is not supported")
+		if g.c.isErrorType(dst) {
+			g.die(x.Pos(), "assertion to error is not supported")
+		}
+		dstMethods := ifaceMethods(dst)
+		idx := []int(nil)
+		if len(dstMethods) > 0 {
+			var ok bool
+			idx, ok = g.ifaceMap(src, dst, x.Pos())
+			if !ok {
+				g.die(x.Pos(), "assertion needs methods not exposed by %s", src)
+			}
 		}
 		iv := g.evalExpr(x.X)
 		res := g.alloc(2)
@@ -5460,10 +5547,14 @@ func (g *gen) evalTypeAssert(x *ast.TypeAssertExpr, commaOK bool) value {
 		done := g.label()
 		g.load(slot{base: iv.slot.base, size: 1}, 0)
 		g.jz(0, miss)
-		g.load(slot{base: iv.slot.base, size: 1}, 0)
-		g.store(0, slot{base: res.base, size: 1})
-		g.load(slot{base: iv.slot.base + 1, size: 1}, 0)
-		g.store(0, slot{base: res.base + 1, size: 1})
+		if len(dstMethods) == 0 {
+			g.load(slot{base: iv.slot.base, size: 1}, 0)
+			g.store(0, slot{base: res.base, size: 1})
+			g.load(slot{base: iv.slot.base + 1, size: 1}, 0)
+			g.store(0, slot{base: res.base + 1, size: 1})
+		} else {
+			g.emitIfaceRetype(iv, dst, idx, res)
+		}
 		g.emit(opCONST, 1, 0, 0, 0)
 		g.store(0, okv)
 		g.jmp(done)
