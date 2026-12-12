@@ -220,6 +220,7 @@ static struct {
     unsigned capture : 1, bounds : 1, pint : 1, pin : 1, print_str : 1;
     unsigned slen : 1, scmp : 1, scpy : 1, scat : 1, atoi : 1;
     unsigned fmul : 1, fdiv : 1, fix : 1, fixn0 : 1, fixn : 1;
+    unsigned div : 1;
 } needs;
 
 #define NAT_CAPTURE 18          /* keep in step with the NAT_* enum */
@@ -243,7 +244,9 @@ static void scan_needs(void)
         case R_STOREA:
         case R_STOREA_I:   needs.bounds = 1; break;
         case R_STRLEN:     needs.slen = 1; break;
-        case R_STRCMP:     needs.scmp = needs.slen = 1; break;
+        case R_DIV:
+        case R_MOD:        needs.div = 1; break;
+        case R_STRCMP:     needs.scmp = 1; break;
         case R_STRCPY:     needs.scpy = needs.slen = 1; break;
         case R_STRCAT:     needs.scat = needs.slen = 1; break;
         case R_ATOI:       needs.atoi = 1; break;

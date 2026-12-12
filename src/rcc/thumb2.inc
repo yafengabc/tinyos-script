@@ -929,6 +929,7 @@ static void emit_string_helpers(void)
     int srcok, srcdone, sd, nok2;
 
     /* ---- strlen(offset) ---------------------------------------------- */
+    if (needs.slen) {
     bind_label(L_slen);
     e_push();
     done = new_label();
@@ -953,6 +954,8 @@ static void emit_string_helpers(void)
     e_pop();
 
     /* ---- strcmp(a, b) ------------------------------------------------ */
+    }
+    if (needs.scmp) {
     bind_label(L_scmp);
     e_push();
     aempty = new_label();
@@ -1018,6 +1021,8 @@ static void emit_string_helpers(void)
     /* ---- strlcpy(dst, src, cap) -> strlen(src) -----------------------
      * Arguments live in stack slots so the two helper calls cannot clobber
      * them; only r0-r7 are used inside the copy loop. */
+    }
+    if (needs.scpy) {
     bind_label(L_scpy);
     e_push();
     e_sub_imm(ARM_SP, ARM_SP, 16);
@@ -1085,6 +1090,8 @@ static void emit_string_helpers(void)
     e_pop();
 
     /* ---- strlcat(dst, src, cap) -> strlen(dst) + strlen(src) --------- */
+    }
+    if (needs.scat) {
     bind_label(L_scat);
     e_push();
     e_sub_imm(ARM_SP, ARM_SP, 16);
@@ -1158,6 +1165,8 @@ static void emit_string_helpers(void)
     e_pop();
 
     /* ---- atoi(offset) ------------------------------------------------ */
+    }
+    if (needs.atoi) {
     bind_label(L_atoi);
     e_push();
     skip = new_label();
@@ -1232,6 +1241,8 @@ static void emit_string_helpers(void)
     e_pop();
 
     /* ---- print arena string at offset -------------------------------- */
+    }
+    if (needs.print_str) {
     bind_label(L_par);
     e_push();
     ret = new_label();
@@ -1260,6 +1271,7 @@ static void emit_string_helpers(void)
     e_svc0();
     bind_label(ret);
     e_pop();
+    }
 }
 
 
@@ -1349,6 +1361,7 @@ static void emit_float_helpers(void)
     int pos, dig, trim, emit, nowrap, d0, d4, dok, nocarry, nosign;
     int fixbody;
 
+    if (needs.fmul) {
     bind_label(L_fmul);
     e_push();
     e_smull(2, 3, 0, 1);
@@ -1357,6 +1370,8 @@ static void emit_float_helpers(void)
     e_orr(0, 2, 3);
     e_pop();
 
+    }
+    if (needs.fdiv) {
     bind_label(L_fdiv);
     e_push();
     nz = new_label();
@@ -1426,6 +1441,8 @@ static void emit_float_helpers(void)
     e_pop();
 
     /* print Q16.16 with 4 decimals; L_fix adds a newline, L_fixn0 does not */
+    }
+    if (needs.fix || needs.fixn0) {
     bind_label(L_fix);
     e_li(1, 1);
     e_b(fixbody = new_label());
@@ -1525,6 +1542,8 @@ static void emit_float_helpers(void)
     e_pop();
 
     /* printf("%.Nf") */
+    }
+    if (needs.fixn) {
     bind_label(L_fixn);
     e_push();
     e_sub_imm(ARM_SP, ARM_SP, 48);
@@ -1636,6 +1655,7 @@ static void emit_float_helpers(void)
     e_ldr_imm(ARM_LR, ARM_SP, 44);
     e_add_imm(ARM_SP, ARM_SP, 48);
     e_pop();
+    }
 }
 
 
@@ -1730,7 +1750,9 @@ static void emit_capture_helper(void)
 
 static void emit_helpers(void)
 {
-    emit_capture_helper();
+    if (needs.capture)
+        emit_capture_helper();
+    if (needs.bounds) {
     bind_label(L_bounds);
     e_la(2, rodata_msg);
     e_li(3, 7);
@@ -1740,11 +1762,11 @@ static void emit_helpers(void)
     e_li(1, 1);                 /* status */
     e_li(0, 0);                 /* SYS_exit */
     e_svc0();
+    }
 
     /* L_pin falls into L_picommon, so nothing may be emitted in between.
-     * The capture helper lives above; putting it here once made printf("%d")
-     * run it (the corpus only printed strings through print(), so nothing
-     * caught it until the benchmark). */
+     * The capture helper is emitted above, outside this block. */
+    if (needs.pint || needs.pin) {
     bind_label(L_pi);
     e_li(1, 1);
     e_b(L_picommon);
@@ -1752,6 +1774,7 @@ static void emit_helpers(void)
     e_li(1, 0);
     bind_label(L_picommon);
     emit_print_helper();
+    }
     emit_string_helpers();
     emit_float_helpers();
 }

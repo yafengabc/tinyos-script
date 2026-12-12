@@ -159,21 +159,26 @@ float printing pulls in the integer printer).  A helper that is called but
 never bound is a compile error, so a missing dependency fails the build
 instead of jumping to a stale pass-1 offset.
 
-Effect on the `.tos` envelope (RV32, 53 test programs, stored LZ4):
-264,549 → 153,638 bytes (58.1%).  Small programs gain the most because the
-fixed runtime was most of their image:
+Effect on the `.tos` envelope, all three native backends, the same 44 test
+programs:
+
+| backend | before | after |
+|---|---:|---:|
+| RV32 | 236,029 | 144,425 (61.2%) |
+| Thumb-2 | 284,425 | 180,435 (63.4%) |
+| Thumb-1 | 225,635 | 142,623 (63.2%) |
+
+Small programs gain the most because the fixed runtime was most of their image:
 
 | case | before | after |
 |---|---:|---:|
-| `hello` | 3,595 | 527 |
-| `arith` | 3,017 | 817 |
-| `sieve3` | 3,194 | 1,025 |
-| `float3` | 3,130 | 1,909 |
-| `str` | 5,186 | 3,933 |
-| `hugeir` | 30,227 | 28,027 |
+| `hello` (RV32) | 3,595 | 527 |
+| `hello` (Thumb-2) | 3,113 | 447 |
+| `hello` (Thumb-1) | 2,599 | 415 |
+| `arith` (RV32) | 3,017 | 817 |
+| `str` (Thumb-2) | 5,619 | 4,366 |
 
-The largest images are dominated by their own code (87.7% for `bigir`);
-the Thumb backends still emit every helper and are unchanged.
+The largest images are dominated by their own code (87.7% for `bigir`).
 
 ## Testing
 

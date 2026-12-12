@@ -486,6 +486,8 @@ static int inv_cond(int c);
 /* Branch offset: label_off is a link-time address, PC reads as insn+4. */
 static int32_t br_off(int label)
 {
+    if (emit_pass == 2)
+        label_used[label] = 1;
     return (int32_t)label_off[label] - (int32_t)(text_len + 4);
 }
 
@@ -2044,40 +2046,57 @@ static void emit_capture_helper(void)
 
 static void emit_helpers(void)
 {
-    bind_label(L_bounds);
-    e_la(2, rodata_msg);
-    e_li(3, 7);
-    e_li(1, 1);
-    e_li(0, 1);                         /* SYS_write(1, "bounds\n", 7) */
-    e_svc0();
-    e_li(1, 1);                         /* status */
-    e_li(0, 0);                         /* SYS_exit */
-    e_svc0();
+    if (needs.capture)
+        emit_capture_helper();
+    if (needs.bounds) {
+        bind_label(L_bounds);
+        e_la(2, rodata_msg);
+        e_li(3, 7);
+        e_li(1, 1);
+        e_li(0, 1);                     /* SYS_write(1, "bounds\n", 7) */
+        e_svc0();
+        e_li(1, 1);                     /* status */
+        e_li(0, 0);                     /* SYS_exit */
+        e_svc0();
+    }
 
     /* L_pi falls into the body; L_pin sits after it and branches back.  A BL
      * (the long-branch encoding) would clobber the return address that the
      * helper's push saves, so this one jump has to be a real short branch. */
-    bind_label(L_pi);
-    e_li(1, 1);
-    bind_label(L_picommon);
-    emit_print_helper();
-    bind_label(L_pin);
-    e_li(1, 0);
-    e_bb(L_picommon);
-    emit_udiv_helper();
-    emit_sdiv_helper();
-    emit_slen_helper();
-    emit_scmp_helper();
-    emit_scpy_helper();
-    emit_scat_helper();
-    emit_atoi_helper();
-    emit_par_helper();
-    emit_smull_helper();
-    emit_fmul_helper();
-    emit_fdiv_helper();
-    emit_fix_helper();
-    emit_fixn_helper();
-    emit_capture_helper();
+    if (needs.pint || needs.pin) {
+        if (needs.pint) {
+            bind_label(L_pi);
+            e_li(1, 1);
+            bind_label(L_picommon);
+        } else {
+            bind_label(L_pin);
+            e_li(1, 0);
+            bind_label(L_picommon);
+        }
+        emit_print_helper();
+        if (needs.pint && needs.pin) {
+            bind_label(L_pin);
+            e_li(1, 0);
+            e_bb(L_picommon);
+        }
+    }
+    if (needs.div || needs.pint || needs.pin || needs.atoi ||
+        needs.fix || needs.fixn0 || needs.fixn)
+        emit_udiv_helper();
+    if (needs.div)
+        emit_sdiv_helper();
+    if (needs.slen) emit_slen_helper();
+    if (needs.scmp) emit_scmp_helper();
+    if (needs.scpy) emit_scpy_helper();
+    if (needs.scat) emit_scat_helper();
+    if (needs.atoi) emit_atoi_helper();
+    if (needs.print_str) emit_par_helper();
+    if (needs.fmul || needs.fdiv || needs.fix || needs.fixn0 || needs.fixn)
+        emit_smull_helper();
+    if (needs.fmul) emit_fmul_helper();
+    if (needs.fdiv) emit_fdiv_helper();
+    if (needs.fix || needs.fixn0) emit_fix_helper();
+    if (needs.fixn) emit_fixn_helper();
 }
 
 static void emit_native(int op, int id, int a0, int a1, int a2, int dst)
