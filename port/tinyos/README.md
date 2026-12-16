@@ -59,7 +59,7 @@ Pinned TinyOS state: code `451fa4d`, acceptance `451fa4d`.
 | binary | /bin size | window |
 |---|---:|---:|
 | `csc` | ~31.2 KiB | 92 KiB |
-| `rvm` | ~9.3 KiB | 32 KiB |
+| `rvm` | ~10.3 KiB | 32 KiB |
 | `rcc` | ~18.4 KiB | 128 KiB |
 
 `rvm` limits: 1024 global words, 2 KiB strings, 1 KiB arena, 32 spill slots,
