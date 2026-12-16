@@ -30,6 +30,7 @@ enum {
 };
 
 typedef struct { int op, a, b, c, d; } RIR;
+typedef struct { uint32_t w0, w1; } IR8;
 #include "rir8.h"
 
 #define NREG    16
@@ -50,20 +51,28 @@ typedef struct { int op, a, b, c, d; } RIR;
 #endif
 #define IRMAX   (1 << 16)      /* header sanity cap, not a RAM budget */
 
-static RIR page[NSLOT][PAGE_IR];
 static int page_tag[NSLOT];
-static int rir_fd = -1;
-static int nir;
+#ifdef RIR8_ONLY
+/* Compact-only profile: page slots hold packed 8-byte records directly; the
+ * legacy 20-byte loader/page-expansion path is compiled out. */
+static IR8 page[NSLOT][PAGE_IR];
+static IR8 *cur8;
+static int rec_bytes = 8;
+#else
+static RIR page[NSLOT][PAGE_IR];
 /* RIR2 records are 20 bytes; RIR8 records are 8 bytes and are expanded into
  * the normal 20-byte RIR page when a page is mapped (hot loop is unchanged). */
 static int rec_bytes = 20;
 #define REC_CHUNK 32
 static uint8_t recbuf[REC_CHUNK * 8];
+static RIR *cur;
+#endif
+static int rir_fd = -1;
+static int nir;
 
 /* The page mapped into `cur`, as a pc range [cur_lo, cur_hi).  The dispatch
  * loop tests that range first: a sequential instruction is two subtractions
  * and one compare, and only a jump that leaves the page maps a new one. */
-static RIR *cur;
 static int cur_lo;
 static int cur_hi;
 static int g[GMAX];
@@ -259,6 +268,97 @@ static int entry_pc;
 static int func_pc[FUNCMAX];
 static int nfunc;
 
+#ifdef RIR8_ONLY
+static inline int sx5(int v) { return (v & 16) ? (v | ~31) : v; }
+
+/* Decode one packed RIR8 record straight into the RIR dispatch struct. */
+static inline RIR decode8fast(uint32_t w0, uint32_t w1)
+{
+    RIR q;
+    uint64_t bits = ((uint64_t)w1 << 32) | (uint64_t)w0;
+    int op = (int)(w0 & 0xffu);
+    int a = 0, b = 0, c = 0, d = 0;
+
+    q.op = op;
+    switch (op) {
+    case R_CONST:
+        a = (int)(bits >> 8);
+        d = (int)((bits >> 40) & 31u);
+        break;
+    case R_ADDI: case R_SUBI: case R_MULI:
+        a = (int)((bits >> 8) & 31u);
+        b = (int)(bits >> 13);
+        d = (int)((bits >> 45) & 31u);
+        break;
+    case R_JLT_I: case R_JGE_I: case R_JGT_I:
+    case R_JLE_I: case R_JEQ_I: case R_JNE_I:
+        a = (int)((bits >> 8) & 31u);
+        b = (int)(bits >> 13);
+        c = (int)((bits >> 45) & 0x1ffffu);
+        break;
+    case R_JMP:
+        a = (int)((bits >> 8) & 0x1ffffu);
+        break;
+    case R_JZ:
+        a = (int)((bits >> 8) & 31u);
+        b = (int)((bits >> 13) & 0x1ffffu);
+        break;
+    case R_JLT: case R_JGE: case R_JGT: case R_JLE: case R_JEQ: case R_JNE:
+        a = (int)((bits >> 8) & 31u);
+        b = (int)((bits >> 13) & 31u);
+        c = (int)((bits >> 18) & 0x1ffffu);
+        break;
+    case R_LOADA:
+        a = (int)((bits >> 8) & 0xfffu);
+        b = (int)((bits >> 20) & 31u);
+        c = (int)((bits >> 25) & 0xffffu);
+        d = (int)((bits >> 41) & 31u);
+        break;
+    case R_STOREA:
+        a = (int)((bits >> 8) & 0xfffu);
+        b = (int)((bits >> 20) & 31u);
+        c = (int)((bits >> 25) & 31u);
+        d = (int)((bits >> 30) & 0xffffu);
+        break;
+    case R_STOREA_I:
+        a = (int)((bits >> 8) & 0xfffu);
+        b = (int)((bits >> 20) & 31u);
+        c = (int)((bits >> 25) & 0xffffu);
+        if (c & 0x8000) c |= ~0xffff;
+        d = (int)((bits >> 41) & 0xffffu);
+        break;
+    case R_BOUNDS:
+        a = (int)((bits >> 8) & 31u);
+        b = (int)((bits >> 13) & 0xffffu);
+        break;
+    case R_NATIVE:
+        a = (int)((bits >> 8) & 63u);
+        b = sx5((int)((bits >> 14) & 31u));
+        c = sx5((int)((bits >> 19) & 31u));
+        d = sx5((int)((bits >> 24) & 31u));
+        break;
+    case R_NATIVER:
+        a = (int)((bits >> 8) & 63u);
+        b = sx5((int)((bits >> 14) & 31u));
+        c = sx5((int)((bits >> 19) & 31u));
+        d = (int)((bits >> 24) & 31u);
+        break;
+    case R_NATIVEC:
+        a = (int)((bits >> 8) & 63u);
+        b = sx5((int)((bits >> 14) & 31u));
+        break;
+    default:
+        a = (int)((w0 >> 8) & 0xfffu);
+        b = (int)((w0 >> 20) & 0xfffu);
+        c = (int)(w1 & 0xfffu);
+        d = (int)((w1 >> 12) & 0xfffu);
+        break;
+    }
+    q.a = a; q.b = b; q.c = c; q.d = d;
+    return q;
+}
+#endif
+
 static int map_page(int pc)
 {
     int pg = pc / PAGE_IR;
@@ -266,6 +366,16 @@ static int map_page(int pc)
     int n = nir - base < PAGE_IR ? nir - base : PAGE_IR;
     int slot = pg & (NSLOT - 1);
 
+#ifdef RIR8_ONLY
+    if (page_tag[slot] != pg) {
+        if (lseek(rir_fd, 28L + (long)base * 8L, 0) < 0)
+            return 0;
+        if (read(rir_fd, page[slot], n * 8) != n * 8)
+            return 0;
+        page_tag[slot] = pg;
+    }
+    cur8 = page[slot];
+#else
     if (page_tag[slot] != pg) {
         if (lseek(rir_fd, 28L + (long)base * rec_bytes, 0) < 0)
             return 0;
@@ -293,6 +403,7 @@ static int map_page(int pc)
         page_tag[slot] = pg;
     }
     cur = page[slot];
+#endif
     cur_lo = base;
     cur_hi = base + n;
     return 1;
@@ -325,10 +436,19 @@ static int load_rir(const char *path)
         return -1;
     if (read(rir_fd, hdr, 28) != 28)
         goto bad;
+#ifdef RIR8_ONLY
+    if (hdr[0] != RIR8_MAGIC) {
+        puts("rvm: RIR8 image required\n");
+        rc = -2;
+        goto bad;
+    }
+    rec_bytes = 8;
+#else
     if (hdr[0] == RIR8_MAGIC)
         rec_bytes = 8;
     else if (hdr[0] != 0x32524952u)
         goto bad;
+#endif
     m = (int)hdr[1];
     gs = (int)hdr[2];
     entry_pc = (int)hdr[3];
@@ -445,7 +565,14 @@ int main(int argc, char **argv)
                     return 1;
                 }
             }
+#ifdef RIR8_ONLY
+            {
+                IR8 r8 = cur8[pc - cur_lo];
+                q = decode8fast(r8.w0, r8.w1);
+            }
+#else
             q = cur[pc - cur_lo];
+#endif
             pc++;
             r = regs;
             switch (q.op) {

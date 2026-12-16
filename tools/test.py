@@ -36,6 +36,10 @@ def main() -> int:
     compile_one(ROOT / "src" / "csc.c", csc)
     print("building rvm ...")
     compile_one(ROOT / "src" / "rvm.c", rvm)
+    rvm8 = BUILD / ("rvm8" + EXE)
+    if i8:
+        print("building rvm8 (RIR8-only compact VM) ...")
+        compile_one(ROOT / "src" / "rvm.c", rvm8, ["-DRIR8_ONLY"])
     print("building rcc (C native backend) ...")
     rcc = BUILD / ("rcc" + EXE)
     compile_one(ROOT / "src" / "rcc" / "rcc.c", rcc, ["-DRCC_ARCH_RV32"])
@@ -122,7 +126,13 @@ def main() -> int:
             failed += 1
             continue
         if i8:
-            print(f"PASS {name} (RIR8+rvm)")
+            r = run([str(rvm8), str(image)])
+            missing = [n for n in needles if n not in r.stdout]
+            if r.returncode != 0 or missing:
+                print(f"FAIL {name}: rvm8 rc={r.returncode} missing={missing}\n{r.stdout}")
+                failed += 1
+                continue
+            print(f"PASS {name} (RIR8+rvm/rvm8)")
             continue
         tos = BUILD / (name + ".tos")
         if tos.exists():
