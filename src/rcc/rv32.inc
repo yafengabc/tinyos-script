@@ -234,6 +234,10 @@ static void emit_prologue(int fid, int frame, int argc)
     for (i = 0; i < 12; i++)
         e_sw(rreg(i), 4 + 4 * i, X_SP);
     e_sw(X_GP, 52, X_SP);
+    if (fid == main_fid) {
+        e_la(X_T3, data_rir_argc);
+        e_lw(rreg(0), 0, X_T3);
+    }
     if (argc > 0) {
         int n = argc > 13 ? 13 : argc;
         e_la(X_T3, data_argbuf);
@@ -431,6 +435,31 @@ static void emit_native_argbuf(int id, int dst)
         e_lbu(X_A0, 6, X_SP);         /* revents low byte */
         e_addi(X_SP, X_SP, 8);
         break;
+    case 23: /* argc() */
+        e_la(X_A0, data_rir_argc);
+        e_lw(X_A0, 0, X_A0);
+        break;
+    case 24: { /* argv(i): offset in the arena table copied at startup */
+        int bad = new_label(), done = new_label();
+        e_arg_val(X_T0, 0);
+        e_branch_to(4, X_T0, X_ZERO, bad); /* blt idx, 0, bad */
+        e_la(X_T1, data_rir_argc);
+        e_lw(X_T1, 0, X_T1);
+        e_branch_to(5, X_T0, X_T1, bad);   /* bge idx, argc, bad */
+        e_li(X_T1, RCC_ARG_MAX);
+        e_branch_to(5, X_T0, X_T1, bad);   /* bge idx, table max, bad */
+        e_la(X_T2, data_arena);
+        e_li(X_T3, dsize_img);
+        e_add(X_T2, X_T2, X_T3);
+        e_slli(X_T4, X_T0, 2);
+        e_add(X_T2, X_T2, X_T4);
+        e_lw(X_A0, 0, X_T2);
+        e_j(done);
+        bind_label(bad);
+        e_li(X_A0, -1);
+        bind_label(done);
+        break;
+    }
     default:
         die("bad argbuf native");
     }
@@ -1497,11 +1526,67 @@ static void emit_rodata(void)
         e32((uint32_t)p10[i]);
 }
 
+static void emit_rir_args_copy(void)
+{
+    int loop = new_label(), done = new_label();
+    int copy = new_label(), copy_done = new_label(), more = new_label();
+    int capped = new_label();
+
+    /* On entry A0=argc, A1=argv from the initial stack.  Reserve an argv
+     * table at arena[dsize_img..] and copy each argument string after it so
+     * the script sees ordinary arena string offsets. */
+    e_mv(X_A2, X_A1);                 /* argv */
+    e_mv(X_T0, X_A0);                 /* argc, capped to table size */
+    e_li(X_T1, RCC_ARG_MAX);
+    e_branch_to(6, X_T0, X_T1, capped); /* bltu argc, max, capped */
+    e_mv(X_T0, X_T1);
+    bind_label(capped);
+    e_mv(X_T1, X_T0);                 /* T1 = capped argc */
+    e_li(X_T0, 0);                    /* T0 = i */
+    e_la(X_T2, data_arena);
+    e_li(X_T3, dsize_img);
+    e_add(X_T3, X_T2, X_T3);          /* T3 = arena + table offset */
+    e_li(X_T4, dsize_img + RCC_ARG_MAX * 4); /* T4 = next string offset */
+    e_li(X_T5, dsize);                /* T5 = arena cap end */
+    bind_label(loop);
+    e_branch_to(5, X_T0, X_T1, done); /* bge i, count, done */
+    e_slli(X_T6, X_T0, 2);
+    e_add(X_T6, X_A2, X_T6);
+    e_lw(X_A3, 0, X_T6);              /* src = argv[i] */
+    e_branch_to(5, X_T4, X_T5, done); /* bge dst, cap, done */
+    e_slli(X_T6, X_T0, 2);
+    e_add(X_T6, X_T3, X_T6);
+    e_sw(X_T4, 0, X_T6);              /* table[i] = dst offset */
+    e_add(X_T6, X_T2, X_T4);          /* dst ptr */
+    bind_label(copy);
+    e_lbu(X_A4, 0, X_A3);
+    e_branch_to(5, X_T4, X_T5, copy_done);
+    e_sb(X_A4, 0, X_T6);
+    e_addi(X_A3, X_A3, 1);
+    e_addi(X_T6, X_T6, 1);
+    e_addi(X_T4, X_T4, 1);
+    e_branch_to(1, X_A4, X_ZERO, more); /* if byte != 0, continue */
+    e_j(copy_done);
+    bind_label(more);
+    e_j(copy);
+    bind_label(copy_done);
+    e_addi(X_T0, X_T0, 1);
+    e_j(loop);
+    bind_label(done);
+}
+
 void rcc_arch_emit_body(void)
 {
     int i, halt;
     text_len = 0;
     halt = new_label();
+    /* TinyOS exec enters with [argc][argv..][NULL] on the stack. */
+    e_lw(X_A0, 0, X_SP);
+    e_addi(X_A1, X_SP, 4);
+    e_la(X_T3, data_rir_argc);
+    e_sw(X_A0, 0, X_T3);
+    if (needs.argv)
+        emit_rir_args_copy();
     e_call(func_label_for(main_fid));
     e_li(X_A7, 0);
     e_ecall();

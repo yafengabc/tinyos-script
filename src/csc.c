@@ -67,6 +67,7 @@ typedef struct {
     int is_char;        /* char scalar, still stored in one word */
     int is_char_array;  /* byte array in the string arena */
     int is_string;      /* word holding a string-arena offset */
+    int is_argv;        /* `char **argv` parameter: argv[i] is a native */
 } Sym;
 
 typedef struct {
@@ -115,7 +116,7 @@ typedef struct {
     signed char nparams;
     signed char rtype;      /* 0 = int, 1 = float, 2 = string */
     signed char rtype_struct; /* >0 when the function returns a struct type */
-    signed char ptype[8];   /* 0 = int, -1 = float, -2 = string, >0 = struct */
+    signed char ptype[8];   /* 0 = int, -1 = float, -2 = string, -3 = argv, >0 = struct */
 } Sig;                      /* 20 bytes: 256 functions cost 5 KiB, not 85 */
 
 /* The function table is per file, not per function body: pass 2 re-reads the
@@ -1572,7 +1573,7 @@ enum {
     NAT_SLEEP, NAT_UPTIME, NAT_RUN,
     NAT_OPEN, NAT_CREATE, NAT_READ, NAT_WRITE, NAT_CLOSE, NAT_UNLINK,
     NAT_CAPTURE, NAT_READDIR, NAT_ISDIR,
-    NAT_YIELD, NAT_READY
+    NAT_YIELD, NAT_READY, NAT_ARGC, NAT_ARGV
 };
 
 
@@ -1602,6 +1603,8 @@ static int native_lookup_hash(uint64_t h, int *nargs, int *hasret)
         { "isdir",      NAT_ISDIR,      1, 1 },
         { "yield",      NAT_YIELD,      0, 1 },
         { "ready",      NAT_READY,      1, 1 },
+        { "argc",       NAT_ARGC,       0, 1 },
+        { "argv",       NAT_ARGV,       1, 1 },
     };
     for (unsigned i = 0; i < sizeof(tab) / sizeof(tab[0]); i++)
         if (str_hash(tab[i].name) == h) {
@@ -2035,6 +2038,14 @@ static int gen_expr_into(Node *n, int dst)
     case N_INDEX:
         s = sym_find_hash(n->hash);
         if (!s) die_node(n, "unknown array");
+        if (s->is_argv) {
+            a = gen_value(n->lhs);
+            a = coerce_to(a, last_type, 0);
+            emit(R_ARG, 0, a, 0, 0);
+            emit(R_NATIVEC, NAT_ARGV, dst, 0, 0);
+            last_type = 2;
+            return dst;
+        }
         if (s->is_char_array) {
             a = gen_value(n->lhs);
             a = coerce_to(a, last_type, 0);
@@ -2324,7 +2335,7 @@ static int gen_expr_into(Node *n, int dst)
             } else {
                 emit(R_NATIVE, nid, a0, a1, a2);
             }
-            last_type = 0;
+            last_type = nid == NAT_ARGV ? 2 : 0;
             return dst;
         }
         fid = func_lookup_hash(n->hash);
@@ -3468,6 +3479,8 @@ static void parse_function(int pass, int rtype, int rstruct, const char *name, i
                 if (accept("*")) {
                     char_ptr = 1;
                     ptype = -2;
+                    if (accept("*"))
+                        ptype = -3;
                 }
             } else if (is_kw("struct")) {
                 next();
@@ -3488,9 +3501,9 @@ static void parse_function(int pass, int rtype, int rstruct, const char *name, i
             strncpy(cur_params[pi], tok, 32 - 1);
             f->ptype[pi] = ptype;
             next();
-            if (char_param && !char_ptr && accept("[")) {
+            if (char_param && accept("[")) {
                 expect("]");
-                f->ptype[pi] = -2;
+                f->ptype[pi] = char_ptr ? -3 : -2;
             }
             if (accept(")")) break;
             expect(",");
@@ -3515,6 +3528,8 @@ static void parse_function(int pass, int rtype, int rstruct, const char *name, i
             ps->is_struct = 1;
             ps->stype = f->ptype[p];
             ps->is_param = 1;
+        } else if (f->ptype[p] == -3) {
+            ps->is_argv = 1;
         } else if (f->ptype[p] == -2) {
             ps->is_string = 1;
         } else if (f->ptype[p] < 0) {

@@ -132,9 +132,13 @@ the host's.
 The RIR8 input is **not** held in memory: 8-byte records are read through a
 4 KiB sliding block with a one-record decode cache, and the u16 function table,
 string pool and arena are each copied once.  RIR8 branch targets are converted
-from PC-relative to absolute during decode.  On the board `rcc.o` is
-`.text 23,282`, `.data 12`, `.bss 102,604` (span 120,860 B, rounded to a
-120 KiB window) with `PC_MAX=4096`/`LABEL_MAX=8192`.
+from PC-relative to absolute during decode.  If the image uses the `argc`/
+`argv` natives, RV32 `rcc` reserves `16 * 4 + 256 = 320` extra bytes at the end
+of the arena for an argv offset table and argument strings, filled at startup
+from the TinyOS initial stack; the IR program then sees ordinary arena string
+offsets.  On the board `rcc.o` is `.text 24,383`, `.data 12`, `.bss 102,612`
+(span 121,764 B, rounded to a 120 KiB window) with `PC_MAX=4096`/`LABEL_MAX=8192`.
+The Thumb-1/Thumb-2 backends do not yet implement the argv natives.
 
 Capacity note: labels cost about 1.45 per IR instruction because `%` and
 `/` need sign fixups.  A program over a limit stops with a named diagnostic
@@ -145,8 +149,9 @@ Capacity note: labels cost about 1.45 per IR instruction because `%` and
 Every RIR8 opcode and both normal (4 × signed 12-bit) and wide records are
 implemented on all backends (constants, arithmetic, comparisons, branches,
 calls/recursion, globals, arrays with bounds, `LOADD/STORED`, byte strings,
-Q16.16 float, print family, native syscalls).  Unsupported future opcodes stop
-with `rcc: thumb2: NN not implemented yet` rather than emitting wrong code.
+Q16.16 float, print family, native syscalls, and the `argc`/`argv` natives on
+RV32).  Unsupported future opcodes stop with
+`rcc: thumb2: NN not implemented yet` rather than emitting wrong code.
 
 ## Runtime helpers
 

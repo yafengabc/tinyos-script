@@ -8,7 +8,9 @@ format.
 
 ```text
 source.c --csc--> RIR8 image --rvm--> run
-python tools/test.py             # 46 golden cases through RIR8 + rvm
+rvm image [args...]               # direct execution: program output only
+rvm -r reps image                 # benchmark: summary line
+python tools/test.py              # 48 golden cases through RIR8 + rvm/rcc
 ```
 
 ## Roadmap implemented
@@ -58,8 +60,20 @@ python tools/test.py             # 46 golden cases through RIR8 + rvm
    table.  Its input-side ceilings are intentionally larger than `rvm`'s
    (4096 B strings, 2048 B arena, 1024 functions, uncapped globals and
    dynamically sized spill frames; host 65,536 IR / 1 MiB text, board 4096 IR
-   / 128 KiB text / 120 KiB compiler window).  `tools/test.py` runs all 46
+   / 128 KiB text / 120 KiB compiler window).  `tools/test.py` runs all 48
    cases through `rcc` and validates the native `.tos` envelopes again.
+8. **Command-line arguments**: `rvm` options must precede the image; all
+   arguments after the image belong to the IR program (`argv[0]` is the image
+   path).  IR programs can use either standard `int main(int argc, char **argv)`
+   (`char *argv[]` also accepted) or the `argc()` / `argv(i)` natives from a
+   zero-argument `main`.  `argv` values are ordinary string values, so
+   `strcmp`, `printf`, `strlen`, `strlcpy`/`strlcat`, `atoi` and path natives
+   such as `open`/`isdir`/`run` accept them.  `rvm` copies an argument into
+   the arena tail on demand; RV32 `rcc` reserves a 320-byte arena tail when
+   the image uses the argv natives and copies arguments at startup.  The
+   host/RV32 paths are verified by `tests/args.c` and `tests/args2.c`.
+   (The Thumb-1/Thumb-2 `rcc` backends do not yet implement the two argv
+   natives.)
 
 ## Encoding
 
@@ -118,7 +132,7 @@ faults read 8B records instead of 20B:
 | `bloop3` x20 | 155 ms | 145 ms |
 | `hugeir` x5 | ~0 ms | ~0 ms |
 
-Host object size of the pure RIR8 `rvm`: `.text 8,808`, `.data 16`,
+Host object size of the pure RIR8 `rvm`: `.text 9,160`, `.data 16`,
 `.bss 21,536` (the BSS includes the 4 KiB decoded windows and the raised
 global/frame tables; the host page cache is on the stack).
 
@@ -127,30 +141,32 @@ Board target size (`size` on TinyOS `build/user/rvm/rvm.o` for
 
 | | main RIR2 `rvm` | RIR8 `rvm` |
 |---|---:|---:|
-| `.text` | — | 6,664 B |
+| `.text` | — | 7,035 B |
 | `.data` | — | 4 B |
-| board `.bss` | ~19.8 KB | **21,092 B (~20.6 KiB)** |
+| board `.bss` | ~19.8 KB | **21,104 B (~20.6 KiB)** |
 | stack | 8 KiB | 8 KiB |
 | BSS + stack / instance | ~28 KB | **~28.6 KiB** |
 | task data window | ~28 KiB | **28 KiB** |
 
-The C3 ELF image span is 28,212 bytes, rounded by the 4 KiB grain to a
+The C3 ELF image span is 28,608 bytes, rounded by the 4 KiB grain to a
 **28 KiB** task window; the stack is a separate 8 KiB region.  `rvm.su` puts
 the `main` frame at 4,224 bytes (the stack page cache is the bulk of it), well
 inside the declared 8 KiB stack.
 
-`python tools/test.py` passes all 46 deterministic cases with matching output
+`python tools/test.py` passes all 48 deterministic cases with matching output
 (including `bigarray` with 600 globals, `spillover` with 30 locals, and
 `deep40` with 41 call frames), and runs the same cases through `rcc` to native
 ELF/LZ4TOS with `check_tos` validation.  On the C3, board `csc -> rcc` native
 round-trips were verified for `/tests/cover.c`, `bigarray`, `spillover` and
 `deep40`, plus the host-built 2948-IR `hugeir` image (27,620 B native text,
-4122 labels, output `1536`).
+4122 labels, output `1536`).  The command-line tests `args`/`args2` were run
+end-to-end through RV32 QEMU (`csc -> rvm` and `csc -> rcc -> native` with
+`-l foo`), matching `argc=3`, each argument and the `-l` result.
 
 ## Board measurements (ESP32-C3, `esp32c3-rir.conf`)
 
 Measured on the board at COM12 with host-compiled images sent by `tosput`.
-Each row is `rvm <image> <reps>` (160 MHz, 1 ms `uptime()` resolution);
+Each row uses `rvm -r <reps> <image>` (160 MHz, 1 ms `uptime()` resolution);
 times are the board's `exec_ms`, with per-rep in parentheses.
 
 After the memory-diet build (16-byte `RIR`, stack page cache, 28 KiB window):
@@ -195,16 +211,48 @@ pure 32-bit arithmetic so TinyOS links it with no libgcc helpers.
 | Spill slots per frame | 16 | **32** |
 | Call frames (main + nested calls) | 32 | **44** |
 
-After the memory diet the board C3 `rvm.o` has `21,092` bytes of `.bss` and
-a 28,212-byte span (rounding to the 28 KiB window), versus `28,160` bytes /
+After the memory diet the board C3 `rvm.o` has `21,104` bytes of `.bss` and
+a 28,608-byte span (rounding to the 28 KiB window), versus `28,160` bytes /
 36 KiB window before the diet.  `deep40` still passes
 with 41 nested call frames, and on-board `csc` compiled and `rvm` ran the new
 `bigarray`/`spillover` cases.  Exceeding a ceiling still reports the named
 limit (`rvm: global words 1100 exceeds rvm limit 1024`) instead of truncating.
 
+## CLI and direct execution
+
+```text
+rvm image [args...]       # direct run: program output only, args go to argv[]
+rvm -s image [args...]    # program output + summary line
+rvm -r reps image [args...] # repetitions: summary line, output quiet for reps > 1
+rvm -q image [args...]    # quiet program output
+rvm -- image [args...]    # `--` ends option parsing
+```
+
+Only arguments after the image path (and after any `--`) are handed to the IR
+program; filename suffixes are still never checked.  For example
+`rvm ls.r8 -l` runs the IR program with `argc == 2`, `argv[0] == "ls.r8"` and
+`argv[1] == "-l"`.  A kernel/exec handler can redirect RIR8 images to
+`/bin/rvm <image> <original args...>` without changing the user's argv.
+`tools/test.py` checks that direct runs contain no summary markers and that
+`-s` appends the summary after identical output.
+
+In IR source, either standard signature works:
+
+```c
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "-l") == 0) {
+        /* long listing */
+    }
+}
+```
+
+or from a zero-argument `main`: `argc()` and `argv(i)`.  `char *argv[]` is
+accepted as an alias for `char **argv`.
+
 ## Diagnostics on the summary line
 
-`rvm` appends packed-page and decoded-chunk miss counters to its summary:
+In `-s`/benchmark mode, `rvm` appends packed-page and decoded-chunk miss
+counters to its summary:
 
 ```text
 result=66 ir=2948 reps=1 exec_ms=0 page_miss=13 chunk_miss=35

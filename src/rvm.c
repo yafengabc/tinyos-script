@@ -1,5 +1,6 @@
-/* rvm: run csc's register IR. Format is detected by the RIR2 magic. */
+/* rvm: run csc's RIR8 image. Format is detected by the RIR8 magic. */
 #include "lib.h"
+#include <string.h>
 
 TOS_STACK(8 * 1024);
 
@@ -26,7 +27,7 @@ enum {
     NAT_SLEEP, NAT_UPTIME, NAT_RUN,
     NAT_OPEN, NAT_CREATE, NAT_READ, NAT_WRITE, NAT_CLOSE, NAT_UNLINK,
     NAT_CAPTURE, NAT_READDIR, NAT_ISDIR,
-    NAT_YIELD, NAT_READY
+    NAT_YIELD, NAT_READY, NAT_ARGC, NAT_ARGV
 };
 
 /* Decoded instruction: a/b stay 32-bit (CONST values, large immediates and
@@ -82,6 +83,9 @@ static char strpool[SMAX];
 #define AMAX 1024
 static uint8_t arena[AMAX];
 static int arena_size;
+static int arena_img;
+static int prog_argc;
+static char **prog_argv;
 
 /* Bounded string helpers: q<0 is a null string, and reads stop at the arena
  * end even when a char array was never NUL-terminated. */
@@ -166,6 +170,26 @@ static int arena_cat(int dst, int src, int cap)
             arena[dst + dl + i] = 0;
     }
     return dl + sl;
+}
+
+/* Copy one program argument into the arena tail on demand and return its
+ * normal string offset; this keeps unused argv strings out of RAM and lets
+ * every string helper/native path see ordinary arena offsets. */
+static int arg_offset(int idx)
+{
+    const char *s;
+    int off;
+
+    if (idx < 0 || idx >= prog_argc)
+        return -1;
+    s = prog_argv[idx] ? prog_argv[idx] : "";
+    off = arena_size;
+    do {
+        if (arena_size >= AMAX)
+            return -1;
+        arena[arena_size++] = (uint8_t)*s;
+    } while (*s++);
+    return off;
 }
 
 static int fmul16(int a, int b)
@@ -486,6 +510,7 @@ static int load_rir(const char *path)
             goto bad;
     }
     arena_size = as;
+    arena_img = as;
     if (as > 0) {
         int agot = 0;
         while (agot < as) {
@@ -514,18 +539,60 @@ bad:
 
 int main(int argc, char **argv)
 {
-    int m, pc, ret = 0, nframe = 0, rep, reps = 1, verbose, i;
+    int m, pc, ret = 0, nframe = 0, rep, reps = 1, i;
+    int summary = 0, quiet = 0, verbose;
     int t0, t1;
     int *regs, *spillp;
+    const char *path = 0;
+    int ai = 1;
     IR8 pagebuf[NSLOT][PAGE_IR];
 
-    if (argc < 2) { puts("usage: rvm file [reps]\n"); return 2; }
-    if (argc > 2) {
-        reps = atoi(argv[2]);
-        if (reps < 1) reps = 1;
+    while (ai < argc) {
+        const char *a = argv[ai];
+        if (a[0] != '-' || !a[1])
+            break;
+        if (!strcmp(a, "--")) {
+            ai++;
+            break;
+        }
+        if (!strcmp(a, "-r")) {
+            if (ai + 1 >= argc) {
+                puts("usage: rvm [-r reps] [-s] [-q] image [args...]\n");
+                return 2;
+            }
+            reps = atoi(argv[++ai]);
+            if (reps < 1)
+                reps = 1;
+            summary = 1;
+            ai++;
+            continue;
+        }
+        if (!strcmp(a, "-s")) {
+            summary = 1;
+            ai++;
+            continue;
+        }
+        if (!strcmp(a, "-q")) {
+            quiet = 1;
+            ai++;
+            continue;
+        }
+        puts("usage: rvm [-r reps] [-s] [-q] image [args...]\n");
+        return 2;
     }
-    verbose = (reps == 1);
-    m = load_rir(argv[1]);
+    if (ai >= argc) {
+        puts("usage: rvm [-r reps] [-s] [-q] image [args...]\n");
+        return 2;
+    }
+    path = argv[ai++];
+    /* Everything after the image path belongs to the IR program. */
+    prog_argv = argv + (ai - 1);
+    prog_argc = argc - (ai - 1);
+    if (reps > 1)
+        quiet = 1;
+    verbose = !quiet;
+
+    m = load_rir(path);
     if (m < 0) {
         if (m != -2)            /* -2 already reported a specific limit */
             puts("rvm: bad or missing image\n");
@@ -540,14 +607,15 @@ int main(int argc, char **argv)
     for (rep = 0; rep < reps; rep++) {
         memset(frames, 0, sizeof frames);
         memset(g, 0, sizeof g);
-        if (rep > 0 && arena_size > 0) {
+        arena_size = arena_img;
+        if (rep > 0 && arena_img > 0) {
             int agot = 0;
             if (lseek(rir_fd, arena_off, 0) < 0) {
                 puts("rvm: image read failed\n");
                 return 1;
             }
-            while (agot < arena_size) {
-                int n = read(rir_fd, arena + agot, arena_size - agot);
+            while (agot < arena_img) {
+                int n = read(rir_fd, arena + agot, arena_img - agot);
                 if (n <= 0) {
                     puts("rvm: image read failed\n");
                     return 1;
@@ -556,6 +624,7 @@ int main(int argc, char **argv)
             }
         }
         nframe = 0;
+        frames[0].r[0] = prog_argc;   /* main(argc, ...) */
         regs = frames[0].r;
         spillp = frames[0].spill;
         pc = entry_pc;
@@ -770,8 +839,15 @@ int main(int argc, char **argv)
             }
             case R_NATIVEC: {
                 int res = -1;
-#if defined(__riscv) || defined(__arm__)
                 int a0 = argbuf[0], a1 = argbuf[1], a2 = argbuf[2];
+                (void)a1;
+                (void)a2;
+                if (q.a == NAT_ARGC) {
+                    res = prog_argc;
+                } else if (q.a == NAT_ARGV) {
+                    res = arg_offset(a0);
+                } else {
+#if defined(__riscv) || defined(__arm__)
                 switch (q.a) {
                 case NAT_OPEN:
                     if (a0 >= 0 && a0 < arena_size)
@@ -864,12 +940,13 @@ int main(int argc, char **argv)
                     res = 0;
                 } else if (q.a == NAT_READY) {
                     struct pollfd pf;
-                    pf.fd = argbuf[0];
+                    pf.fd = a0;
                     pf.events = POLLIN;
                     pf.revents = 0;
                     res = poll(&pf, 1, 0);
                 }
 #endif
+                }
                 if (q.b >= 0) r[q.b] = res;
                 break;
             }
@@ -880,18 +957,20 @@ done:
         ;
     }
     t1 = uptime();
-    puts("result=");
-    putint(ret);
-    puts(" ir=");
-    putint(m);
-    puts(" reps=");
-    putint(reps);
-    puts(" exec_ms=");
-    putint(t1 - t0);
-    puts(" page_miss=");
-    putint((int)page_misses);
-    puts(" chunk_miss=");
-    putint((int)chunk_misses);
-    puts("\n");
+    if (summary) {
+        puts("result=");
+        putint(ret);
+        puts(" ir=");
+        putint(m);
+        puts(" reps=");
+        putint(reps);
+        puts(" exec_ms=");
+        putint(t1 - t0);
+        puts(" page_miss=");
+        putint((int)page_misses);
+        puts(" chunk_miss=");
+        putint((int)chunk_misses);
+        puts("\n");
+    }
     return 0;
 }

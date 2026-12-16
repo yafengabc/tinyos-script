@@ -115,13 +115,69 @@ def main() -> int:
             print(f"FAIL {name}: output is not RIR8")
             failed += 1
             continue
+        # Direct execution prints the program's own output only: no summary or
+        # miss counters.  `-s` must append the summary on top of exactly the
+        # same output; return-value needles (e.g. fib24) live there.
         r = run([str(rvm), str(image)])
-        missing = [n for n in needles if n not in r.stdout]
-        if r.returncode != 0 or missing:
-            print(f"FAIL {name}: rvm rc={r.returncode} missing={missing}\n{r.stdout}")
+        extra = [t for t in ("result=", " exec_ms=", "page_miss=", "chunk_miss=")
+                 if t in r.stdout]
+        if r.returncode != 0 or extra:
+            print(f"FAIL {name}: rvm direct rc={r.returncode} "
+                  f"extra={extra}\n{r.stdout}")
+            failed += 1
+            continue
+        rs = run([str(rvm), "-s", str(image)])
+        tail = rs.stdout[len(r.stdout):]
+        missing = [n for n in needles if n not in rs.stdout]
+        if (rs.returncode != 0 or not rs.stdout.startswith(r.stdout) or
+                not tail.startswith("result=") or " exec_ms=" not in tail):
+            print(f"FAIL {name}: rvm -s rc={rs.returncode} "
+                  f"missing={missing}\n{rs.stdout}")
+            failed += 1
+            continue
+        if missing:
+            print(f"FAIL {name}: rvm -s missing={missing}\n{rs.stdout}")
             failed += 1
             continue
         print(f"PASS {name} (RIR8+rvm)")
+        tos = BUILD / (name + ".tos")
+        if tos.exists():
+            tos.unlink()
+        r = run([str(rcc), str(image), str(tos)])
+        errors = check(tos, "rv32") if tos.exists() else ["no output"]
+        if r.returncode != 0 or errors:
+            print(f"FAIL {name}: rcc rc={r.returncode} {errors}\n{r.stdout}")
+            failed += 1
+        else:
+            print(f"PASS {name} (+native, ELF OK)")
+
+    for name in ("args", "args2"):
+        src = ROOT / "tests" / (name + ".c")
+        image = BUILD / name
+        if image.exists():
+            image.unlink()
+        r = run([str(csc), str(src), str(image)])
+        if r.returncode != 0 or not image.exists():
+            print(f"FAIL {name}: csc\n{r.stdout}")
+            failed += 1
+            continue
+        r = run([str(rvm), str(image), "-l", "foo"])
+        want = ["arg=-l", "arg=foo", "argc=3", "LONG"]
+        missing = [n for n in want if n not in r.stdout]
+        extra = [t for t in ("result=", " exec_ms=", "page_miss=")
+                 if t in r.stdout]
+        if r.returncode != 0 or missing or extra:
+            print(f"FAIL {name}: rvm args rc={r.returncode} missing={missing} "
+                  f"extra={extra}\n{r.stdout}")
+            failed += 1
+            continue
+        rs = run([str(rvm), "-s", str(image), "-l"])
+        if (rs.returncode != 0 or "argc=2" not in rs.stdout or
+                "result=0" not in rs.stdout):
+            print(f"FAIL {name}: rvm -s args\n{rs.stdout}")
+            failed += 1
+            continue
+        print(f"PASS {name} (RIR8+rvm args)")
         tos = BUILD / (name + ".tos")
         if tos.exists():
             tos.unlink()

@@ -80,6 +80,9 @@ static const uint8_t *strpool;
 static int strsize;
 static const uint8_t *arena;
 static int dsize;
+static int dsize_img;
+#define RCC_ARG_MAX  16
+#define RCC_ARG_AREA (RCC_ARG_MAX * 4 + 256)
 
 static int label_off[LABEL_MAX];
 static uint8_t label_seen[LABEL_MAX];
@@ -229,7 +232,7 @@ static void bind_label(int l)
 }
 
 static int data_strpool, data_arena, data_g, data_argbuf, data_pwmreq;
-static int data_statbuf;
+static int data_statbuf, data_rir_argc;
 static int data_va;
 
 /* ---- RIR program analysis ------------------------------------------- */
@@ -249,10 +252,12 @@ static struct {
     unsigned capture : 1, bounds : 1, pint : 1, pin : 1, print_str : 1;
     unsigned slen : 1, scmp : 1, scpy : 1, scat : 1, atoi : 1;
     unsigned fmul : 1, fdiv : 1, fix : 1, fixn0 : 1, fixn : 1;
-    unsigned div : 1;
+    unsigned div : 1, argv : 1;
 } needs;
 
 #define NAT_CAPTURE 18          /* keep in step with the NAT_* enum */
+#define NAT_ARGC     23
+#define NAT_ARGV     24
 
 static void scan_needs(void)
 {
@@ -287,6 +292,13 @@ static void scan_needs(void)
         case R_NATIVEC:
             if (ir_a(i) == NAT_CAPTURE)
                 needs.capture = 1;
+            if (ir_a(i) == NAT_ARGC || ir_a(i) == NAT_ARGV)
+                needs.argv = 1;
+            break;
+        case R_NATIVE:
+        case R_NATIVER:
+            if (ir_a(i) == NAT_ARGC || ir_a(i) == NAT_ARGV)
+                needs.argv = 1;
             break;
         default:
             break;
@@ -497,6 +509,7 @@ static void parse_rir(void)
     nfunc = (int)get32(h + 16);
     strsize = (int)get32(h + 20);
     dsize = (int)get32(h + 24);
+    dsize_img = dsize;
     if (nir <= 0 || gsize < 0 || nfunc <= 0 || nfunc > FUNC_MAX ||
         strsize < 0 || strsize > (int)sizeof str_buf ||
         dsize < 0 || dsize > (int)sizeof arena_buf)
@@ -544,8 +557,14 @@ static void generate(void)
     data_argbuf = new_label();
     data_pwmreq = new_label();
     data_statbuf = new_label();
+    data_rir_argc = new_label();
     analyze();
     scan_needs();
+    if (needs.argv) {
+        if (dsize_img + RCC_ARG_AREA > (int)sizeof arena_buf)
+            die("arena too large for command-line arguments");
+        dsize = dsize_img + RCC_ARG_AREA;
+    }
 
     rcc_arch_init_labels();
 
@@ -567,13 +586,14 @@ static void generate(void)
         g_bytes = 4;
     argbuf_off = (g_bytes + 3) & ~3;
     pwm_off = argbuf_off + 64;
-    bss = pwm_off + 12 + 8;
+    bss = pwm_off + 12 + 8 + 4;
 
     label_off[data_arena] = data_va;
     label_off[data_g] = data_va + arena_bytes;
     label_off[data_argbuf] = data_va + arena_bytes + argbuf_off;
     label_off[data_pwmreq] = data_va + arena_bytes + pwm_off;
     label_off[data_statbuf] = data_va + arena_bytes + pwm_off + 12;
+    label_off[data_rir_argc] = data_va + arena_bytes + pwm_off + 20;
     data_bss_size = bss;
 
     out_len = data_off + data_filesz;

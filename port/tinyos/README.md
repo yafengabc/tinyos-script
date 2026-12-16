@@ -31,7 +31,12 @@ Pinned TinyOS state: code `451fa4d`, acceptance `451fa4d`.
 - The image format is detected by the `RIR8` magic.  Do not add or check
   filename suffixes in the shell, compiler or VM.
 - `csc` needs a source file and an output path; `rvm` needs only the image.
-  Both can be extensionless.
+  Both can be extensionless.  `rvm image [args...]` is the direct-execution
+  form and prints only the program output (no summary); arguments after the
+  image go to the IR program (`argc()`/`argv(i)` or
+  `main(int argc, char **argv)`).  `rvm -r reps image` is the benchmark form
+  with the summary line.  A TinyOS exec handler can route RIR8 images to
+  `/bin/rvm <image> <args...>`.
 - `rcc` reads RIR8 and writes an ELF/LZ4TOS image.  The driver is
   `src/rcc/rcc.c` (pinned into TinyOS as `user/rcc/rcc.c`) and includes
   exactly one backend, selected by `-DRCC_ARCH_*`: `rv32.inc` for RV32,
