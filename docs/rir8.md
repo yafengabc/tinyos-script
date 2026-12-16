@@ -1,10 +1,9 @@
-# RIR8: 8-byte instruction records (pure RIR8 branch)
+# RIR8: 8-byte instruction records
 
-Status: experiment branch `rir8`.  This branch's `csc` emits 8-byte records by
-default, its `rvm` is an RIR8-only interpreter, and `rcc` reads the same RIR8
-images for native code; there is no compile-time compatibility switch.  The
-20-byte RIR2 toolchain lives on `main`, so switch branches to build/run that
-format.
+Status: `main` branch.  `csc` emits 8-byte records by default, `rvm` is an
+RIR8-only interpreter, and `rcc` reads the same RIR8 images for native code;
+there is no compile-time compatibility switch.  The previous 20-byte RIR2
+toolchain is preserved on branch `rir2`.
 
 ```text
 source.c --csc--> RIR8 image --rvm--> run
