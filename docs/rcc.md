@@ -66,7 +66,7 @@ it; a file without the hint is refused.  The exact kernel-side layout is in
 | 12 | `gp` | callee saved |
 | 13..15 | `t0..t2` | callee saved in this ABI |
 | scratch | `t3..t6`, `a0..a7` | |
-| args | `data_argbuf[]` | stored by `ARG`, loaded in the prologue |
+| args | `a0..a7` | first 8 call arguments; overflow/legacy uses `data_argbuf[]` |
 | return | `a0` | |
 | syscall | `a7` = number, `a0..a2` = args | `ecall` |
 
@@ -77,13 +77,18 @@ it; a file without the hint is refused.  The exact kernel-side layout is in
 | 0..6 | `r4..r10` | callee saved |
 | 7..15 | frame slots | `[sp, 4*(n-7)]` |
 | scratch | `r0..r3`, `r12` | |
-| args | `data_argbuf[]` | same convention as RV32 |
+| args | `r0..r3` | first 4 call arguments; overflow/legacy uses `data_argbuf[]` |
 | return | `r0` | |
 | syscall | `r0` = number, `r1..r3` = args | `svc #0` |
 
 Helpers (print, strings, float, bounds) save `r4-r11` and use only the scratch
 registers, so a call cannot clobber a live RIR value.  The frame also holds the
-register allocator's spill slots, starting after the nine RIR slots.
+register allocator's spill slots, starting after the nine RIR slots.  Calls with up to 8 arguments (RV32) or 4
+(Thumb) pass them in those argument registers; larger calls and `NATIVEC`
+native argument staging use `data_argbuf[]`.  `csc` emits each call's `R_ARG`
+records as one contiguous block immediately before the call, so no argument
+register has to survive another call; non-canonical images fall back to
+`data_argbuf[]` everywhere.
 
 ## Code generation
 
@@ -103,6 +108,12 @@ register allocator's spill slots, starting after the nine RIR slots.
   (±16 MiB); RV32 uses `JAL` for unconditional jumps and a direct `Bcc`
   when the target fits ±4 KiB, falling back to an inverted near branch over
   `JAL` otherwise.
+- **Prologue trimming.**  RV32 skips the `ra` save/load for functions whose IR
+  cannot call a helper or function, and omits the stack frame entirely when
+  there are also no callee-saved registers or spill slots to save.  `main`
+  skips the `data_rir_argc` load when its first IR instruction overwrites RIR0
+  without reading it.  This removes two memory operations from leaf functions
+  and three instructions from most entry points.
 - **Address materialisation.**  RV32 uses `auipc`+`addi`.  Thumb-2 has no
   cheap PC-relative 32-bit address, so `e_la` does `bl .+4` (LR := next
   instruction), clears the Thumb bit, and adds the link-time delta with
@@ -125,11 +136,13 @@ register allocator's spill slots, starting after the nine RIR slots.
   for divide.  `print(float)` prints up to four decimals with trailing zeros
   removed; `printf("%.Nf")` keeps exactly N digits.
 
-With `csc`'s unreachable-tail cleanup and RV32 near-branch relaxation,
-`benchloop` native text is 372 B (was 388 B) and `benchfib` is 488 B (was
-516 B); the hoisted loop condition executes one `bge` per iteration instead of
-`blt` + `j`.  A same-board ESP32-C3 A/B measured `benchloop` 458 -> 328 ms and
-`fib(24)` 48 -> 47 ms (host-built images, same board session).
+With `csc`'s unreachable-tail cleanup, RV32 near-branch relaxation, register
+argument passing and prologue trimming, `benchloop` native text is 360 B (was
+388 B) and `benchfib` is 444 B (was 516 B); the hoisted loop condition executes
+one `bge` per iteration instead of `blt` + `j`, and `fib` passes its argument
+in `a0` instead of `data_argbuf`.  A same-board ESP32-C3 A/B measured
+`benchloop` 458 -> 327 ms and `fib(24)` 49 -> 39 ms (host-built images, same
+board session).
 
 ## Limits
 
@@ -164,7 +177,7 @@ tables are kept narrow: pass-2 `label_seen`/`label_used` are bitsets (2 KiB
 each instead of 16 KiB bytes), `pc_label` and label references are signed
 16-bit indices, and function PC/order/argc tables are 16-bit; `label_off` stays
 32-bit because board text can reach 128 KiB.  On the board `rcc.o` is now about
-`.text 24.4 KiB`, `.data 12`, `.bss 110,812 B` (up from 67,800 B for the
+`.text 24.4 KiB`, `.data 12`, `.bss 110,820 B` (up from 67,800 B for the
 8192-IR/16384-label tables, still well below the old 102,612 B at 4096/8192;
 the roughly 127 KiB span rounds to a 128 KiB window) with `PC_MAX=8192`/
 `LABEL_MAX=16384`.

@@ -211,6 +211,51 @@ static int ir_c(int pc) { rir_fetch(pc); return rir_cv; }
 static int ir_d(int pc) { rir_fetch(pc); return rir_dv; }
 static int ir_op(int pc) { rir_fetch(pc); return rir_opv; }
 
+/* Register argument passing is an internal rcc calling convention.  It is
+ * enabled only when every R_ARG belongs to a contiguous ARG* group followed
+ * directly by CALL or NATIVEC, as csc emits; hand-written/non-canonical
+ * images keep the shared data_argbuf convention instead. */
+static int rcc_reg_args;
+static int rcc_main_argc;
+
+static int scan_reg_arg_groups(void)
+{
+    int pc;
+    for (pc = 0; pc < nir; pc++) {
+        int op = ir_op(pc), j;
+        if (op != R_ARG)
+            continue;
+        j = pc + 1;
+        while (j < nir && ir_op(j) == R_ARG)
+            j++;
+        if (j >= nir)
+            return 0;
+        op = ir_op(j);
+        if (op != R_CALL && op != R_NATIVEC)
+            return 0;
+    }
+    return 1;
+}
+
+/* True when the ARG group containing pc ends in a function CALL and all its
+ * argument indices fit the backend's argument registers. */
+static int arg_group_uses_regs(int pc, int nregs)
+{
+    int lo = pc, j;
+    if (!rcc_reg_args)
+        return 0;
+    while (lo > 0 && ir_op(lo - 1) == R_ARG)
+        lo--;
+    j = lo;
+    while (j < nir && ir_op(j) == R_ARG) {
+        int a = ir_a(j);
+        if (a < 0 || a >= nregs)
+            return 0;
+        j++;
+    }
+    return j < nir && ir_op(j) == R_CALL;
+}
+
 static void e32(uint32_t v)
 {
     uint8_t b[4];
@@ -272,6 +317,49 @@ static func_pc_t func_end[FUNC_MAX];
 static uint16_t func_order[FUNC_MAX];
 static uint16_t max_argc[FUNC_MAX];
 static int main_fid = -1;
+
+/* Opcodes whose native expansion may call a runtime helper or another
+ * function and therefore clobber the link register.  The list is
+ * conservative across backends (Thumb-1 divides call helpers, RV32 divides
+ * inline). */
+static int ir_clobbers_lr(int op)
+{
+    switch (op) {
+    case R_CALL:
+    case R_NATIVE: case R_NATIVER: case R_NATIVEC:
+    case R_PRINT: case R_PRINTV: case R_PRINTSTR:
+    case R_PRINTFIX: case R_PRINTFIXV: case R_PRINTFIXN:
+    case R_BOUNDS:
+    case R_LOADA: case R_STOREA: case R_STOREA_I:
+    case R_LOADB: case R_STOREB:
+    case R_STRLEN: case R_STRCMP: case R_STRCPY: case R_STRCAT:
+    case R_ATOI: case R_FMUL: case R_FDIV:
+    case R_DIV: case R_MOD:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int func_clobbers_lr(int fid)
+{
+    int pc;
+    for (pc = func_start[fid]; pc < func_end[fid]; pc++)
+        if (ir_clobbers_lr(ir_op(pc)))
+            return 1;
+    return 0;
+}
+
+static int func_has_spills(int fid)
+{
+    int pc;
+    for (pc = func_start[fid]; pc < func_end[fid]; pc++) {
+        int op = ir_op(pc);
+        if (op == R_LOADL || op == R_STOREL)
+            return 1;
+    }
+    return 0;
+}
 
 /* Which runtime helpers the image actually uses.  Emitting all of them costs
  * about 2.5 KiB of text that a small program never calls; the backend binds
@@ -509,9 +597,33 @@ static uint16_t func_used_mask(int fid)
     if (n > 16) n = 16;
     for (i = 0; i < n; i++)
         mask |= (uint16_t)(1u << i);
-    if (fid == main_fid)
+    if (fid == main_fid && rcc_main_argc)
         mask |= 1u;             /* prologue initializes RIR0 from argc */
     return mask;
+}
+
+/* The prologue loads data_rir_argc into RIR0 only for main.  If main's first
+ * instruction writes RIR0 without reading it, the entry value is dead. */
+static int main_entry_argc_live(void)
+{
+    int pc, op, vals[4], f[3], n, i, d;
+
+    if (main_fid < 0 || func_start[main_fid] >= func_end[main_fid])
+        return 1;
+    pc = func_start[main_fid];
+    op = ir_op(pc);
+    vals[0] = ir_a(pc);
+    vals[1] = ir_b(pc);
+    vals[2] = ir_c(pc);
+    vals[3] = ir_d(pc);
+    n = ir_used_fields(op, f);
+    for (i = 0; i < n; i++)
+        if (vals[f[i]] == 0)
+            return 1;
+    d = ir_dest_field(op);
+    if (d >= 0 && vals[d] == 0)
+        return 0;
+    return 1;
 }
 
 #if defined(__riscv) || defined(RCC_ARCH_RV32)
@@ -695,6 +807,8 @@ static void generate(void)
     data_statbuf = new_label();
     data_rir_argc = new_label();
     analyze();
+    rcc_reg_args = scan_reg_arg_groups();
+    rcc_main_argc = main_entry_argc_live();
     scan_needs();
     if (needs.argv) {
         if (dsize_img + RCC_ARG_AREA > (int)sizeof arena_buf)

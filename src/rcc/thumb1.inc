@@ -666,17 +666,22 @@ static void emit_prologue(int fid, int argc, int frame, uint16_t save)
     bind_label(func_label_for(fid));
     e_push_mask(save & 0x0f);
     e_sub_imm(ARM_SP, ARM_SP, frame);
-    if (fid == main_fid) {
+    if (fid == main_fid && rcc_main_argc) {
         e_la(ARM_SCRATCH0, data_rir_argc);
         e_ldr_imm(ARM_SCRATCH0, ARM_SCRATCH0, 0);
         st_vreg(0, ARM_SCRATCH0);
     }
     if (argc > 0) {
         int n = argc > 12 ? 12 : argc;
-        e_la(ARM_SCRATCH0, data_argbuf);
-        for (i = 0; i < n; i++) {
-            e_ldr_imm(ARM_SCRATCH1, ARM_SCRATCH0, 4 * i);
-            st_vreg(i, ARM_SCRATCH1);
+        if (rcc_reg_args && n <= 4) {
+            for (i = 0; i < n; i++)
+                st_vreg(i, i);          /* r0..r3 -> RIR 0..3 */
+        } else {
+            e_la(ARM_SCRATCH0, data_argbuf);
+            for (i = 0; i < n; i++) {
+                e_ldr_imm(ARM_SCRATCH1, ARM_SCRATCH0, 4 * i);
+                st_vreg(i, ARM_SCRATCH1);
+            }
         }
     }
 }
@@ -1015,9 +1020,13 @@ static void emit_insn(int fid, int pc)
         break;
     }
     case R_ARG:
-        e_la(0, data_argbuf);
-        ld_vreg(1, b);
-        e_str_imm(1, 0, a * 4);
+        if (arg_group_uses_regs(pc, 4)) {
+            ld_vreg(a, b);              /* r0..r3 */
+        } else {
+            e_la(0, data_argbuf);
+            ld_vreg(1, b);
+            e_str_imm(1, 0, a * 4);
+        }
         break;
     case R_CALL:
         e_bl(func_label_for(a));

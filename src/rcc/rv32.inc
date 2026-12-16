@@ -231,36 +231,46 @@ static int func_label_for(int fid)
 
 static label_ref_t func_epi[FUNC_MAX];
 
-static void emit_prologue(int fid, int frame, int argc, uint16_t save)
+static void emit_prologue(int fid, int frame, int argc, uint16_t save,
+                          int calls)
 {
     int i;
     bind_label(func_label_for(fid));
-    e_addi(X_SP, X_SP, -frame);
-    e_sw(X_RA, 0, X_SP);
+    if (frame)
+        e_addi(X_SP, X_SP, -frame);
+    if (calls)
+        e_sw(X_RA, 0, X_SP);
     for (i = 0; i <= 12; i++)
         if (save & (uint16_t)(1u << i))
             e_sw(rreg(i), 4 + 4 * i, X_SP);
-    if (fid == main_fid) {
+    if (fid == main_fid && rcc_main_argc) {
         e_la(X_T3, data_rir_argc);
         e_lw(rreg(0), 0, X_T3);
     }
     if (argc > 0) {
         int n = argc > 13 ? 13 : argc;
-        e_la(X_T3, data_argbuf);
-        for (i = 0; i < n; i++)
-            e_lw(rreg(i), 4 * i, X_T3);
+        if (rcc_reg_args && n <= 8) {
+            for (i = 0; i < n; i++)
+                e_mv(rreg(i), X_A0 + i);
+        } else {
+            e_la(X_T3, data_argbuf);
+            for (i = 0; i < n; i++)
+                e_lw(rreg(i), 4 * i, X_T3);
+        }
     }
 }
 
-static void emit_epilogue(int fid, int frame, uint16_t save)
+static void emit_epilogue(int fid, int frame, uint16_t save, int calls)
 {
     int i;
     bind_label(func_epi[fid]);
-    e_lw(X_RA, 0, X_SP);
+    if (calls)
+        e_lw(X_RA, 0, X_SP);
     for (i = 0; i <= 12; i++)
         if (save & (uint16_t)(1u << i))
             e_lw(rreg(i), 4 + 4 * i, X_SP);
-    e_addi(X_SP, X_SP, frame);
+    if (frame)
+        e_addi(X_SP, X_SP, frame);
     e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));      /* ret */
 }
 
@@ -657,8 +667,12 @@ static void emit_insn(int fid, int pc)
         e_call(L_par);
         break;
     case R_ARG:
-        e_la(X_T3, data_argbuf);
-        e_sw(rreg(b), a * 4, X_T3);
+        if (arg_group_uses_regs(pc, 8)) {
+            e_mv(X_A0 + a, rreg(b));
+        } else {
+            e_la(X_T3, data_argbuf);
+            e_sw(rreg(b), a * 4, X_T3);
+        }
         break;
     case R_CALL:
         e_call(func_label_for(a));
@@ -841,19 +855,20 @@ static void emit_insn(int fid, int pc)
 
 static void emit_function(int fid)
 {
-    int frame = frame_for(fid);
     uint16_t save = (uint16_t)(func_used_mask(fid) & 0x1fffu);
+    int calls = func_clobbers_lr(fid);
+    int frame = (save || calls || func_has_spills(fid)) ? frame_for(fid) : 0;
     int pc;
     int epi = new_label();
     func_epi[fid] = epi;
-    emit_prologue(fid, frame, max_argc[fid], save);
+    emit_prologue(fid, frame, max_argc[fid], save, calls);
     for (pc = func_start[fid]; pc < func_end[fid]; pc++) {
         int l = pc_label_for(pc);
         if (rcc_repass || label_off[l] < 0)
             bind_label(l);
         emit_insn(fid, pc);
     }
-    emit_epilogue(fid, frame, save);
+    emit_epilogue(fid, frame, save, calls);
 }
 
 /* ---- runtime helpers ------------------------------------------------ */
