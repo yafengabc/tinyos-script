@@ -19,14 +19,15 @@ enum {
     R_LOADB, R_STOREB, R_STRCPY, R_STRCAT,
     R_STRLEN, R_STRCMP, R_ATOI, R_PRINTSTR,
     R_NE, R_LE, R_GE, R_NATIVEC,
-    R_INC_JMP, R_ADD_INC_JMP, R_JGEI_RET, R_BAD, R_REFILL
+    R_INC_JMP, R_ADD_INC_JMP, R_JGEI_RET, R_JGE_TAIL, R_BAD, R_REFILL
 };
 
-/* Decoded-cache-only opcodes, never encoded in an image record: R_INC_JMP
- * and R_ADD_INC_JMP are fused loop tails, R_BAD marks an invalid image
- * opcode, and R_REFILL is the sentinel after the last instruction.  Keeping
- * them in the enum lets the hot switch cover every possible decoded opcode
- * without a per-instruction range check. */
+/* Decoded-cache-only opcodes, never encoded in an image record: R_INC_JMP,
+ * R_ADD_INC_JMP and R_JGE_TAIL are fused loop forms, R_JGEI_RET fuses a
+ * base-case return, R_BAD marks an invalid image opcode, and R_REFILL is the
+ * sentinel after the last instruction.  Keeping them in the enum lets the
+ * hot switch cover every possible decoded opcode without a per-instruction
+ * range check. */
 
 enum {
     NAT_GPIO_COUNT, NAT_GPIO_MODE, NAT_GPIO_WRITE, NAT_GPIO_READ,
@@ -413,94 +414,72 @@ static int map_chunk(int pc)
                 q->d = -1;
             }
         }
-        /* Fuse common loop tails.  Later records stay in place, so branches
-         * targeting an interior instruction still execute normally. */
-        for (int j = 0; j + 2 < cnt; j++) {
-            RIR *q = &dcache[slot][j];
-            RIR *inc = &dcache[slot][j + 1];
-            RIR *jmp = &dcache[slot][j + 2];
-            if (q->op == R_ADD && inc->op == R_INC &&
-                jmp->op == R_JMP) {
-                unsigned target = jmp->d >= 0 ? (unsigned)jmp->d : 0xffffu;
-                q->c = (int)(((unsigned)inc->a << 24) |
-                             ((unsigned)inc->d << 16) | target);
-                q->op = R_ADD_INC_JMP;
-            }
-        }
+        /* Fuse hot sequences in one pass.  Interior records stay in place,
+         * so branches targeting an interior instruction still execute it. */
         for (int j = 0; j + 1 < cnt; j++) {
             RIR *q = &dcache[slot][j];
-            if (q->op == R_INC && dcache[slot][j + 1].op == R_JMP) {
-                q->c = dcache[slot][j + 1].d;
-                q->op = R_INC_JMP;
-            }
-        }
-        /* Fold an ARG into the following CALL, marking the fused record with
-         * q.d >= 0; the original CALL record keeps q.d = -1 for branches that
-         * target it directly. */
-        for (int j = 0; j + 1 < cnt; j++) {
-            RIR *q = &dcache[slot][j];
-            if (q->op == R_ARG && dcache[slot][j + 1].op == R_CALL) {
-                RIR *c = &dcache[slot][j + 1];
-                q->d = ((q->a & 0xf) << 8) | (q->b & 0xf);
-                q->a = c->a;
-                q->b = c->b;
-                q->c = c->c;
-                q->op = R_CALL;
-            }
-        }
-        /* Fold a DEC immediately before a fused ARG+CALL (marker bit 30). */
-        for (int j = 0; j + 1 < cnt; j++) {
-            RIR *q = &dcache[slot][j];
-            if (q->op == R_DEC) {
-                RIR *c = &dcache[slot][j + 1];
-                if (c->op == R_CALL && c->d >= 0 &&
-                    ((unsigned)c->d & 0x40000000u) == 0) {
-                    q->d = (int)(0x40000000u |
-                                 (((unsigned)q->a & 0xf) << 16) |
-                                 (((unsigned)q->d & 0xf) << 12) |
-                                 (unsigned)c->d);
-                    q->a = c->a;
-                    q->b = c->b;
-                    q->c = c->c;
-                    q->op = R_CALL;
-                }
-            }
-        }
-        /* Fold a small-immediate SUBI before a fused ARG+CALL; SUBI fields
-         * move into q.c high bits and q.d carries marker bit 29. */
-        for (int j = 0; j + 1 < cnt; j++) {
-            RIR *q = &dcache[slot][j];
-            if (q->op == R_SUBI && q->b >= -32768 && q->b <= 32767) {
-                RIR *c = &dcache[slot][j + 1];
-                if (c->op == R_CALL && c->d >= 0 &&
-                    ((unsigned)c->d & 0x60000000u) == 0) {
-                    unsigned packed = (((unsigned)q->a & 0xf) << 24) |
-                                      (((unsigned)q->d & 0xf) << 28) |
-                                      (((unsigned)q->b & 0xffff) << 8) |
-                                      ((unsigned)c->c & 0xff);
-                    q->c = (int)packed;
-                    q->d = (int)((unsigned)c->d | 0x20000000u);
-                    q->a = c->a;
-                    q->b = c->b;
-                    q->op = R_CALL;
-                }
-            }
-        }
-        /* Fold ADD + RET (returning the ADD destination) and the common
-         * JGE_I + RET base-case pair into single decoded records. */
-        for (int j = 0; j + 1 < cnt; j++) {
-            RIR *q = &dcache[slot][j];
+            RIR *next = &dcache[slot][j + 1];
             if (q->op == R_ADD) {
-                RIR *ret = &dcache[slot][j + 1];
-                if (ret->op == R_RET && ret->a == q->d && ret->d == -1) {
+                if (j + 2 < cnt && next->op == R_INC &&
+                    dcache[slot][j + 2].op == R_JMP) {
+                    RIR *jmp = &dcache[slot][j + 2];
+                    unsigned target = jmp->d >= 0 ? (unsigned)jmp->d : 0xffffu;
+                    q->c = (int)(((unsigned)next->a << 24) |
+                                 ((unsigned)next->d << 16) | target);
+                    q->op = R_ADD_INC_JMP;
+                } else if (next->op == R_RET && next->a == q->d) {
                     q->c = q->d;
                     q->d = -2;
                     q->op = R_RET;
                 }
-            } else if (q->op == R_JGE_I) {
-                RIR *ret = &dcache[slot][j + 1];
-                if (ret->op == R_RET && ret->a == q->a && ret->d == -1)
-                    q->op = R_JGEI_RET;
+            } else if (q->op == R_INC && next->op == R_JMP) {
+                q->c = next->d;
+                q->op = R_INC_JMP;
+            } else if (q->op == R_ARG && next->op == R_CALL) {
+                q->d = ((q->a & 0xf) << 8) | (q->b & 0xf);
+                q->a = next->a;
+                q->b = next->b;
+                q->c = next->c;
+                q->op = R_CALL;
+            } else if (q->op == R_DEC && j + 2 < cnt &&
+                       next->op == R_ARG &&
+                       dcache[slot][j + 2].op == R_CALL) {
+                RIR *arg = next;
+                RIR *c = &dcache[slot][j + 2];
+                q->d = (int)(0x40000000u |
+                             (((unsigned)q->a & 0xf) << 16) |
+                             (((unsigned)q->d & 0xf) << 12) |
+                             (((unsigned)arg->a & 0xf) << 8) |
+                             ((unsigned)arg->b & 0xf));
+                q->a = c->a;
+                q->b = c->b;
+                q->c = c->c;
+                q->op = R_CALL;
+            } else if (q->op == R_SUBI && q->b >= -32768 &&
+                       q->b <= 32767 && j + 2 < cnt &&
+                       next->op == R_ARG &&
+                       dcache[slot][j + 2].op == R_CALL) {
+                RIR *arg = next;
+                RIR *c = &dcache[slot][j + 2];
+                unsigned packed = (((unsigned)q->a & 0xf) << 24) |
+                                  (((unsigned)q->d & 0xf) << 28) |
+                                  (((unsigned)q->b & 0xffff) << 8) |
+                                  ((unsigned)c->c & 0xff);
+                q->c = (int)packed;
+                q->d = (int)(0x20000000u |
+                             (((unsigned)arg->a & 0xf) << 8) |
+                             ((unsigned)arg->b & 0xf));
+                q->a = c->a;
+                q->b = c->b;
+                q->op = R_CALL;
+            } else if (q->op == R_JGE_I && next->op == R_RET &&
+                       next->a == q->a) {
+                q->op = R_JGEI_RET;
+            } else if (q->op == R_JGE && j + 3 < cnt &&
+                       next->op == R_ADD &&
+                       dcache[slot][j + 2].op == R_INC &&
+                       dcache[slot][j + 3].op == R_JMP) {
+                q->op = R_JGE_TAIL;
             }
         }
         /* Sequential execution runs off the end of the decoded chunk into
@@ -1141,6 +1120,22 @@ int main(int argc, char **argv)
                 if (r[q.a] >= q.b) JUMP_DECODED(q.d, q.c);
                 ret = r[q.a];
                 goto do_ret;
+            case R_JGE_TAIL:
+                if (r[q.a] >= r[q.b]) JUMP_DECODED(q.d, q.c);
+                {
+                    RIR *n = ip;
+                    unsigned packed = (unsigned)n->c;
+                    r[n->d] = r[n->a] + r[n->b];
+                    r[(packed >> 16) & 0xffu] =
+                        r[(packed >> 24) & 0xffu] + 1;
+                    if ((packed & 0xffffu) != 0xffffu) {
+                        ip = (RIR *)((char *)chunk + (packed & 0xffffu));
+                        continue;
+                    }
+                    pc = chunk_lo + ip[2].a + 3 +
+                         (int)(((uintptr_t)ip - (uintptr_t)chunk) / sizeof(RIR));
+                    goto retarget;
+                }
             case R_BAD:
                 puts("rvm: bad op\n"); return 1;
             case R_REFILL:

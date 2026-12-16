@@ -38,19 +38,20 @@ python tools/test.py              # 49 golden cases through RIR8 + rvm/rcc
    the refill sentinel after the last instruction.  The hot loop keeps only
    `ip`; `map_chunk()` precomputes each in-chunk branch target's byte offset
    in a branch field, and branches that leave the chunk share a slow path
-   that reconstructs `pc`.  Decode-time chunk passes also fuse common
-   sequences (`INC+JMP`, `ADD+INC+JMP`, `ARG/CALL` and small `DEC`/`SUBI`
-   prefixes into `CALL`, `ADD+RET`, and `JGE_I+RET` base cases) while leaving
-   the original records in place so branches targeting an interior
-   instruction still work.  Same-chunk returns pack the caller chunk base,
-   byte offset and destination register into `frame_ret` and resume without a
-   division; cross-chunk returns fall back to `retarget`.  CALL/RET no longer
-   maintain a spill pointer per call; regs and spills live in separate frame
-   subarrays so `CALL/RET` index registers with one shift and `LOADL/STOREL`
-   index spills with another.  The C3 ELF span is 32,188 bytes, rounded by
-   the 4 KiB grain to a **32 KiB** task window; the earlier 16-byte decoded
-   `RIR` build fit in 28 KiB, while the 20-byte fields trade that extra window
-   for cheaper decode/dispatch work.
+   that reconstructs `pc`.  A decode-time fusion pass also folds common
+   sequences (`JGE` + `ADD+INC+JMP` loop tail, `INC+JMP`, `ADD+INC+JMP`,
+   `ARG/CALL` and small `DEC`/`SUBI` prefixes into `CALL`, `ADD+RET`, and
+   `JGE_I+RET` base cases) while leaving the original records in place so
+   branches targeting an interior instruction still work.  Same-chunk
+   returns pack the caller chunk base, byte offset and destination register
+   into `frame_ret` and resume without a division; cross-chunk returns fall
+   back to `retarget`.  CALL/RET no longer maintain a spill pointer per call;
+   regs and spills live in separate frame subarrays so `CALL/RET` index
+   registers with one shift and `LOADL/STOREL` index spills with another.
+   The C3 ELF span is 32,316 bytes, rounded by the 4 KiB grain to a **32 KiB**
+   task window; the earlier 16-byte decoded `RIR` build fit in 28 KiB, while
+   the 20-byte fields trade that extra window for cheaper decode/dispatch
+   work.
 4. **32-byte aligned header**: header is padded to 32 bytes so the 8-byte
    record stream and page reads (`32 + base*8`) are 8/32-byte aligned for
    flash/DMA-friendly I/O.
@@ -141,7 +142,7 @@ faults read 8B records instead of 20B:
 | `bloop3` x20 | 155 ms | 145 ms |
 | `hugeir` x5 | ~0 ms | ~0 ms |
 
-Host object size of the pure RIR8 `rvm` (`gcc -O2 -fwrapv`): `.text 9,856`,
+Host object size of the pure RIR8 `rvm` (`gcc -O2 -fwrapv`): `.text 10,096`,
 `.data 16`, `.bss 22,528` (the BSS includes the 5,160-byte decoded windows
 and the raised global/frame tables; the host page cache is on the stack).
 
@@ -151,14 +152,14 @@ estimate):
 
 | | main RIR2 `rvm` | RIR8 `rvm` |
 |---|---:|---:|
-| `.text` | — | 8,336 B |
+| `.text` | — | 8,342 B |
 | `.data` | — | 4 B |
 | board `.bss` | ~19.8 KB | **22,124 B (~21.6 KiB)** |
 | stack | 8 KiB | 8 KiB |
 | BSS + stack / instance | ~28 KB | **~29.6 KiB** |
 | task data window | ~28 KiB | **32 KiB** |
 
-The C3 ELF image span is 32,188 bytes, rounded by the 4 KiB grain to a
+The C3 ELF image span is 32,316 bytes, rounded by the 4 KiB grain to a
 **32 KiB** task window; the stack is a separate 8 KiB region.  `rvm.su` puts
 the `main` frame at 4,240 bytes (the stack page cache is the bulk of it), well
 inside the declared 8 KiB stack.
@@ -184,8 +185,8 @@ per-rep in parentheses.
 
 | case | `335cb8e` dispatch cleanup | current |
 |---|---:|---:|
-| recursive `fib(24)` | 306 ms | 206 ms (~33% faster) |
-| 10,000,000-iteration `benchloop` | 9529 ms | 5761 ms (~40% faster) |
+| recursive `fib(24)` | 306 ms | 208 ms (~32% faster) |
+| 10,000,000-iteration `benchloop` | 9529 ms | 4714 ms (~50% faster) |
 
 The current `fib(24)` and `benchloop` runs both report
 `page_miss=1 chunk_miss=1`.  A same-board re-measure of `335cb8e` gave
@@ -193,11 +194,12 @@ The current `fib(24)` and `benchloop` runs both report
 `pc++` and opcode-range branch, precomputes in-chunk branch offsets, folds
 hot loop/call/return sequences into single decoded records, and resumes
 same-chunk returns from packed chunk-offset return addresses.  The recursive
-base-case `JGE_I+RET` pair is also fused, CALL/RET no longer maintain a
-spill pointer unless `LOADL/STOREL` actually appears, and the frame arrays
-split regs/spills so frame indexing is a single shift.  The board also
-matched host output on `fib24`, `bloop3` (577 ms), `bigir` (10 ms,
-`page_miss=12 chunk_miss=27`) and `hugeir` (15 ms, `page_miss=17
+base-case `JGE_I+RET` pair is also fused, the hot `JGE + ADD+INC+JMP` loop
+tail runs as one decoded instruction, CALL/RET no longer maintain a spill
+pointer unless `LOADL/STOREL` actually appears, and the frame arrays split
+regs/spills so frame indexing is a single shift.  The board also matched host
+output on `fib24` (208 ms), `bloop3` (473 ms), `bigir` (9 ms,
+`page_miss=12 chunk_miss=27`) and `hugeir` (14 ms, `page_miss=17
 chunk_miss=35`), covering cross-chunk branches, calls and refills.  The
 decoded-chunk cache still keeps large multi-page cases about 4x faster than
 mainline RIR2, and the 20-byte decoded `RIR` layout is why the window is now
@@ -219,7 +221,7 @@ TinyOS links it with no libgcc helpers.
 | Call frames (main + nested calls) | 32 | **44** |
 
 After the decode/fusion dispatch cleanup the board C3 `rvm.o` has
-`22,124` bytes of `.bss` and a 32,188-byte ELF span (rounding to the 32 KiB
+`22,124` bytes of `.bss` and a 32,316-byte ELF span (rounding to the 32 KiB
 window), versus `21,104` bytes of `.bss` and a 28,608-byte span (28 KiB
 window) in the earlier 16-byte decoded-`RIR` build.  `deep40` still passes
 with 41 nested call frames, and on-board `csc` compiled and `rvm` ran the new
