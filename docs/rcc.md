@@ -113,8 +113,10 @@ register has to survive another call; non-canonical images fall back to
   cannot call a helper or function, and omits the stack frame entirely when
   there are also no callee-saved registers or spill slots to save.  `main`
   skips the `data_rir_argc` load when its first IR instruction overwrites RIR0
-  without reading it.  This removes two memory operations from leaf functions
-  and three instructions from most entry points.
+  without reading it.  Functions with exactly two `R_RET` instructions inline
+  the epilogue at the early return instead of branching to the shared one.
+  This removes two memory operations from leaf functions, three instructions
+  from most entry points, and a taken jump from common early returns.
 - **RV32 fused call/return sequences.**  A single-argument call whose argument
   producer is a simple register op writes directly into the argument register
   when the temporary is dead after the `CALL`, so the `ARG` copy disappears.  A
@@ -145,25 +147,29 @@ register has to survive another call; non-canonical images fall back to
   entries, while Thumb pushes/pops a subset (using the 16-bit form when only
   `r4..r7` are live).  This cuts `bigir`/`hugeir` native text by about 26–40%.
 - **Global addressing and bounds checks.**  RV32 reserves `tp` as the fixed
-  `data_g` base instead of materialising it at every access; small global and
-  field byte offsets fold directly into `lw`/`sw` immediates.  For canonical
+  `data_g` base instead of materialising it at every access, and reaches the
+  arena, argument buffer, stat buffer and argc slot via fixed `tp`-relative
+  offsets when they fit one `addi`; small global/field byte offsets fold
+  directly into `lw`/`sw` immediates.  For canonical
   `for (i = 0; i < len; i = i + 1)` loops after bound hoisting (no external
   entry, no rewrite of `i`/bound), matching `LOADA`/`STOREA` accesses omit the
-  per-access unsigned bounds check.
+  per-access unsigned bounds check.  Simple loops with matching array accesses
+  also keep `tp + i*4` in scratch `t4`, turning each access into a direct
+  `lw`/`sw offset(t4)` instead of recomputing the index address.
 - **Float.**  Q16.16 only: `smull` for multiply, a 16-step shift/subtract loop
   for divide.  `print(float)` prints up to four decimals with trailing zeros
   removed; `printf("%.Nf")` keeps exactly N digits.
 
 With `csc`'s unreachable-tail cleanup, RV32 near-branch relaxation, register
 argument passing, prologue trimming and fused call/return producers,
-`benchloop` native text is 364 B (was 388 B) and `benchfib` is 412 B (was
+`benchloop` native text is 360 B (was 388 B) and `benchfib` is 424 B (was
 516 B); the hoisted loop condition executes one `bge` per iteration instead of
 `blt` + `j`, `fib` passes its argument in `a0` instead of `data_argbuf`, and
 its recursive tail produces the result directly in `a0`.  A same-board
-ESP32-C3 A/B measured `benchloop` 458 -> 327 ms and `fib(24)` 49 -> 29 ms
+ESP32-C3 A/B measured `benchloop` 458 -> 327 ms and `fib(24)` 49 -> 28 ms
 (host-built images, same board session).  On TinyOS `bench/bench.c` on the
-same C3 the four kernels now measure `fib` 29, `loop` 15-16, `array` 40-41
-and `div` 48-49 ms.
+same C3 the four kernels now measure `fib` 27-28, `loop` 15-16, `array` 37
+and `div` 48 ms.
 
 ## Limits
 
