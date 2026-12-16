@@ -47,6 +47,11 @@ that literal in a temporary register emitted before the loop; the loop header
 then uses `R_Jxx` register compare instead of rematerializing the immediate
 (including wide constants) every iteration.
 
+Call arguments are evaluated into temporaries first, then emitted as one
+contiguous `R_ARG` block before `R_CALL`.  This keeps nested calls in arguments
+from overwriting earlier argument slots and lets `rcc` forward short argument
+lists in registers without changing RIR8 semantics.
+
 ## Limits
 
 | Limit | Host build | Board build (`__riscv` / `__arm__`) |

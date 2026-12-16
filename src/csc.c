@@ -1916,10 +1916,13 @@ static void copy_struct_words(int dstbase, int srcbase, int nw)
 static void emit_struct_call(int fid, Node *args, int dstbase)
 {
     int argc = 0;
+    int av[16];
 
     for (Node *p = args; p; p = p->next) {
         int v, pt;
         if (argc >= sigs[fid].nparams)
+            die_node(p, "too many arguments");
+        if (argc >= 16)
             die_node(p, "too many arguments");
         pt = sigs[fid].ptype[argc];
         if (pt > 0) {
@@ -1933,11 +1936,15 @@ static void emit_struct_call(int fid, Node *args, int dstbase)
                 v = coerce_to(v, last_type, pt < 0 ? 1 : 0);
             }
         }
-        emit(R_ARG, argc++, v, 0, 0);
+        av[argc++] = v;
     }
     if (argc != sigs[fid].nparams)
         die_node(args, "wrong argument count");
-    emit(R_ARG, argc++, dstbase, 0, 0);
+    if (argc >= 16)
+        die_node(args, "too many arguments");
+    av[argc++] = dstbase;
+    for (int i = 0; i < argc; i++)
+        emit(R_ARG, i, av[i], 0, 0);
     emit(R_CALL, fid, new_temp(), argc, 0);
 }
 
@@ -2375,25 +2382,31 @@ static int gen_expr_into(Node *n, int dst)
         if (fid < 0) die_node(n, "unknown function");
         if (sigs[fid].rtype_struct > 0)
             die_node(n, "struct-returning call needs an assignment target");
-        for (Node *p = n->args; p; p = p->next) {
-            int v, to, pt;
-            if (argc >= sigs[fid].nparams) die_node(n, "too many arguments");
-            pt = sigs[fid].ptype[argc];
-            if (pt > 0) {
-                v = gen_struct_ref(p);
-            } else {
-                v = gen_value(p);
-                if (pt == -2) {
-                    if (last_type != 2)
-                        die_node(p, "string argument expected");
+        {
+            int av[16];
+            for (Node *p = n->args; p; p = p->next) {
+                int v, to, pt;
+                if (argc >= sigs[fid].nparams) die_node(n, "too many arguments");
+                if (argc >= 16) die_node(n, "too many arguments");
+                pt = sigs[fid].ptype[argc];
+                if (pt > 0) {
+                    v = gen_struct_ref(p);
                 } else {
-                    to = pt < 0 ? 1 : 0;
-                    if (to >= 0) v = coerce_to(v, last_type, to);
+                    v = gen_value(p);
+                    if (pt == -2) {
+                        if (last_type != 2)
+                            die_node(p, "string argument expected");
+                    } else {
+                        to = pt < 0 ? 1 : 0;
+                        if (to >= 0) v = coerce_to(v, last_type, to);
+                    }
                 }
+                av[argc++] = v;
             }
-            emit(R_ARG, argc++, v, 0, 0);
+            if (argc != sigs[fid].nparams) die_node(n, "wrong argument count");
+            for (int i = 0; i < argc; i++)
+                emit(R_ARG, i, av[i], 0, 0);
         }
-        if (argc != sigs[fid].nparams) die_node(n, "wrong argument count");
         emit(R_CALL, fid, dst, argc, 0);
         last_type = sigs[fid].rtype;
         return dst;
