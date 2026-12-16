@@ -133,9 +133,12 @@ register has to survive another call; non-canonical images fall back to
   words of the data segment land in the read-only code region.
 - **Division.**  RV32 uses `div/divu/rem/remu`; Thumb-2 uses `sdiv`+`mls`.
 - **RV32 instruction selection.**  Small `R_ADDI`/`R_SUBI` immediates become
-  one `addi` instead of `li t3 + add/sub`; `R_DIV`/`R_MOD` skip their
-  divide-by-zero guard when the divisor came from a preceding non-zero
-  `R_CONST` in the same basic block; internal calls use a single `jal` (the
+  one `addi` instead of `li t3 + add/sub`; `R_ADDI`/`R_SUBI` 0 become moves,
+  `R_MULI` by 0/1/-1/power-of-two becomes one instruction, and immediate
+  branches against 0 compare with `x0` directly.  `R_DIV`/`R_MOD` skip their
+  divide-by-zero guard when the divisor is a preceding non-zero `R_CONST` or a
+  non-zero constant hoisted into an enclosing loop preheader and never rewritten
+  in the loop; internal calls use a single `jal` (the
   image fits the ±1 MiB range) instead of `auipc+jalr`; and a final `R_RET`
   falls through into the epilogue.  All backends also save only the callee-saved
   registers a function actually uses: RV32 drops unused `sw`/`lw` prologue
@@ -159,8 +162,8 @@ argument passing, prologue trimming and fused call/return producers,
 its recursive tail produces the result directly in `a0`.  A same-board
 ESP32-C3 A/B measured `benchloop` 458 -> 327 ms and `fib(24)` 49 -> 29 ms
 (host-built images, same board session).  On TinyOS `bench/bench.c` on the
-same C3 the four kernels now measure `fib` 29, `loop` 19-20, `array` 42 and
-`div` 49-50 ms.
+same C3 the four kernels now measure `fib` 29, `loop` 15-16, `array` 40-41
+and `div` 48-49 ms.
 
 ## Limits
 

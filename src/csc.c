@@ -3274,6 +3274,187 @@ static void compact(void)
     nir = out;
 }
 
+/* Loop-invariant code motion for constant temporaries and immediate operands.
+ * Runs before compact(); the original constant becomes a NOP so branch target
+ * indices are remapped by compact() afterwards. */
+static int branch_target_field(int op)
+{
+    if (op == R_JMP) return 0;
+    if (op == R_JZ) return 1;
+    if (branch_is_fused(op)) return 2;
+    return -1;
+}
+
+static int insert_ir_before(int pos, RIR q)
+{
+    if (nir >= IR_MAX)
+        return 0;
+    for (int j = nir; j > pos; j--)
+        ir[j] = ir[j - 1];
+    nir++;
+    ir[pos] = q;
+    for (int j = 0; j < nir; j++) {
+        int tf = branch_target_field(ir[j].op), t;
+        if (tf < 0)
+            continue;
+        t = rir_get(&ir[j], tf);
+        if (t >= pos)
+            rir_put(&ir[j], tf, t + 1);
+    }
+    return 1;
+}
+
+static int loop_has_outside_entry(int start, int back)
+{
+    for (int j = 0; j < nir; j++) {
+        int tf = branch_target_field(ir[j].op), t;
+        if (tf < 0)
+            continue;
+        t = rir_get(&ir[j], tf);
+        if ((j < start || j > back) && t >= start && t <= back)
+            return 1;
+    }
+    return 0;
+}
+
+static int loop_writes_reg(int start, int back, int v)
+{
+    for (int j = start; j <= back; j++) {
+        int df = rir_dest_field(&ir[j]);
+        if (df >= 0 && rir_get(&ir[j], df) == v)
+            return 1;
+    }
+    return 0;
+}
+
+static int find_preheader_const(int start, int back, int val, int *reg_out)
+{
+    for (int j = start - 1; j >= 0 && ir[j].op == R_CONST; j--) {
+        if (ir[j].a == val && !loop_writes_reg(start, back, ir[j].d)) {
+            *reg_out = ir[j].d;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void hoist_loop_consts(void)
+{
+    int maxv = -1, nextv, changed = 1;
+
+    for (int i = 0; i < nir; i++) {
+        int f[3], n = rir_uses(&ir[i], f), df;
+        for (int k = 0; k < n; k++) {
+            int v = rir_get(&ir[i], f[k]);
+            if (v > maxv && v < VREG_MAX)
+                maxv = v;
+        }
+        df = rir_dest_field(&ir[i]);
+        if (df >= 0) {
+            int v = rir_get(&ir[i], df);
+            if (v > maxv && v < VREG_MAX)
+                maxv = v;
+        }
+    }
+    nextv = maxv + 1;
+
+    while (changed) {
+        changed = 0;
+        for (int pc = 0; pc < nir; pc++) {
+            int op = ir[pc].op;
+            int start = -1, back = -1, best = 0x7fffffff;
+            int val = -1, field = -1, newop = -1;
+
+            if (op == R_CONST) {
+                /* handled below */
+            } else {
+                switch (op) {
+                case R_ADDI:
+                    if (ir[pc].b >= -2048 && ir[pc].b <= 2047)
+                        continue;
+                    val = ir[pc].b; field = 1; newop = R_ADD; break;
+                case R_SUBI:
+                    if (ir[pc].b >= -2047 && ir[pc].b <= 2048)
+                        continue;
+                    val = ir[pc].b; field = 1; newop = R_SUB; break;
+                case R_MULI:
+                    val = ir[pc].b; field = 1; newop = R_MUL; break;
+                case R_JLT_I: val = ir[pc].b; field = 1; newop = R_JLT; break;
+                case R_JGE_I: val = ir[pc].b; field = 1; newop = R_JGE; break;
+                case R_JGT_I: val = ir[pc].b; field = 1; newop = R_JGT; break;
+                case R_JLE_I: val = ir[pc].b; field = 1; newop = R_JLE; break;
+                case R_JEQ_I: val = ir[pc].b; field = 1; newop = R_JEQ; break;
+                case R_JNE_I: val = ir[pc].b; field = 1; newop = R_JNE; break;
+                case R_STOREA_I:
+                    if (ir[pc].c == 0)
+                        continue;
+                    val = ir[pc].c; field = 2; newop = R_STOREA; break;
+                default:
+                    continue;
+                }
+            }
+            for (int j = 0; j < nir; j++) {
+                int t;
+                if (ir[j].op != R_JMP)
+                    continue;
+                t = ir[j].a;
+                if (t < 0 || t > j || t > pc || pc > j)
+                    continue;
+                if (j - t < best) {
+                    best = j - t;
+                    start = t;
+                    back = j;
+                }
+            }
+            if (start < 0 || loop_has_outside_entry(start, back))
+                continue;
+
+            if (op == R_CONST) {
+                int df = rir_dest_field(&ir[pc]), v, defs = 0, bad_use = 0;
+                if (df < 0)
+                    continue;
+                v = rir_get(&ir[pc], df);
+                if (v < 0 || v >= VREG_MAX)
+                    continue;
+                for (int j = start; j <= back && !bad_use; j++) {
+                    int f[3], n = rir_uses(&ir[j], f), dfj;
+                    for (int k = 0; k < n; k++) {
+                        if (rir_get(&ir[j], f[k]) == v && j < pc) {
+                            bad_use = 1;
+                            break;
+                        }
+                    }
+                    dfj = rir_dest_field(&ir[j]);
+                    if (dfj >= 0 && rir_get(&ir[j], dfj) == v)
+                        defs++;
+                }
+                if (bad_use || defs != 1)
+                    continue;
+                if (!insert_ir_before(start, ir[pc]))
+                    continue;
+                ir[pc + 1].op = R_NOP;
+                changed = 1;
+                break;
+            }
+            {
+                int temp = -1;
+                if (!find_preheader_const(start, back, val, &temp)) {
+                    if (nextv >= VREG_MAX)
+                        continue;
+                    temp = nextv++;
+                    if (!insert_ir_before(start, (RIR){ R_CONST, val, 0, 0, temp }))
+                        continue;
+                    pc++;
+                }
+                ir[pc].op = newop;
+                rir_put(&ir[pc], field, temp);
+                changed = 1;
+                break;
+            }
+        }
+    }
+}
+
 static void allocate_func(int fi, int lo, int hi)
 {
     int16_t first[VREG_MAX], last[VREG_MAX], defcnt[VREG_MAX];
@@ -3675,6 +3856,7 @@ static void parse_function(int pass, int rtype, int rstruct, const char *name, i
     trim_unreachable();
     peephole();
     dce();
+    hoist_loop_consts();
     compact();
     regalloc_one(*fi);
     if (out_nir > 0xffff)

@@ -499,6 +499,55 @@ static int pc_has_branch_target(int fid, int pc)
     return 0;
 }
 
+/* A loop-hoisted constant divisor: find an enclosing natural loop whose
+ * preheader loads reg from a non-zero R_CONST and whose body never rewrites
+ * reg.  No branch may enter the loop past the constant preheader. */
+static int rv32_loop_const_nonzero(int fid, int pc, int reg)
+{
+    int back, j;
+
+    for (back = func_start[fid]; back < func_end[fid]; back++) {
+        int h, written = 0, bad = 0;
+        if (ir_op(back) != R_JMP)
+            continue;
+        h = ir_a(back);
+        if (h < func_start[fid] || h > pc || pc > back)
+            continue;
+        for (j = h; j <= back; j++) {
+            int op = ir_op(j), df;
+            int vals[4];
+            vals[0] = ir_a(j); vals[1] = ir_b(j);
+            vals[2] = ir_c(j); vals[3] = ir_d(j);
+            df = ir_dest_field(op);
+            if (df >= 0 && vals[df] == reg) {
+                written = 1;
+                break;
+            }
+        }
+        if (written)
+            continue;
+        for (j = h - 1; j >= func_start[fid] && ir_op(j) == R_CONST; j--) {
+            if (ir_d(j) != reg)
+                continue;
+            if (ir_a(j) == 0)
+                continue;
+            for (int k = func_start[fid]; k < func_end[fid]; k++) {
+                int op = ir_op(k), target = -1;
+                if (op == R_JMP) target = ir_a(k);
+                else if (op == R_JZ) target = ir_b(k);
+                else if (op >= R_JLT && op <= R_JNE_I) target = ir_c(k);
+                if ((k < h || k > back) && target > j && target <= back) {
+                    bad = 1;
+                    break;
+                }
+            }
+            if (!bad)
+                return 1;
+        }
+    }
+    return 0;
+}
+
 /* If the divisor was loaded by the immediately preceding R_CONST into the
  * same RIR register, it is a compile-time non-zero value unless some branch
  * can enter directly at this pc.  Skip the divide-by-zero guard in that case
@@ -509,9 +558,9 @@ static int divisor_known_nonzero(int fid, int pc, int divisor)
     if (pc <= func_start[fid])
         return 0;
     prev = pc - 1;
-    if (ir_op(prev) != R_CONST || ir_d(prev) != divisor || ir_a(prev) == 0)
-        return 0;
-    return !pc_has_branch_target(fid, pc);
+    if (ir_op(prev) == R_CONST && ir_d(prev) == divisor && ir_a(prev) != 0)
+        return !pc_has_branch_target(fid, pc);
+    return rv32_loop_const_nonzero(fid, pc, divisor);
 }
 
 /* A plain `for (i = 0; i < len; i = i + 1)` loop proves every array access
@@ -580,6 +629,8 @@ static int rv32_index_bounded(int fid, int pc, int idx, int lim)
     }
     return 0;
 }
+
+static int rv32_mul_const(int rd, int rs, int c);
 
 static void emit_insn(int fid, int pc)
 {
@@ -773,22 +824,28 @@ static void emit_insn(int fid, int pc)
     case R_INC: e_addi(rreg(d), rreg(a), 1); break;
     case R_DEC: e_addi(rreg(d), rreg(a), -1); break;
     case R_ADDI:
-        if (b >= -2048 && b <= 2047)
+        if (b == 0) {
+            e_mv(rreg(d), rreg(a));
+        } else if (b >= -2048 && b <= 2047) {
             e_addi(rreg(d), rreg(a), b);
-        else {
+        } else {
             e_li(X_T3, b);
             e_add(rreg(d), rreg(a), X_T3);
         }
         break;
     case R_SUBI:
-        if (b >= -2047 && b <= 2048)
+        if (b == 0) {
+            e_mv(rreg(d), rreg(a));
+        } else if (b >= -2047 && b <= 2048) {
             e_addi(rreg(d), rreg(a), -b);
-        else {
+        } else {
             e_li(X_T3, b);
             e_sub(rreg(d), rreg(a), X_T3);
         }
         break;
     case R_MULI:
+        if (rv32_mul_const(rreg(d), rreg(a), b))
+            break;
         e_li(X_T3, b);
         e_mul(rreg(d), rreg(a), X_T3);
         break;
@@ -799,28 +856,52 @@ static void emit_insn(int fid, int pc)
     case R_JEQ: cond_jump(1, rreg(a), rreg(b), pc_label_for(c)); break;
     case R_JNE: cond_jump(0, rreg(a), rreg(b), pc_label_for(c)); break;
     case R_JLT_I:
-        e_li(X_T3, b);
-        cond_jump(5, rreg(a), X_T3, pc_label_for(c));
+        if (b == 0)
+            cond_jump(5, rreg(a), X_ZERO, pc_label_for(c));
+        else {
+            e_li(X_T3, b);
+            cond_jump(5, rreg(a), X_T3, pc_label_for(c));
+        }
         break;
     case R_JGE_I:
-        e_li(X_T3, b);
-        cond_jump(4, rreg(a), X_T3, pc_label_for(c));
+        if (b == 0)
+            cond_jump(4, rreg(a), X_ZERO, pc_label_for(c));
+        else {
+            e_li(X_T3, b);
+            cond_jump(4, rreg(a), X_T3, pc_label_for(c));
+        }
         break;
     case R_JGT_I:
-        e_li(X_T3, b);
-        cond_jump(5, X_T3, rreg(a), pc_label_for(c));
+        if (b == 0)
+            cond_jump(5, X_ZERO, rreg(a), pc_label_for(c));
+        else {
+            e_li(X_T3, b);
+            cond_jump(5, X_T3, rreg(a), pc_label_for(c));
+        }
         break;
     case R_JLE_I:
-        e_li(X_T3, b);
-        cond_jump(4, X_T3, rreg(a), pc_label_for(c));
+        if (b == 0)
+            cond_jump(4, X_ZERO, rreg(a), pc_label_for(c));
+        else {
+            e_li(X_T3, b);
+            cond_jump(4, X_T3, rreg(a), pc_label_for(c));
+        }
         break;
     case R_JEQ_I:
-        e_li(X_T3, b);
-        cond_jump(1, rreg(a), X_T3, pc_label_for(c));
+        if (b == 0)
+            cond_jump(1, rreg(a), X_ZERO, pc_label_for(c));
+        else {
+            e_li(X_T3, b);
+            cond_jump(1, rreg(a), X_T3, pc_label_for(c));
+        }
         break;
     case R_JNE_I:
-        e_li(X_T3, b);
-        cond_jump(0, rreg(a), X_T3, pc_label_for(c));
+        if (b == 0)
+            cond_jump(0, rreg(a), X_ZERO, pc_label_for(c));
+        else {
+            e_li(X_T3, b);
+            cond_jump(0, rreg(a), X_T3, pc_label_for(c));
+        }
         break;
     case R_NOP: e_nop(); break;
     case R_LOADD: {
@@ -963,6 +1044,22 @@ static int rv32_fused_op_ok(int op)
     }
 }
 
+static int rv32_mul_const(int rd, int rs, int c)
+{
+    unsigned u = (unsigned)c;
+    if (c == 0) { e_li(rd, 0); return 1; }
+    if (c == 1) { e_mv(rd, rs); return 1; }
+    if (c == -1) { e_sub(rd, X_ZERO, rs); return 1; }
+    if (u != 0 && (u & (u - 1)) == 0) {
+        int sh = 0;
+        while ((1u << sh) < u)
+            sh++;
+        e_slli(rd, rs, sh);
+        return 1;
+    }
+    return 0;
+}
+
 static int rv32_fused_reg(int v, int sub_v, int sub_reg)
 {
     return v == sub_v ? sub_reg : rreg(v);
@@ -1024,7 +1121,9 @@ static int rv32_fused_arg_insn(int pc, int argreg, int sub_v, int sub_reg)
     case R_INC: e_addi(argreg, rv32_fused_reg(a, sub_v, sub_reg), 1); break;
     case R_DEC: e_addi(argreg, rv32_fused_reg(a, sub_v, sub_reg), -1); break;
     case R_ADDI:
-        if (b >= -2048 && b <= 2047) {
+        if (b == 0) {
+            e_mv(argreg, rv32_fused_reg(a, sub_v, sub_reg));
+        } else if (b >= -2048 && b <= 2047) {
             e_addi(argreg, rv32_fused_reg(a, sub_v, sub_reg), b);
         } else {
             e_li(X_T3, b);
@@ -1032,7 +1131,9 @@ static int rv32_fused_arg_insn(int pc, int argreg, int sub_v, int sub_reg)
         }
         break;
     case R_SUBI:
-        if (b >= -2047 && b <= 2048) {
+        if (b == 0) {
+            e_mv(argreg, rv32_fused_reg(a, sub_v, sub_reg));
+        } else if (b >= -2047 && b <= 2048) {
             e_addi(argreg, rv32_fused_reg(a, sub_v, sub_reg), -b);
         } else {
             e_li(X_T3, b);
@@ -1040,6 +1141,8 @@ static int rv32_fused_arg_insn(int pc, int argreg, int sub_v, int sub_reg)
         }
         break;
     case R_MULI:
+        if (rv32_mul_const(argreg, rv32_fused_reg(a, sub_v, sub_reg), b))
+            break;
         e_li(X_T3, b);
         e_mul(argreg, rv32_fused_reg(a, sub_v, sub_reg), X_T3);
         break;
