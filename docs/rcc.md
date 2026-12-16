@@ -1,6 +1,6 @@
-﻿# rcc — RIR2 to native ELF
+﻿# rcc — RIR8 to native ELF
 
-`rcc` turns a RIR2 image into a TinyOS-loadable native program:
+`rcc` turns a RIR8 image into a TinyOS-loadable native program:
 
 ```text
 rcc input.rir output.tos
@@ -11,7 +11,7 @@ source tree emits either target: `rcc.c` is the shared driver and includes
 exactly one backend,
 
 ```text
-src/rcc/rcc.c      RIR2 reader, analysis, two-pass driver, ELF/LZ4TOS, layout
+src/rcc/rcc.c      RIR8 reader/decoder, analysis, two-pass driver, ELF/LZ4TOS, layout
 src/rcc/rv32.inc   RV32IM backend
 src/rcc/thumb2.inc Thumb-2 backend (ARMv7-M / ARMv8-M Mainline)
 ```
@@ -112,20 +112,29 @@ register allocator's spill slots, starting after the nine RIR slots.
 
 | Limit | Host | Board (`__riscv` / `__arm__`) |
 |---|---:|---:|
-| RIR2 image | 256 KiB | 40 KiB (about 2000 instructions) |
-| IR instructions (`PC_MAX`) | 16384 | 2048 |
-| Labels | 16384 | 4096 |
-| Text | 256 KiB | 48 KiB |
-| Functions | 1024 | 256 |
-| Window (ESP32-C3 / rv32) | — | 88 KiB |
+| RIR8 image (`RIR_MAX`) | 1 MiB | 1 MiB |
+| IR instructions (`PC_MAX`) | 65,536 | 4,096 |
+| Labels (`LABEL_MAX`) | 131,072 | 8,192 |
+| Text (`TEXT_MAX`) | 1 MiB | 128 KiB |
+| Functions (`FUNC_MAX`) | 1,024 | 1,024 |
+| String pool (`RCC_STR_MAX`) | 4,096 B | 4,096 B |
+| Arena (`RCC_ARENA_MAX`) | 2,048 B | 2,048 B |
+| Window (ESP32-C3 / rv32) | — | 120 KiB |
 
-The RIR2 input is **not** held in memory: the instruction array is read
-through a 4 KiB sliding block, and the function table, string pool (1 KiB) and
-arena (512 B) are each copied once.  `RIR_MAX` stays as an input size check, so
-the accepted images are the same as before; only the buffer is gone.  On the
-board that moved `rcc`'s BSS from 71.9 KiB to 37.6 KiB and the window from
-124 KiB to 88 KiB, for about 2% more compile time on the host (nine extra
-`read()` calls per pass on a 40 KiB image).
+`rcc` compiles native code, so its output is not capped by `rvm`'s fixed
+global/string/arena/frame windows: input-side string/arena/function buffers
+are deliberately larger than `rvm`'s (4 KiB strings, 2 KiB arena, 1024
+functions), globals are not capped, and frame size follows the spill slots the
+program uses.  The board compiler's own instruction/label tables still have to
+fit its C3 window, which is why the board `PC_MAX`/`LABEL_MAX` are smaller than
+the host's.
+
+The RIR8 input is **not** held in memory: 8-byte records are read through a
+4 KiB sliding block with a one-record decode cache, and the u16 function table,
+string pool and arena are each copied once.  RIR8 branch targets are converted
+from PC-relative to absolute during decode.  On the board `rcc.o` is
+`.text 23,282`, `.data 12`, `.bss 102,604` (span 120,860 B, rounded to a
+120 KiB window) with `PC_MAX=4096`/`LABEL_MAX=8192`.
 
 Capacity note: labels cost about 1.45 per IR instruction because `%` and
 `/` need sign fixups.  A program over a limit stops with a named diagnostic
@@ -133,11 +142,11 @@ Capacity note: labels cost about 1.45 per IR instruction because `%` and
 
 ## Supported IR
 
-Every RIR2 opcode is implemented on both backends (constants, arithmetic,
-comparisons, branches, calls/recursion, globals, arrays with bounds,
-`LOADD/STORED`, byte strings, Q16.16 float, print family, native syscalls).
-Unsupported future opcodes stop with `rcc: thumb2: NN not implemented yet`
-rather than emitting wrong code.
+Every RIR8 opcode and both normal (4 × signed 12-bit) and wide records are
+implemented on all backends (constants, arithmetic, comparisons, branches,
+calls/recursion, globals, arrays with bounds, `LOADD/STORED`, byte strings,
+Q16.16 float, print family, native syscalls).  Unsupported future opcodes stop
+with `rcc: thumb2: NN not implemented yet` rather than emitting wrong code.
 
 ## Runtime helpers
 

@@ -125,9 +125,7 @@ static int pc_label_for(int pc)
         return lbl;
     }
     l = alloc_label();
-    if (l >= (int)PC_LABEL_NONE)
-        die("too many labels");
-    pc_label[pc] = (uint16_t)l;
+    pc_label[pc] = (uint32_t)l;
     return l;
 }
 

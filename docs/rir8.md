@@ -1,9 +1,10 @@
 # RIR8: 8-byte instruction records (pure RIR8 branch)
 
 Status: experiment branch `rir8`.  This branch's `csc` emits 8-byte records by
-default and its `rvm` is an RIR8-only interpreter; there is no compile-time
-compatibility switch.  The 20-byte RIR2 toolchain (and `rcc` native backend)
-lives on `main`, so switch branches to build/run that format.
+default, its `rvm` is an RIR8-only interpreter, and `rcc` reads the same RIR8
+images for native code; there is no compile-time compatibility switch.  The
+20-byte RIR2 toolchain lives on `main`, so switch branches to build/run that
+format.
 
 ```text
 source.c --csc--> RIR8 image --rvm--> run
@@ -51,6 +52,14 @@ python tools/test.py             # 46 golden cases through RIR8 + rvm
    `VREG_MAX` to 96 so a 30-local function can still be compiled on the C3.
    The 65,536-instruction program cap is unchanged: RIR8 stores function
    entry PCs as u16, and code is paged from the image anyway.
+7. **`rcc` on RIR8**: the native compiler now reads the 32-byte RIR8 header
+   and 8-byte records (`rir8_unpack`), converts PC-relative branch targets to
+   the absolute PCs the backends use, and reads the compact u16 function
+   table.  Its input-side ceilings are intentionally larger than `rvm`'s
+   (4096 B strings, 2048 B arena, 1024 functions, uncapped globals and
+   dynamically sized spill frames; host 65,536 IR / 1 MiB text, board 4096 IR
+   / 128 KiB text / 120 KiB compiler window).  `tools/test.py` runs all 46
+   cases through `rcc` and validates the native `.tos` envelopes again.
 
 ## Encoding
 
@@ -132,7 +141,11 @@ inside the declared 8 KiB stack.
 
 `python tools/test.py` passes all 46 deterministic cases with matching output
 (including `bigarray` with 600 globals, `spillover` with 30 locals, and
-`deep40` with 41 call frames).  `rcc` is not ported to RIR8 on this branch.
+`deep40` with 41 call frames), and runs the same cases through `rcc` to native
+ELF/LZ4TOS with `check_tos` validation.  On the C3, board `csc -> rcc` native
+round-trips were verified for `/tests/cover.c`, `bigarray`, `spillover` and
+`deep40`, plus the host-built 2948-IR `hugeir` image (27,620 B native text,
+4122 labels, output `1536`).
 
 ## Board measurements (ESP32-C3, `esp32c3-rir.conf`)
 

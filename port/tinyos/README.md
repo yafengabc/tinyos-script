@@ -28,11 +28,11 @@ Pinned TinyOS state: code `451fa4d`, acceptance `451fa4d`.
   `tos_stat_t` (shim: its own struct; TinyOS: a typedef over `struct stat`).
   `tools/check_target_build.py --tos <TinyOS>` compiles the pinned sources for
   rv32 against the target headers; CI runs it.
-- The image format is detected by the `RIR2` magic.  Do not add or check
+- The image format is detected by the `RIR8` magic.  Do not add or check
   filename suffixes in the shell, compiler or VM.
 - `csc` needs a source file and an output path; `rvm` needs only the image.
   Both can be extensionless.
-- `rcc` reads RIR2 and writes an ELF/LZ4TOS image.  The driver is
+- `rcc` reads RIR8 and writes an ELF/LZ4TOS image.  The driver is
   `src/rcc/rcc.c` (pinned into TinyOS as `user/rcc/rcc.c`) and includes
   exactly one backend, selected by `-DRCC_ARCH_*`: `rv32.inc` for RV32,
   `thumb2.inc` for ARMv7/ARMv8-M (M33), and `thumb1.inc` for ARMv6-M (M0+,
@@ -55,13 +55,15 @@ Pinned TinyOS state: code `451fa4d`, acceptance `451fa4d`.
 
 | binary | /bin size | window |
 |---|---:|---:|
-| `csc` | ~35.2 KiB | 124 KiB |
-| `rvm` | ~4.7 KiB | 32 KiB |
-| `rcc` | ~18.1 KiB | 72 KiB |
+| `csc` | ~31.2 KiB | 92 KiB |
+| `rvm` | ~7.5 KiB | 28 KiB |
+| `rcc` | ~18.4 KiB | 120 KiB |
 
-`rvm` limits: 512 global words, 1 KiB strings, 512 arena bytes, 16 spill
-slots, 32 frames; instructions are paged from the image (header cap 65,536).
-Larger programs use `csc -> rcc`.
+`rvm` limits: 1024 global words, 2 KiB strings, 1 KiB arena, 32 spill slots,
+44 frames; instructions are paged from the image (header cap 65,536).  `rcc`
+reads RIR8 and keeps larger input-side limits than the portable VM (4 KiB
+strings, 2 KiB arena, 1024 functions, host 65,536 IR / board 4096 IR);
+larger programs use `csc -> rcc`.
 
 ## Legacy `py`
 
@@ -76,7 +78,8 @@ bytecode VM and run Python through the shared AST + RIR2 pipeline.
 
 1. Run `python tools/test.py` here.
 2. Copy `src/csc.c`, `src/rvm.c`, `src/rcc/rcc.c` and `src/rcc/rv32.inc`
-   into the TinyOS paths.
+   into the TinyOS paths; copy `src/rir8.h` to `user/csc/rir8.h`,
+   `user/rvm/rir8.h` and `user/rir8.h` (rcc includes `../rir8.h`).
 3. Build `configs/esp32c3-rir.conf`, flash COM4, and run the on-board
    compile/run check with `tosput-cli` (do not use msh `echo` for large
    sources: `MAX_ARGS 8`, `LINE_MAX 256`).

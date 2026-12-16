@@ -122,7 +122,6 @@ def main() -> int:
             failed += 1
             continue
         print(f"PASS {name} (RIR8+rvm)")
-        continue
         tos = BUILD / (name + ".tos")
         if tos.exists():
             tos.unlink()

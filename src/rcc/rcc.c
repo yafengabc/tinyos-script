@@ -1,4 +1,4 @@
-/* rcc: RIR2 -> RV32 ELF (TinyOS userland), C implementation.
+/* rcc: RIR8 -> native ELF (TinyOS userland), C implementation.
  *
  * This is the board-side counterpart of rvm.  It emits machine code
  * directly, writes an ELF32 ET_DYN image and wraps it in a stored LZ4TOS
@@ -10,20 +10,27 @@
 
 TOS_STACK(16 * 1024);
 
+/* rcc is a native compiler: its output program is not subject to rvm's fixed
+ * global/string/arena/frame windows.  Keep the input-side limits larger than
+ * rvm's (4096 B strings, 2048 B arena, 1024 functions), and on the host accept
+ * the whole RIR8 instruction range; the board compiler still has to fit its
+ * own label tables in a C3 window, so its PC/label caps stay smaller. */
 #if defined(__riscv) || defined(__arm__)
-#define RIR_MAX   40960
-#define TEXT_MAX  49152
-#define LABEL_MAX 4096
-#define PC_MAX    2048
-#define FUNC_MAX  256
+#define RIR_MAX   (1 << 20)
+#define TEXT_MAX  (128 * 1024)
+#define LABEL_MAX 8192
+#define PC_MAX    4096
+#define FUNC_MAX  1024
 #else
-#define RIR_MAX   262144
-#define TEXT_MAX  262144
-#define LABEL_MAX 16384
-#define PC_MAX    16384
+#define RIR_MAX   (1 << 20)
+#define TEXT_MAX  (1 << 20)
+#define LABEL_MAX 131072
+#define PC_MAX    65536
 #define FUNC_MAX  1024
 #endif
-#define PC_LABEL_NONE 0xFFFFu
+#define RCC_STR_MAX   4096
+#define RCC_ARENA_MAX 2048
+#define PC_LABEL_NONE 0xFFFFFFFFu
 #define TEXT_OFF  0x100
 
 enum {
@@ -42,8 +49,9 @@ enum {
     R_STRLEN, R_STRCMP, R_ATOI, R_PRINTSTR,
     R_NE, R_LE, R_GE, R_NATIVEC
 };
+#include "../rir8.h"
 
-/* The RIR2 image is read in 4 KiB blocks.  Both passes scan the instruction
+/* The RIR8 image is read in 4 KiB blocks.  Both passes scan the instruction
  * array sequentially, so a sliding window is all a compiler this size needs:
  * a 40 KiB image costs about ten reads per pass.  The function table, string
  * pool and arena are small and are kept separately. */
@@ -54,9 +62,9 @@ static int rir_len;
 static int blk_off = -1;
 static int blk_len;
 static int code_off;
-static uint8_t func_tab[FUNC_MAX * 4];
-static uint8_t str_buf[1024];
-static uint8_t arena_buf[512];
+static uint8_t func_tab[FUNC_MAX * 2];
+static uint8_t str_buf[RCC_STR_MAX];
+static uint8_t arena_buf[RCC_ARENA_MAX];
 
 static int text_len;
 static int out_len;
@@ -79,7 +87,7 @@ static uint8_t label_used[LABEL_MAX];   /* referenced by emitted code */
 static int label_next;
 static int label_total;
 static int label_base;
-static uint16_t pc_label[PC_MAX];
+static uint32_t pc_label[PC_MAX];
 static int func_label[FUNC_MAX];
 
 static void die(const char *s)
@@ -116,7 +124,7 @@ static void rir_read(void *dst, int off, int len)
 {
     uint8_t *p = dst;
     if (off < 0 || len < 0 || off > rir_len - len)
-        die("short RIR2 image");
+        die("short RIR8 image");
     while (len > 0) {
         int avail, k;
         if (off < blk_off || off >= blk_off + blk_len) {
@@ -136,18 +144,39 @@ static void rir_read(void *dst, int off, int len)
     }
 }
 
-static uint32_t rir_u32(int off)
+/* Decode one RIR8 record and cache it: the analysis and both emit passes ask
+ * for op/a/b/c/d repeatedly on the same pc.  Relative RIR8 branch targets are
+ * converted to the absolute PCs the native backends expect. */
+static int rir_cached_pc = -1;
+static int rir_opv, rir_av, rir_bv, rir_cv, rir_dv;
+
+static void rir_fetch(int pc)
 {
-    uint8_t b[4];
-    rir_read(b, off, 4);
-    return get32(b);
+    uint8_t raw[8];
+    uint32_t w0, w1;
+    int op, a, b, c, d;
+
+    if (pc == rir_cached_pc)
+        return;
+    rir_read(raw, code_off + pc * 8, 8);
+    w0 = get32(raw);
+    w1 = get32(raw + 4);
+    rir8_unpack(w0, w1, &op, &a, &b, &c, &d);
+    if (op == R_JMP)
+        a += pc + 1;
+    else if (op == R_JZ)
+        b += pc + 1;
+    else if (op >= R_JLT && op <= R_JNE_I)
+        c += pc + 1;
+    rir_cached_pc = pc;
+    rir_opv = op; rir_av = a; rir_bv = b; rir_cv = c; rir_dv = d;
 }
 
-static int32_t ir_a(int pc) { return (int32_t)rir_u32(code_off + pc * 20 + 4); }
-static int32_t ir_b(int pc) { return (int32_t)rir_u32(code_off + pc * 20 + 8); }
-static int32_t ir_c(int pc) { return (int32_t)rir_u32(code_off + pc * 20 + 12); }
-static int32_t ir_d(int pc) { return (int32_t)rir_u32(code_off + pc * 20 + 16); }
-static int ir_op(int pc) { return (int32_t)rir_u32(code_off + pc * 20); }
+static int ir_a(int pc) { rir_fetch(pc); return rir_av; }
+static int ir_b(int pc) { rir_fetch(pc); return rir_bv; }
+static int ir_c(int pc) { rir_fetch(pc); return rir_cv; }
+static int ir_d(int pc) { rir_fetch(pc); return rir_dv; }
+static int ir_op(int pc) { rir_fetch(pc); return rir_opv; }
 
 static void e32(uint32_t v)
 {
@@ -273,7 +302,7 @@ static void analyze(void)
     if (entry_pc < 0 || entry_pc >= nir)
         die("bad entry pc");
     for (i = 0; i < nfunc; i++)
-        func_start[i] = (int)get32(func_tab + i * 4);
+        func_start[i] = (int)func_tab[i * 2] | ((int)func_tab[i * 2 + 1] << 8);
     for (i = 0; i < nfunc; i++) {
         func_end[i] = nir;
         for (j = 0; j < nfunc; j++)
@@ -451,17 +480,17 @@ static int load_rir(const char *path)
 
 static void parse_rir(void)
 {
-    uint8_t h[28];
+    uint8_t h[RIR8_HDR];
     uint32_t magic;
     int func_off, str_off, arena_off;
-    if (rir_len < 28)
-        die("short RIR2 header");
+    if (rir_len < RIR8_HDR)
+        die("short RIR8 header");
     if (rir_len > RIR_MAX)
-        die("RIR2 image too large");   /* same accepted input as the old buffer */
-    rir_read(h, 0, 28);
+        die("RIR8 image too large");
+    rir_read(h, 0, RIR8_HDR);
     magic = get32(h);
-    if (magic != 0x32524952u)
-        die("not a RIR2 image");
+    if (magic != RIR8_MAGIC)
+        die("not a RIR8 image");
     nir = (int)get32(h + 4);
     gsize = (int)get32(h + 8);
     entry_pc = (int)get32(h + 12);
@@ -471,20 +500,23 @@ static void parse_rir(void)
     if (nir <= 0 || gsize < 0 || nfunc <= 0 || nfunc > FUNC_MAX ||
         strsize < 0 || strsize > (int)sizeof str_buf ||
         dsize < 0 || dsize > (int)sizeof arena_buf)
-        die("bad RIR2 header");
-    code_off = 28;
-    func_off = code_off + nir * 20;
-    str_off = func_off + nfunc * 4;
+        die("bad RIR8 header");
+    if (nir > PC_MAX)
+        die("pc out of range");
+    code_off = RIR8_HDR;
+    func_off = code_off + nir * 8;
+    str_off = func_off + nfunc * 2;
     arena_off = str_off + strsize;
     if ((int64_t)arena_off + dsize > (int64_t)rir_len)
-        die("truncated RIR2 image");
-    rir_read(func_tab, func_off, nfunc * 4);
+        die("truncated RIR8 image");
+    rir_read(func_tab, func_off, nfunc * 2);
     if (strsize > 0)
         rir_read(str_buf, str_off, strsize);
     if (dsize > 0)
         rir_read(arena_buf, arena_off, dsize);
     strpool = str_buf;
     arena = arena_buf;
+    rir_cached_pc = -1;
 }
 
 static int align16(int v) { return (v + 15) & ~15; }
