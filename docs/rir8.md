@@ -7,7 +7,7 @@ lives on `main`, so switch branches to build/run that format.
 
 ```text
 source.c --csc--> RIR8 image --rvm--> run
-python tools/test.py             # 43 golden cases through RIR8 + rvm
+python tools/test.py             # 46 golden cases through RIR8 + rvm
 ```
 
 ## Roadmap implemented
@@ -39,6 +39,13 @@ python tools/test.py             # 43 golden cases through RIR8 + rvm
 5. **Compact function table**: function entry PCs are 16-bit (`2 B`/function,
    validated against `nir`), halving the image table and rvm's `func_pc[]`;
    `page_tag[]` is `int16_t`.
+6. **Relaxed capacity limits**: the interpreter now keeps 1024 global words,
+   2048 string-pool bytes, 1024 arena bytes (plus the initial copy), 512
+   functions, 32 spill slots and 48 call frames (up from 512 / 1024 / 512 /
+   256 / 16 / 32).  `csc` raises its shared global/string/arena ceilings to
+   match and its board `VREG_MAX` to 96 so a 30-local function can still be
+   compiled on the C3.  The 65,536-instruction program cap is unchanged: RIR8
+   stores function entry PCs as u16, and code is paged from the image anyway.
 
 ## Encoding
 
@@ -98,22 +105,23 @@ faults read 8B records instead of 20B:
 | `hugeir` x5 | ~0 ms | ~0 ms |
 
 Host object size of the pure RIR8 `rvm`: `.text 8,744`, `.data 16`,
-`.bss 31,008` (the BSS includes the 5 KiB decoded windows; the packed page
-cache is 8 × 256 × 8B on the host).
+`.bss 40,864` (the BSS includes the 5 KiB decoded windows, the 8×256×8B host
+page cache and the raised global/frame tables).
 
 Board target size (`size` on TinyOS `build/user/rvm/rvm.o` for
 `esp32c3-rir.conf`, `-Oz`; RIR2 row from the earlier board estimate):
 
 | | main RIR2 `rvm` | RIR8 `rvm` |
 |---|---:|---:|
-| `.text` | — | 6,440 B |
+| `.text` | — | 6,468 B |
 | `.data` | — | 4 B |
-| board `.bss` | ~19.8 KB | **18,304 B (~17.9 KiB)** |
+| board `.bss` | ~19.8 KB | **28,160 B (~27.5 KiB)** |
 | stack | 8 KiB | 8 KiB |
-| BSS + stack / instance | ~28 KB | **~26 KiB** |
+| BSS + stack / instance | ~28 KB | **~35.5 KiB** |
 
-`python tools/test.py` passes the 43 deterministic cases with matching output.
-`rcc` is not ported to RIR8 on this branch.
+`python tools/test.py` passes all 46 deterministic cases with matching output
+(including `bigarray` with 600 globals, `spillover` with 30 locals, and
+`deep40` with 41 call frames).  `rcc` is not ported to RIR8 on this branch.
 
 ## Board measurements (ESP32-C3, `esp32c3-rir.conf`)
 
@@ -148,6 +156,25 @@ than mainline RIR2. A board build also caught a target-only issue: the
 encoder's wide width check used 64-bit shifts, which pulled in
 `__ashldi3`/`__lshrdi3` on RV32; `rir8_fits` is now pure 32-bit arithmetic so
 TinyOS links it with no libgcc helpers.
+
+## Limits
+
+| Resource | Old | Current |
+|---|---:|---:|
+| Instructions (whole program) | 65,536 | 65,536 (paged) |
+| Global words | 512 | **1024** |
+| String pool | 1024 B | **2048 B** |
+| Mutable arena | 512 B | **1024 B** |
+| Functions | 256 | **512** |
+| Spill slots per frame | 16 | **32** |
+| Call frames (main + nested calls) | 32 | **48** |
+
+The board C3 `rvm.o` grew from `18,304` to `28,160` bytes of `.bss` for these
+tables; the loop and `hugeir` board timings measured after the change are
+unchanged (`bloop3` x5 7334 ms, `fib24` x5 1831 ms, `hugeir` x20 335 ms).
+On-board `csc` compiled and `rvm` ran the new `bigarray`/`spillover` cases.
+Exceeding a ceiling still reports the named limit (`rvm: global words 1100
+exceeds rvm limit 1024`) instead of truncating.
 
 ## Diagnostics on the summary line
 

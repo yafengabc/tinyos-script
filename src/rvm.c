@@ -34,10 +34,10 @@ typedef struct { uint32_t w0, w1; } IR8;
 #include "rir8.h"
 
 #define NREG    16
-#define NFRAME  32
-#define NSPILL  16
-#define GMAX    512
-#define SMAX    1024
+#define NFRAME  48
+#define NSPILL  32
+#define GMAX    1024
+#define SMAX    2048
 
 /* The instruction array is paged in from the file, so a program is limited by
  * the image, not by how many instructions fit in RAM.  A page is PAGE_IR fixed
@@ -82,7 +82,7 @@ static int cur_hi;
 static int g[GMAX];
 static char strpool[SMAX];
 
-#define AMAX 512
+#define AMAX 1024
 static uint8_t arena[AMAX];
 static uint8_t arena_init[AMAX];
 static int arena_size;
@@ -268,7 +268,7 @@ typedef struct {
 static Frame frames[NFRAME];
 static int argbuf[16];
 static int entry_pc;
-#define FUNCMAX 256
+#define FUNCMAX 512
 static uint16_t func_pc[FUNCMAX];
 static int nfunc;
 

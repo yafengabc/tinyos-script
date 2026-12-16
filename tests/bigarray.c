@@ -1,6 +1,5 @@
-/* 600 global words: over rvm's 512-word window, but still valid RIR2.  csc and
- * rcc must accept the image; rvm must name the limit and point at csc -> rcc
- * instead of running a truncated global array. */
+/* 600 global words: over the old 512-word rvm window, now inside the
+ * 1024-word window. */
 int a[300];
 int b[300];
 

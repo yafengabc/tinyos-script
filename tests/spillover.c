@@ -1,5 +1,5 @@
-/* More than rvm's 16 spill slots must be a diagnostic, not a silent 0
- * (issue #1). */
+/* 30 locals spill past the physical registers; this used to exceed rvm's
+ * 16-slot frame and now fits the 32-slot frame. */
 int work() {
     int a0 = 0;
     int a1 = 1;

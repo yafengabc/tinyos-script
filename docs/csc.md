@@ -47,8 +47,8 @@ After a function body is parsed:
 | Functions per program | 1024 | 256 |
 | Symbols | 64 | 64 |
 | Struct types / fields | 16 / 8 | 8 / 8 |
-| String pool | 1024 B | 1024 B |
-| Byte arena | 512 B | 512 B |
+| String pool | 2048 B | 2048 B |
+| Byte arena | 1024 B | 1024 B |
 | Declaration/field text | per function, 3072 B | same |
 
 Hitting one prints a diagnostic and exits non-zero; nothing is truncated

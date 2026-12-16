@@ -20,7 +20,7 @@ TOS_STACK(16 * 1024);
 #define SRC_MAX 4096
 #define NODE_MAX 256
 #define IR_MAX 256
-#define VREG_MAX 24
+#define VREG_MAX 96
 #endif
 
 typedef struct Node Node;
@@ -150,13 +150,13 @@ static int src_fd;
 static char tok[64];
 static int tok_kind; /* 0 eof, 1 ident, 2 num, 3 punct, 4 string, 5 float */
 static int tok_num;
-static char strpool[1024];
+static char strpool[2048];
 static int strsize;
 
 /* Mutable byte arena for char arrays and expression string literals.  Its
  * initial contents are written after the string pool; the VM keeps both the
  * initial image and a working copy so benchmark repetitions start clean. */
-#define ARENA_MAX 512
+#define ARENA_MAX 1024
 static uint8_t arena[ARENA_MAX];
 static int arena_next;
 
@@ -174,7 +174,7 @@ static int nconsts;
 static int nlocals;
 static int nglobals;
 static int gdata_next;
-#define GMAX 512            /* rvm's fixed global word array */
+#define GMAX 1024           /* rvm's fixed global word array */
 
 static RIR ir[IR_MAX];
 static int nir;
@@ -484,7 +484,7 @@ static Sym *sym_add_global(const char *name)
 {
     Sym *s = sym_add(name, 1);
     if (gdata_next >= GMAX)
-        die("too many global words (max 512)");
+        die("too many global words (max 1024)");
     s->offset = gdata_next++;
     return s;
 }
@@ -3228,7 +3228,7 @@ static void allocate_func(int fi, int lo, int hi)
             reg_end[r] = last[v];
         } else {
             phys[v] = -1;
-            /* rvm has a fixed 16-slot frame and will reject slots >= 16 at
+            /* rvm has a fixed 32-slot frame and will reject slots >= 32 at
              * runtime; rcc sizes its frame from maxslot, so csc must NOT
              * reject large functions here (large files use csc -> rcc). */
             slot[v] = nspill++;
