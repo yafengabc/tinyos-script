@@ -2516,15 +2516,34 @@ static int branch_is_fused(int op)
     return op >= R_JLT && op <= R_JNE_I;
 }
 
-/* Branch to target when the condition is false. */
-static int gen_cond_false(Node *c)
+/* True for the comparison forms whose false branch can compare against a
+ * register or an immediate in one IR instruction. */
+static int cond_has_int_imm(Node *c)
+{
+    return (c->kind == N_LT || c->kind == N_GT || c->kind == N_EQ ||
+            c->kind == N_NE || c->kind == N_LE || c->kind == N_GE) &&
+           c->rhs->kind == N_NUM && !c->rhs->ftype &&
+           node_float_hint(c->lhs) == 0;
+}
+
+/* Branch to target when the condition is false.  If constreg >= 0 it holds
+ * the condition's immediate RHS and was hoisted out of a loop. */
+static int gen_cond_false_pre(Node *c, int constreg)
 {
     int a, b;
 
     if (c->kind == N_LT || c->kind == N_GT || c->kind == N_EQ ||
         c->kind == N_NE || c->kind == N_LE || c->kind == N_GE) {
-        if (c->rhs->kind == N_NUM && !c->rhs->ftype &&
-            node_float_hint(c->lhs) == 0) {
+        if (cond_has_int_imm(c)) {
+            if (constreg >= 0) {
+                a = gen_value(c->lhs);
+                return emit(c->kind == N_LT ? R_JGE :
+                            c->kind == N_GT ? R_JLE :
+                            c->kind == N_EQ ? R_JNE :
+                            c->kind == N_NE ? R_JEQ :
+                            c->kind == N_LE ? R_JGT : R_JLT,
+                            a, constreg, 0, 0);
+            }
             a = gen_value(c->lhs);
             return emit(c->kind == N_LT ? R_JGE_I :
                         c->kind == N_GT ? R_JLE_I :
@@ -2551,6 +2570,11 @@ static int gen_cond_false(Node *c)
     }
     a = gen_expr(c);
     return emit(R_JZ, a, 0, 0, 0);
+}
+
+static int gen_cond_false(Node *c)
+{
+    return gen_cond_false_pre(c, -1);
 }
 
 static void set_branch_target(int idx, int target)
@@ -2818,9 +2842,17 @@ static void gen_stmt(Node *n)
     case N_WHILE: {
         int start;
         int br;
-        loop_push(nir);
+        int hoist = -1;
+        /* Keep a loop-invariant comparison bound in a register instead of
+         * rematerializing it on every iteration (especially wide immediates
+         * such as 10,000,000 on their own RIR8 record). */
+        if (cond_has_int_imm(n->cond)) {
+            hoist = new_temp();
+            emit(R_CONST, n->cond->rhs->val, 0, 0, hoist);
+        }
         start = nir;
-        br = gen_cond_false(n->cond);
+        loop_push(start);
+        br = gen_cond_false_pre(n->cond, hoist);
         gen_stmt(n->body);
         emit(R_JMP, start, 0, 0, 0);
         set_branch_target(br, nir);
