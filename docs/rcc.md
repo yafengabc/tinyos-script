@@ -136,9 +136,14 @@ from PC-relative to absolute during decode.  If the image uses the `argc`/
 `argv` natives, `rcc` reserves `16 * 4 + 256 = 320` extra bytes at the end of
 the arena for an argv offset table and argument strings.  Every backend (RV32,
 Thumb-2 and Thumb-1) fills that table at startup from the TinyOS initial stack,
-so the IR program sees ordinary arena string offsets.  On the board `rcc.o` is
-`.text 24,383`, `.data 12`, `.bss 102,612` (span 121,764 B, rounded to a 120 KiB
-window) with `PC_MAX=4096`/`LABEL_MAX=8192`.
+so the IR program sees ordinary arena string offsets.  The board label/PC
+tables are kept narrow: pass-2 `label_seen`/`label_used` are bitsets (1 KiB
+each instead of 8 KiB), `pc_label` and label references are signed 16-bit
+indices, and function PC/order/argc tables are 16-bit; `label_off` stays 32-bit
+because board text can reach 128 KiB.  On the board `rcc.o` is now about
+`.text 24.4 KiB`, `.data 12`, `.bss 67,800 B` (down from 102,612 B; the
+roughly 87 KiB span rounds to an 88 KiB window) with `PC_MAX=4096`/
+`LABEL_MAX=8192`, unchanged.
 
 Capacity note: labels cost about 1.45 per IR instruction because `%` and
 `/` need sign fixups.  A program over a limit stops with a named diagnostic

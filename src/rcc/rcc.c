@@ -30,8 +30,22 @@ TOS_STACK(16 * 1024);
 #endif
 #define RCC_STR_MAX   4096
 #define RCC_ARENA_MAX 2048
-#define PC_LABEL_NONE 0xFFFFFFFFu
+#define PC_LABEL_NONE (-1)
 #define TEXT_OFF  0x100
+
+/* Label/PC indices and parser PCs fit 16-bit signed values on the board
+ * limits (LABEL_MAX 8192, PC_MAX 4096); the host keeps 32-bit tables because
+ * LABEL_MAX/PC_MAX are much larger there. */
+#if defined(__riscv) || defined(__arm__)
+typedef int16_t func_pc_t;
+typedef int16_t label_ref_t;
+_Static_assert(LABEL_MAX <= 0x7fff && PC_MAX <= 0x7fff,
+               "rcc 16-bit PC/label tables are too narrow");
+#else
+typedef int32_t func_pc_t;
+typedef int32_t label_ref_t;
+#endif
+_Static_assert(FUNC_MAX <= 0xffff, "func_order is uint16_t");
 
 enum {
     R_CONST, R_MOV, R_ADD, R_SUB, R_MUL, R_DIV,
@@ -85,13 +99,18 @@ static int dsize_img;
 #define RCC_ARG_AREA (RCC_ARG_MAX * 4 + 256)
 
 static int label_off[LABEL_MAX];
-static uint8_t label_seen[LABEL_MAX];
-static uint8_t label_used[LABEL_MAX];   /* referenced by emitted code */
+/* Per-label pass-2 flags used to be a byte each; bit-packing cuts 16 KiB to
+ * 2 KiB on the board.  Labels are always < LABEL_MAX. */
+#define LABEL_BITSET_BYTES ((LABEL_MAX + 7) / 8)
+static uint8_t label_seen[LABEL_BITSET_BYTES];
+static uint8_t label_used[LABEL_BITSET_BYTES]; /* referenced by emitted code */
+#define LABEL_BIT(set, l) ((set)[(l) >> 3] & (uint8_t)(1u << ((l) & 7)))
+#define LABEL_SET(set, l) ((set)[(l) >> 3] |= (uint8_t)(1u << ((l) & 7)))
 static int label_next;
 static int label_total;
 static int label_base;
-static uint32_t pc_label[PC_MAX];
-static int func_label[FUNC_MAX];
+static label_ref_t pc_label[PC_MAX];
+static label_ref_t func_label[FUNC_MAX];
 
 static void die(const char *s)
 {
@@ -228,7 +247,7 @@ static void bind_label(int l)
 {
     label_off[l] = text_len;
     if (emit_pass == 2)
-        label_seen[l] = 1;
+        LABEL_SET(label_seen, l);
 }
 
 static int data_strpool, data_arena, data_g, data_argbuf, data_pwmreq;
@@ -237,10 +256,10 @@ static int data_va;
 
 /* ---- RIR program analysis ------------------------------------------- */
 
-static int func_start[FUNC_MAX];
-static int func_end[FUNC_MAX];
-static int func_order[FUNC_MAX];
-static int max_argc[FUNC_MAX];
+static func_pc_t func_start[FUNC_MAX];
+static func_pc_t func_end[FUNC_MAX];
+static uint16_t func_order[FUNC_MAX];
+static uint16_t max_argc[FUNC_MAX];
 static int main_fid = -1;
 
 /* Which runtime helpers the image actually uses.  Emitting all of them costs
@@ -639,7 +658,7 @@ static void generate(void)
         int l;
 
         for (l = 0; l < label_total; l++)
-            if (label_used[l] && !label_seen[l]) {
+            if (LABEL_BIT(label_used, l) && !LABEL_BIT(label_seen, l)) {
                 puts("rcc: unbound label ");
                 putint(l);
                 puts("\n");

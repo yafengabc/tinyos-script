@@ -116,16 +116,16 @@ static int pc_label_for(int pc)
         die("pc out of range");
     if (pc_label[pc] != PC_LABEL_NONE) {
         int lbl = (int)pc_label[pc];
-        if (emit_pass == 2 && !label_seen[lbl]) {
+        if (emit_pass == 2 && !LABEL_BIT(label_seen, lbl)) {
             l = alloc_label();
-            label_seen[lbl] = 1;
+            LABEL_SET(label_seen, lbl);
             if (l != lbl)
                 die("label order mismatch");
         }
         return lbl;
     }
     l = alloc_label();
-    pc_label[pc] = (uint32_t)l;
+    pc_label[pc] = (label_ref_t)l;
     return l;
 }
 
@@ -150,7 +150,7 @@ static void e_call(int label)
         text_len += 8;
         return;
     }
-    label_used[label] = 1;
+    LABEL_SET(label_used, label);
     {
         int32_t d = label_off[label] - text_len;
         int32_t hi = (d + 0x800) >> 12;
@@ -166,7 +166,7 @@ static void e_j(int label)
         text_len += 4;
         return;
     }
-    label_used[label] = 1;
+    LABEL_SET(label_used, label);
     e32(enc_j(label_off[label] - text_len, X_ZERO));
 }
 
@@ -176,7 +176,7 @@ static void e_branch_to(int f3, int rs1, int rs2, int label)
         text_len += 4;
         return;
     }
-    label_used[label] = 1;
+    LABEL_SET(label_used, label);
     e32(enc_b(label_off[label] - text_len, rs1, rs2, (uint32_t)f3));
 }
 
@@ -210,9 +210,9 @@ static int func_label_for(int fid)
 {
     int l;
     if (func_label[fid] >= 0) {
-        if (emit_pass == 2 && !label_seen[func_label[fid]]) {
+        if (emit_pass == 2 && !LABEL_BIT(label_seen, func_label[fid])) {
             l = alloc_label();
-            label_seen[func_label[fid]] = 1;
+            LABEL_SET(label_seen, func_label[fid]);
             if (l != func_label[fid])
                 die("label order mismatch");
         }
@@ -223,7 +223,7 @@ static int func_label_for(int fid)
     return l;
 }
 
-static int func_epi[FUNC_MAX];
+static label_ref_t func_epi[FUNC_MAX];
 
 static void emit_prologue(int fid, int frame, int argc)
 {
