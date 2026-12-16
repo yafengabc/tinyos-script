@@ -189,6 +189,29 @@ def main() -> int:
         else:
             print(f"PASS {name} (+native, ELF OK)")
 
+    # Compile every image through the ARM backends too: build + ARM ELF
+    # validation only, because the host harness does not execute ARM code.
+    arm_names = [name for name, _ in cases] + ["args", "args2"]
+    for tag, flag in (("thumb2", "-DRCC_ARCH_THUMB2"),
+                      ("thumb1", "-DRCC_ARCH_THUMB1")):
+        print(f"building rcc ({tag}) ...")
+        arm_rcc = BUILD / ("rcc-" + tag + EXE)
+        compile_one(ROOT / "src" / "rcc" / "rcc.c", arm_rcc, [flag])
+        bad = 0
+        for name in arm_names:
+            tos = BUILD / (tag + "-" + name + ".tos")
+            if tos.exists():
+                tos.unlink()
+            r = run([str(arm_rcc), str(BUILD / name), str(tos)])
+            errors = check(tos, "arm") if tos.exists() else ["no output"]
+            if r.returncode != 0 or errors:
+                print(f"FAIL {tag}/{name}: rcc rc={r.returncode} "
+                      f"{errors}\n{r.stdout}")
+                failed += 1
+                bad += 1
+        if not bad:
+            print(f"PASS {tag} ARM ELF check ({len(arm_names)} images)")
+
     print("ALL TESTS PASS" if failed == 0 else f"{failed} TEST(S) FAILED")
     return 0 if failed == 0 else 1
 

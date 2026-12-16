@@ -133,12 +133,12 @@ The RIR8 input is **not** held in memory: 8-byte records are read through a
 4 KiB sliding block with a one-record decode cache, and the u16 function table,
 string pool and arena are each copied once.  RIR8 branch targets are converted
 from PC-relative to absolute during decode.  If the image uses the `argc`/
-`argv` natives, RV32 `rcc` reserves `16 * 4 + 256 = 320` extra bytes at the end
-of the arena for an argv offset table and argument strings, filled at startup
-from the TinyOS initial stack; the IR program then sees ordinary arena string
-offsets.  On the board `rcc.o` is `.text 24,383`, `.data 12`, `.bss 102,612`
-(span 121,764 B, rounded to a 120 KiB window) with `PC_MAX=4096`/`LABEL_MAX=8192`.
-The Thumb-1/Thumb-2 backends do not yet implement the argv natives.
+`argv` natives, `rcc` reserves `16 * 4 + 256 = 320` extra bytes at the end of
+the arena for an argv offset table and argument strings.  Every backend (RV32,
+Thumb-2 and Thumb-1) fills that table at startup from the TinyOS initial stack,
+so the IR program sees ordinary arena string offsets.  On the board `rcc.o` is
+`.text 24,383`, `.data 12`, `.bss 102,612` (span 121,764 B, rounded to a 120 KiB
+window) with `PC_MAX=4096`/`LABEL_MAX=8192`.
 
 Capacity note: labels cost about 1.45 per IR instruction because `%` and
 `/` need sign fixups.  A program over a limit stops with a named diagnostic
@@ -150,7 +150,7 @@ Every RIR8 opcode and both normal (4 × signed 12-bit) and wide records are
 implemented on all backends (constants, arithmetic, comparisons, branches,
 calls/recursion, globals, arrays with bounds, `LOADD/STORED`, byte strings,
 Q16.16 float, print family, native syscalls, and the `argc`/`argv` natives on
-RV32).  Unsupported future opcodes stop with
+all backends).  Unsupported future opcodes stop with
 `rcc: thumb2: NN not implemented yet` rather than emitting wrong code.
 
 ## Runtime helpers
@@ -205,14 +205,16 @@ gcc -std=gnu11 -O2 -I include -DRCC_ARCH_THUMB2 src/rcc/rcc.c -o build/rcc-arm
 gcc -std=gnu11 -O2 -I include -DRCC_ARCH_THUMB1 src/rcc/rcc.c -o build/rcc-m0
 ```
 
-`tools/test.py` builds the host `rcc` and runs every golden case twice:
-once through `rvm` and once as native code (`PASS name (+native, ELF OK)`).
-It matches the expected output substrings from both sides, then validates the
-`.tos` envelope with `tools/check_tos.py`: the LZ4TOS header, the stored-LZ4
-literal length, and an ELF32 `ET_DYN` with the expected `e_machine`,
-`e_entry = 0` and at least one `PT_LOAD`.  The Thumb-2 case stops at build +
-ELF header validation because the host cannot execute ARM code.  Deeper
-inspection (program headers, and the `exec()` window derived from the PT_NOTE
+`tools/test.py` builds the host `rcc` backends and runs every golden case
+twice: once through `rvm` and once as native RV32 code
+(`PASS name (+native, ELF OK)`).  It matches the expected output substrings
+from both sides, then validates the `.tos` envelope with
+`tools/check_tos.py`: the LZ4TOS header, the stored-LZ4 literal length, and an
+ELF32 `ET_DYN` with the expected `e_machine`, `e_entry = 0` and at least one
+`PT_LOAD`.  It also compiles every case (including `args`/`args2`) through the
+Thumb-2 and Thumb-1 backends and validates their ARM ELF headers; those stop at
+build + ELF validation because the host test does not execute ARM code.
+Deeper inspection (program headers, and the `exec()` window derived from the PT_NOTE
 stack hint) uses TinyOS `scripts/elfwin.py`.  Board-side verification stages
 the `.tos` under `files.local/bin/` in TinyOS, builds with
 `configs/rv32-rir.conf` or `configs/arm-rir.conf`, and runs `tostest smoke`.

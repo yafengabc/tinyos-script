@@ -68,11 +68,10 @@ python tools/test.py              # 48 golden cases through RIR8 + rvm/rcc
    zero-argument `main`.  `argv` values are ordinary string values, so
    `strcmp`, `printf`, `strlen`, `strlcpy`/`strlcat`, `atoi` and path natives
    such as `open`/`isdir`/`run` accept them.  `rvm` copies an argument into
-   the arena tail on demand; RV32 `rcc` reserves a 320-byte arena tail when
-   the image uses the argv natives and copies arguments at startup.  The
-   host/RV32 paths are verified by `tests/args.c` and `tests/args2.c`.
-   (The Thumb-1/Thumb-2 `rcc` backends do not yet implement the two argv
-   natives.)
+   the arena tail on demand; `rcc` reserves a 320-byte arena tail when the
+   image uses the argv natives and copies arguments at startup on all three
+   backends (RV32, Thumb-2 and Thumb-1).  `rvm` and the host/RV32 paths are
+   covered by `tests/args.c` and `tests/args2.c`.
 
 ## Encoding
 
@@ -160,7 +159,9 @@ round-trips were verified for `/tests/cover.c`, `bigarray`, `spillover` and
 `deep40`, plus the host-built 2948-IR `hugeir` image (27,620 B native text,
 4122 labels, output `1536`).  The command-line tests `args`/`args2` were run
 end-to-end through RV32 QEMU (`csc -> rvm` and `csc -> rcc -> native` with
-`-l foo`), matching `argc=3`, each argument and the `-l` result.
+`-l foo`), matching `argc=3`, each argument and the `-l` result; the Thumb-1
+and Thumb-2 native outputs for both argv forms were checked against `rvm` for
+the same argument vector.
 
 ## Board measurements (ESP32-C3, `esp32c3-rir.conf`)
 

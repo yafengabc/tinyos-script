@@ -655,6 +655,11 @@ static void emit_prologue(int fid, int argc, int frame)
     bind_label(func_label_for(fid));
     e_push();
     e_sub_imm(ARM_SP, ARM_SP, frame);
+    if (fid == main_fid) {
+        e_la(ARM_SCRATCH0, data_rir_argc);
+        e_ldr_imm(ARM_SCRATCH0, ARM_SCRATCH0, 0);
+        st_vreg(0, ARM_SCRATCH0);
+    }
     if (argc > 0) {
         int n = argc > 12 ? 12 : argc;
         e_la(ARM_SCRATCH0, data_argbuf);
@@ -827,6 +832,35 @@ static void emit_native_argbuf(int id, int dst)
         e_ldrb_imm(0, ARM_SP, 6);
         e_add_imm(ARM_SP, ARM_SP, 8);
         break;
+    case 23: /* argc() */
+        e_la(0, data_rir_argc);
+        e_ldr_imm(0, 0, 0);
+        break;
+    case 24: { /* argv(i): offset in the arena table copied at startup */
+        int bad = new_label(), done = new_label();
+        e_la(0, data_argbuf);
+        e_ldr_imm(0, 0, 0);
+        e_cmp_zero(0);
+        e_bcond(11 /* LT */, bad);
+        e_la(1, data_rir_argc);
+        e_ldr_imm(1, 1, 0);
+        e_cmp(0, 1);
+        e_bcond(10 /* GE */, bad);
+        e_li(1, RCC_ARG_MAX);
+        e_cmp(0, 1);
+        e_bcond(10 /* GE */, bad);
+        e_la(1, data_arena);
+        e_li(2, dsize_img);
+        e_add_reg(1, 1, 2);
+        e_lsl_imm(0, 0, 2);
+        e_add_reg(1, 1, 0);
+        e_ldr_imm(0, 1, 0);
+        e_b(done);
+        bind_label(bad);
+        e_li(0, 0xFFFFFFFFu);
+        bind_label(done);
+        break;
+    }
     default:
         die("bad argbuf native");
     }
@@ -2199,11 +2233,68 @@ static void emit_rodata(void)
     }
 }
 
+static void emit_rir_args_copy(void)
+{
+    int loop = new_label(), done = new_label(), capped = new_label();
+    int copy = new_label(), copy_done = new_label();
+
+    /* Entry: r0 = argc, r1 = argv from the initial stack. */
+    e_mov_w(5, 0);                    /* count = argc */
+    e_mov_w(8, 1);                    /* argv pointer */
+    e_li(0, RCC_ARG_MAX);
+    e_cmp(5, 0);
+    e_bcond(13 /* LE */, capped);
+    e_mov_w(5, 0);
+    bind_label(capped);
+    e_li(4, 0);                       /* i */
+    e_la(0, data_arena);
+    e_mov_w(10, 0);                   /* arena base */
+    e_li(0, dsize_img);
+    e_add_reg(6, 10, 0);              /* table at arena + dsize_img */
+    e_li(7, dsize_img + RCC_ARG_MAX * 4); /* next string offset */
+    e_li(0, dsize);
+    e_mov_w(9, 0);                    /* arena cap end */
+    bind_label(loop);
+    e_cmp(4, 5);
+    e_bcond(10 /* GE */, done);
+    e_lsl_imm(0, 4, 2);
+    e_mov_w(1, 8);
+    e_add_reg(1, 1, 0);
+    e_ldr_imm(3, 1, 0);               /* src = argv[i] */
+    e_cmp(7, 9);
+    e_bcond(10 /* GE */, done);
+    e_add_reg(2, 6, 0);
+    e_str_imm(7, 2, 0);               /* table[i] = offset */
+    e_mov_w(1, 10);
+    e_add_reg(1, 1, 7);               /* dst ptr */
+    bind_label(copy);
+    e_ldrb_imm(2, 3, 0);
+    e_cmp(7, 9);
+    e_bcond(10 /* GE */, copy_done);
+    e_strb_imm(2, 1, 0);
+    e_add_imm(3, 3, 1);
+    e_add_imm(1, 1, 1);
+    e_add_imm(7, 7, 1);
+    e_cmp_zero(2);
+    e_bcond(1 /* NE */, copy);
+    bind_label(copy_done);
+    e_add_imm(4, 4, 1);
+    e_b(loop);
+    bind_label(done);
+}
+
 void rcc_arch_emit_body(void)
 {
     int i, halt;
     text_len = 0;
     halt = new_label();
+    /* TinyOS exec enters with [argc][argv..][NULL] on the stack. */
+    e_ldr_imm(0, ARM_SP, 0);
+    e_add_imm(1, ARM_SP, 4);
+    e_la(2, data_rir_argc);
+    e_str_imm(0, 2, 0);
+    if (needs.argv)
+        emit_rir_args_copy();
     e_bl(func_label_for(main_fid));
     e_movs_imm8(0, 0);
     e_svc0();
