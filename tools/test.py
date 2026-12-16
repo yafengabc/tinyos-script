@@ -28,6 +28,8 @@ def run(cmd) -> subprocess.CompletedProcess:
 
 def main() -> int:
     BUILD.mkdir(exist_ok=True)
+    i8 = "--i8" in sys.argv
+    csc_flags = ["-b", "i8"] if i8 else []
     csc = BUILD / ("csc" + EXE)
     rvm = BUILD / ("rvm" + EXE)
     print("building csc ...")
@@ -102,13 +104,15 @@ def main() -> int:
         image = BUILD / name          # deliberately no extension
         if image.exists():
             image.unlink()
-        r = run([str(csc), str(src), str(image)])
+        r = run([str(csc), *csc_flags, str(src), str(image)])
         if r.returncode != 0:
             print(f"FAIL {name}: csc\n{r.stdout}")
             failed += 1
             continue
-        if not image.exists() or image.read_bytes()[:4] != b"RIR2":
-            print(f"FAIL {name}: output is not RIR2")
+        magic = image.read_bytes()[:4] if image.exists() else b""
+        want_magic = b"RIR8" if i8 else b"RIR2"
+        if magic != want_magic:
+            print(f"FAIL {name}: output is not {want_magic.decode()}")
             failed += 1
             continue
         r = run([str(rvm), str(image)])
@@ -116,6 +120,9 @@ def main() -> int:
         if r.returncode != 0 or missing:
             print(f"FAIL {name}: rvm rc={r.returncode} missing={missing}\n{r.stdout}")
             failed += 1
+            continue
+        if i8:
+            print(f"PASS {name} (RIR8+rvm)")
             continue
         tos = BUILD / (name + ".tos")
         if tos.exists():
@@ -127,6 +134,10 @@ def main() -> int:
             failed += 1
         else:
             print(f"PASS {name} (+native, ELF OK)")
+
+    if i8:
+        print("ALL TESTS PASS" if failed == 0 else f"{failed} TEST(S) FAILED")
+        return 0 if failed == 0 else 1
 
     # Target-only features: csc and rcc must produce an image, but the host
     # rvm has no child processes or TinyOS filesystem, so execution is checked

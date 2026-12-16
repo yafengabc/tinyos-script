@@ -30,6 +30,7 @@ enum {
 };
 
 typedef struct { int op, a, b, c, d; } RIR;
+#include "rir8.h"
 
 #define NREG    16
 #define NFRAME  32
@@ -53,6 +54,11 @@ static RIR page[NSLOT][PAGE_IR];
 static int page_tag[NSLOT];
 static int rir_fd = -1;
 static int nir;
+/* RIR2 records are 20 bytes; RIR8 records are 8 bytes and are expanded into
+ * the normal 20-byte RIR page when a page is mapped (hot loop is unchanged). */
+static int rec_bytes = 20;
+#define REC_CHUNK 32
+static uint8_t recbuf[REC_CHUNK * 8];
 
 /* The page mapped into `cur`, as a pc range [cur_lo, cur_hi).  The dispatch
  * loop tests that range first: a sequential instruction is two subtractions
@@ -261,10 +267,29 @@ static int map_page(int pc)
     int slot = pg & (NSLOT - 1);
 
     if (page_tag[slot] != pg) {
-        if (lseek(rir_fd, 28L + base * 20L, 0) < 0)
+        if (lseek(rir_fd, 28L + (long)base * rec_bytes, 0) < 0)
             return 0;
-        if (read(rir_fd, page[slot], n * 20) != n * 20)
+        if (rec_bytes == 8) {
+            int i;
+            for (i = 0; i < n; i += REC_CHUNK) {
+                int k = n - i < REC_CHUNK ? n - i : REC_CHUNK;
+                int j;
+                if (read(rir_fd, recbuf, k * 8) != k * 8)
+                    return 0;
+                for (j = 0; j < k; j++) {
+                    const uint8_t *p = recbuf + j * 8;
+                    uint32_t w0 = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                                  ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+                    uint32_t w1 = (uint32_t)p[4] | ((uint32_t)p[5] << 8) |
+                                  ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24);
+                    int op, a, b, c, d;
+                    rir8_unpack(w0, w1, &op, &a, &b, &c, &d);
+                    page[slot][i + j] = (RIR){ op, a, b, c, d };
+                }
+            }
+        } else if (read(rir_fd, page[slot], n * 20) != n * 20) {
             return 0;
+        }
         page_tag[slot] = pg;
     }
     cur = page[slot];
@@ -298,7 +323,11 @@ static int load_rir(const char *path)
     rir_fd = open(path);
     if (rir_fd < 0)
         return -1;
-    if (read(rir_fd, hdr, 28) != 28 || hdr[0] != 0x32524952u)
+    if (read(rir_fd, hdr, 28) != 28)
+        goto bad;
+    if (hdr[0] == RIR8_MAGIC)
+        rec_bytes = 8;
+    else if (hdr[0] != 0x32524952u)
         goto bad;
     m = (int)hdr[1];
     gs = (int)hdr[2];
@@ -326,9 +355,9 @@ static int load_rir(const char *path)
      * Refuse a header that claims more bytes than the file holds, so a
      * truncated image still fails at load time rather than mid-run. */
     fsize = lseek(rir_fd, 0, 2);
-    if (fsize < 28L + (long)m * 20 + (long)nfunc * 4 + ss + as)
+    if (fsize < 28L + (long)m * rec_bytes + (long)nfunc * 4 + ss + as)
         goto bad;
-    if (lseek(rir_fd, 28L + (long)m * 20, 0) < 0)
+    if (lseek(rir_fd, 28L + (long)m * rec_bytes, 0) < 0)
         goto bad;
     for (i = 0; i < nfunc; i++) {
         uint32_t v;
