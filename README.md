@@ -58,8 +58,9 @@ The C tests write extensionless images and let `rvm` detect them by the
   unary `!` and `-`; integer constant folding covers the arithmetic,
   comparison and logical forms.
 - Optimizer: integer and Q16.16 constant folding, straight-line copy
-  propagation, dead pure definitions, NOP compaction with branch remap, and
-  while-loop integer-bound hoisting.
+  propagation, unreachable-tail and fallthrough-branch cleanup, dead pure
+  definitions, NOP compaction with branch remap, and while-loop integer-bound
+  hoisting.
 - `tests/benchfib.c` / `tests/benchloop.c` are manual on-board speed
   benchmarks (uptime-based), not part of the golden runner.
 - `src/rcc/rcc.c` compiles RIR8 to a TinyOS-loadable native ELF and a stored-
@@ -81,13 +82,17 @@ Same source, timed with `uptime()` around the workload:
 
 | workload | csc + rvm | native rcc |
 |---|---:|---:|
-| recursive `fib(24)` | 205 ms | 48 ms |
-| 10,000,000-iteration loop | 4256 ms | 451 ms |
+| recursive `fib(24)` | 205 ms | 47 ms |
+| 10,000,000-iteration loop | 4256 ms | 328 ms |
 
 `tests/benchfib.c` and `tests/benchloop.c` are the manual benchmark sources.
-Native `rcc` is about 4.3x faster than `rvm` on recursion and 9.4x faster on
+Native `rcc` is about 4.4x faster than `rvm` on recursion and 13x faster on
 the tight loop; the recursive case is dominated by call/prologue traffic, while
-the tight-loop case now hoists its integer loop bound outside the loop.  The
+the tight-loop case hoists its integer loop bound outside the loop and uses a
+single taken RV32 branch per iteration (targets within ±4 KiB relax from an
+inverted branch over `JAL` to one direct `Bcc`).  `csc` also drops the
+unreachable default return after an explicit return.  A same-board A/B measured
+`benchloop` 458 -> 328 ms and `fib(24)` 48 -> 47 ms (host-built images).  The
 `rvm` figures include lazy-PC/chunk-local dispatch, decode-time branch-target
 precompute, single-pass fusion of hot loop/call/return sequences (including
 the field-packed full `JGE + ADD+INC+JMP` loop tail and `JGE_I+RET` base

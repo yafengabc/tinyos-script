@@ -582,7 +582,7 @@ static int pc_label_for(int pc)
     if (pc < 0 || pc >= PC_MAX)
         die("pc out of range");
     if (pc_label[pc] != PC_LABEL_NONE) {
-        int lbl = (int)pc_label[pc];
+        int lbl = PC_LABEL_GET(pc);
         if (emit_pass == 2 && !LABEL_BIT(label_seen, lbl)) {
             l = alloc_label();
             LABEL_SET(label_seen, lbl);

@@ -3111,6 +3111,27 @@ static void copy_prop(void)
  * the instruction with NOP instead of removing it. */
 static int rir_pure(int op);
 
+/* Clear straight-line code after an unconditional transfer until the next
+ * possible branch target.  This removes unreachable default returns and the
+ * code after them without changing target indexes. */
+static void trim_unreachable(void)
+{
+    char target[IR_MAX];
+    int dead = 0;
+
+    mark_targets(target);
+    for (int i = 0; i < nir; i++) {
+        if (target[i])
+            dead = 0;
+        if (dead) {
+            ir[i].op = R_NOP;
+            continue;
+        }
+        if (ir[i].op == R_JMP || ir[i].op == R_RET || ir[i].op == R_HALT)
+            dead = 1;
+    }
+}
+
 static void peephole(void)
 {
     char target[IR_MAX];
@@ -3122,6 +3143,18 @@ static void peephole(void)
         int d = rir_dest_field(&ir[i]);
         int v, f[3], n;
 
+        if (ir[i].op == R_JMP && ir[i].a == i + 1) {
+            ir[i].op = R_NOP;
+            continue;
+        }
+        if (ir[i].op == R_JZ && ir[i].b == i + 1) {
+            ir[i].op = R_NOP;
+            continue;
+        }
+        if (branch_is_fused(ir[i].op) && ir[i].c == i + 1) {
+            ir[i].op = R_NOP;
+            continue;
+        }
         if (d < 0) continue;
         if (!rir_pure(ir[i].op)) continue;   /* never drop stores/calls/prints */
         v = rir_get(&ir[i], d);
@@ -3619,6 +3652,7 @@ static void parse_function(int pass, int rtype, int rstruct, const char *name, i
         emit(R_RET, z, 0, 0, 0);
     }
     copy_prop();
+    trim_unreachable();
     peephole();
     dce();
     compact();

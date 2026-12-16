@@ -32,10 +32,14 @@ After a function body is parsed:
 
 1. constant folding (integers and Q16.16) happens in the parser;
 2. straight-line copy propagation (`copy_prop`);
-3. peephole rewrites (`peephole`);
-4. dead pure definitions (`dce`);
-5. NOP compaction with branch remap (`compact`);
-6. register allocation (`regalloc_one`) with spill slots through
+3. unreachable straight-line code after `JMP`/`RET`/`HALT` is cleared until
+   the next possible branch target (`trim_unreachable`); this removes the
+   parser's appended default `return` when the body already returns;
+4. peephole rewrites (`peephole`), including fallthrough branches whose target
+   is the next instruction;
+5. dead pure definitions (`dce`);
+6. NOP compaction with branch remap (`compact`);
+7. register allocation (`regalloc_one`) with spill slots through
    `LOADL`/`STOREL`.
 
 At code generation, a `while` comparison whose RHS is an integer literal keeps

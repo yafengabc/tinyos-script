@@ -87,14 +87,22 @@ register allocator's spill slots, starting after the nine RIR slots.
 
 ## Code generation
 
-- **Two passes.**  Pass 1 emits sizes only; pass 2 emits bytes.  Every helper
-  has a fixed size in both passes (`e_la` always emits `movw` *and* `movt`).
+- **Two passes, plus RV32 branch layout.**  Pass 1 emits sizes and labels;
+  pass 2 emits bytes.  On RV32 a layout pass runs between them for branch
+  relaxation: a conditional branch whose first-pass target distance fits
+  `-4096..4094` is marked in the spare high bit of its 16-bit `pc_label[]`
+  entry and emitted as one direct `Bcc` (4 bytes) instead of an inverted
+  branch over `JAL` (8 bytes).  Relaxing only shrinks instructions, so the
+  final distance cannot leave range; larger targets keep the inverted
+  `Bcc`/`JAL` pair for the full ±1 MiB range.  Helper and Thumb-2 code has
+  fixed sizes (`e_la` always emits `movw` *and* `movt`).
 - **Labels.**  One label per IR instruction is allocated in order, so branch
   targets are link-time offsets.  `LABEL_MAX` therefore bounds the program as
   much as `PC_MAX` does.
-- **Branches.**  Thumb-2 uses `B.W` (卤16 MiB), `Bcc.W` (卤1 MiB) and `BL`
-  (卤16 MiB); RV32 uses `JAL`/`B<cond>` with an inverted near branch where
-  needed.
+- **Branches.**  Thumb-2 uses `B.W` (±16 MiB), `Bcc.W` (±1 MiB) and `BL`
+  (±16 MiB); RV32 uses `JAL` for unconditional jumps and a direct `Bcc`
+  when the target fits ±4 KiB, falling back to an inverted near branch over
+  `JAL` otherwise.
 - **Address materialisation.**  RV32 uses `auipc`+`addi`.  Thumb-2 has no
   cheap PC-relative 32-bit address, so `e_la` does `bl .+4` (LR := next
   instruction), clears the Thumb bit, and adds the link-time delta with
@@ -116,6 +124,12 @@ register allocator's spill slots, starting after the nine RIR slots.
 - **Float.**  Q16.16 only: `smull` for multiply, a 16-step shift/subtract loop
   for divide.  `print(float)` prints up to four decimals with trailing zeros
   removed; `printf("%.Nf")` keeps exactly N digits.
+
+With `csc`'s unreachable-tail cleanup and RV32 near-branch relaxation,
+`benchloop` native text is 372 B (was 388 B) and `benchfib` is 488 B (was
+516 B); the hoisted loop condition executes one `bge` per iteration instead of
+`blt` + `j`.  A same-board ESP32-C3 A/B measured `benchloop` 458 -> 328 ms and
+`fib(24)` 48 -> 47 ms (host-built images, same board session).
 
 ## Limits
 
@@ -150,7 +164,7 @@ tables are kept narrow: pass-2 `label_seen`/`label_used` are bitsets (2 KiB
 each instead of 16 KiB bytes), `pc_label` and label references are signed
 16-bit indices, and function PC/order/argc tables are 16-bit; `label_off` stays
 32-bit because board text can reach 128 KiB.  On the board `rcc.o` is now about
-`.text 24.4 KiB`, `.data 12`, `.bss 110,808 B` (up from 67,800 B for the
+`.text 24.4 KiB`, `.data 12`, `.bss 110,812 B` (up from 67,800 B for the
 8192-IR/16384-label tables, still well below the old 102,612 B at 4096/8192;
 the roughly 127 KiB span rounds to a 128 KiB window) with `PC_MAX=8192`/
 `LABEL_MAX=16384`.

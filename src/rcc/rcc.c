@@ -84,6 +84,8 @@ static int text_len;
 static int out_len;
 static const char *out_path;
 static int emit_pass;
+static int rcc_repass;      /* RV32 branch-relaxation layout pass */
+static int emit_pc;         /* current IR pc during emit_insn */
 static int out_fd;
 
 static int nir;
@@ -111,6 +113,15 @@ static int label_total;
 static int label_base;
 static label_ref_t pc_label[PC_MAX];
 static label_ref_t func_label[FUNC_MAX];
+#if defined(__riscv) || defined(__arm__)
+#define PC_LABEL_SHORT_BIT 0x4000u
+#define PC_LABEL_INDEX_MASK 0x3fffu
+#else
+#define PC_LABEL_SHORT_BIT 0x40000000u
+#define PC_LABEL_INDEX_MASK 0x3fffffffu
+#endif
+#define PC_LABEL_GET(pc) ((int)((unsigned)pc_label[(pc)] & PC_LABEL_INDEX_MASK))
+#define PC_LABEL_IS_SHORT(pc) (((unsigned)pc_label[(pc)] & PC_LABEL_SHORT_BIT) != 0)
 
 static void die(const char *s)
 {
@@ -229,7 +240,7 @@ static int alloc_label(void)
     int l = label_next++;
     if (l >= LABEL_MAX)
         die("too many labels");
-    if (emit_pass == 2 && l >= label_total)
+    if ((emit_pass == 2 || rcc_repass) && l >= label_total)
         die("label order mismatch");
     if (l >= label_total) {
         label_off[l] = -1;
@@ -246,7 +257,7 @@ static int new_label(void)
 static void bind_label(int l)
 {
     label_off[l] = text_len;
-    if (emit_pass == 2)
+    if (emit_pass == 2 || rcc_repass)
         LABEL_SET(label_seen, l);
 }
 
@@ -696,7 +707,17 @@ static void generate(void)
     label_base = label_next;
 
     emit_pass = 1;
+    rcc_repass = 0;
     rcc_arch_emit_body();
+#if defined(__riscv) || defined(RCC_ARCH_RV32)
+    rcc_arch_relax_branches();
+    rcc_repass = 1;
+    label_next = label_base;
+    memset(label_seen, 0, sizeof label_seen);
+    memset(label_used, 0, sizeof label_used);
+    rcc_arch_emit_body();
+    rcc_repass = 0;
+#endif
     text_final = text_len;
 
     {

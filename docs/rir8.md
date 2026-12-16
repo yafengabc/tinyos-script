@@ -129,11 +129,11 @@ Image sizes after the 32-byte header/u16 function table:
 
 | case | RIR2 (main) | RIR8 | ratio |
 |---|---:|---:|---:|
-| `arith` | 532 | 234 | 44.0% |
-| `fib24` | 396 | 180 | 45.5% |
-| `bloop3` | 232 | 114 | 49.1% |
-| `bigir` | 28,864 | 11,578 | 40.1% |
-| `hugeir` | 59,112 | 23,678 | 40.1% |
+| `arith` | 532 | 218 | 41.0% |
+| `fib24` | 396 | 148 | 37.4% |
+| `bloop3` | 232 | 106 | 45.7% |
+| `bigir` | 28,864 | 11,114 | 38.5% |
+| `hugeir` | 59,112 | 23,182 | 39.2% |
 
 Runtime speed is now at or slightly better than main RIR2 on these tests
 because the decoded chunk cache removes per-instruction unpacking, while page
@@ -172,8 +172,8 @@ inside the declared 8 KiB stack.
 `deep40` with 41 call frames), and runs the same cases through `rcc` to native
 ELF/LZ4TOS with `check_tos` validation.  On the C3, board `csc -> rcc` native
 round-trips were verified for `/tests/cover.c`, `bigarray`, `spillover` and
-`deep40`, plus the host-built 2948-IR `hugeir` image (16,636 B native text,
-3041 labels, output `1536`).  The command-line tests `args`/`args2` were run
+`deep40`, plus the host-built 2886-IR `hugeir` image (16,264 B native text,
+2979 labels, output `1536`).  The command-line tests `args`/`args2` were run
 end-to-end through RV32 QEMU (`csc -> rvm` and `csc -> rcc -> native` with
 `-l foo`), matching `argc=3`, each argument and the `-l` result; the Thumb-1
 and Thumb-2 native outputs for both argv forms were checked against `rvm` for
@@ -270,16 +270,16 @@ In `-s`/benchmark mode, `rvm` appends packed-page and decoded-chunk miss
 counters to its summary:
 
 ```text
-result=66 ir=2948 reps=1 exec_ms=0 page_miss=13 chunk_miss=35
+result=66 ir=2886 reps=1 exec_ms=0 page_miss=13 chunk_miss=34
 ```
 
 - `page_miss` counts packed 8-byte page loads into the stack page cache;
 - `chunk_miss` counts 128-instruction decoded-window fills.
 
-Small single-chunk programs show `page_miss=1 chunk_miss=1` (`bloop3` 10 IR,
-`fib24` 18 IR); `bigir` (1436 IR, 6 pages) reports `page_miss=6
-chunk_miss=27`, and `hugeir` (2948 IR, 12 pages, plus call/return traffic)
-reports `page_miss=13 chunk_miss=35` on the host 8-slot page cache.  These
+Small single-chunk programs show `page_miss=1 chunk_miss=1` (`bloop3` 9 IR,
+`fib24` 14 IR); `bigir` (1378 IR, 6 pages) reports `page_miss=6
+chunk_miss=20`, and `hugeir` (2886 IR, 12 pages, plus call/return traffic)
+reports `page_miss=13 chunk_miss=34` on the host 8-slot page cache.  These
 counters are the board-side diagnostic for deciding whether CPU-bound time is
 dominated by page loads or chunk re-decodes (and whether `DCHUNK`/slot count
 needs tuning).

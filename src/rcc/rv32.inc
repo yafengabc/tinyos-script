@@ -115,8 +115,8 @@ static int pc_label_for(int pc)
     if (pc < 0 || pc >= PC_MAX)
         die("pc out of range");
     if (pc_label[pc] != PC_LABEL_NONE) {
-        int lbl = (int)pc_label[pc];
-        if (emit_pass == 2 && !LABEL_BIT(label_seen, lbl)) {
+        int lbl = PC_LABEL_GET(pc);
+        if ((emit_pass == 2 || rcc_repass) && !LABEL_BIT(label_seen, lbl)) {
             l = alloc_label();
             LABEL_SET(label_seen, lbl);
             if (l != lbl)
@@ -182,6 +182,10 @@ static void e_branch_to(int f3, int rs1, int rs2, int label)
 static void cond_jump(int inv_f3, int rs1, int rs2, int target)
 {
     int skip = new_label();
+    if (PC_LABEL_IS_SHORT(emit_pc)) {
+        e_branch_to(inv_f3 ^ 1, rs1, rs2, target);
+        return;
+    }
     e_branch_to(inv_f3, rs1, rs2, skip);
     e_j(target);
     bind_label(skip);
@@ -190,6 +194,10 @@ static void cond_jump(int inv_f3, int rs1, int rs2, int target)
 static void cond_jump_zero(int rs, int target)
 {
     int skip = new_label();
+    if (PC_LABEL_IS_SHORT(emit_pc)) {
+        e_branch_to(0, rs, X_ZERO, target);
+        return;
+    }
     e_branch_to(1, rs, X_ZERO, skip);     /* bne rs, zero, skip */
     e_j(target);
     bind_label(skip);
@@ -207,7 +215,8 @@ static int func_label_for(int fid)
 {
     int l;
     if (func_label[fid] >= 0) {
-        if (emit_pass == 2 && !LABEL_BIT(label_seen, func_label[fid])) {
+        if ((emit_pass == 2 || rcc_repass) &&
+            !LABEL_BIT(label_seen, func_label[fid])) {
             l = alloc_label();
             LABEL_SET(label_seen, func_label[fid]);
             if (l != func_label[fid])
@@ -498,6 +507,7 @@ static int divisor_known_nonzero(int fid, int pc, int divisor)
 static void emit_insn(int fid, int pc)
 {
     int op = ir_op(pc);
+    emit_pc = pc;
     int a = ir_a(pc), b = ir_b(pc), c = ir_c(pc), d = ir_d(pc);
     int rd, rs1, rs2;
     switch (op) {
@@ -839,7 +849,7 @@ static void emit_function(int fid)
     emit_prologue(fid, frame, max_argc[fid], save);
     for (pc = func_start[fid]; pc < func_end[fid]; pc++) {
         int l = pc_label_for(pc);
-        if (label_off[l] < 0)
+        if (rcc_repass || label_off[l] < 0)
             bind_label(l);
         emit_insn(fid, pc);
     }
@@ -1623,6 +1633,37 @@ static void emit_rir_args_copy(void)
     e_addi(X_T0, X_T0, 1);
     e_j(loop);
     bind_label(done);
+}
+
+static void rcc_arch_relax_branches(void)
+{
+    int pc;
+    for (pc = 0; pc < nir; pc++) {
+        int op = ir_op(pc);
+        int target;
+        if (op == R_JZ)
+            target = ir_b(pc);
+        else if (op >= R_JLT && op <= R_JNE_I)
+            target = ir_c(pc);
+        else
+            continue;
+        if (target < 0 || target >= nir)
+            continue;
+        if (pc_label[pc] == PC_LABEL_NONE ||
+            pc_label[target] == PC_LABEL_NONE)
+            continue;
+        {
+            int sl = PC_LABEL_GET(pc);
+            int tl = PC_LABEL_GET(target);
+            int off;
+            if (label_off[sl] < 0 || label_off[tl] < 0)
+                continue;
+            off = label_off[tl] - label_off[sl];
+            if (off >= -4096 && off <= 4094)
+                pc_label[pc] = (label_ref_t)((unsigned)pc_label[pc] |
+                                             PC_LABEL_SHORT_BIT);
+        }
+    }
 }
 
 void rcc_arch_emit_body(void)
