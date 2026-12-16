@@ -43,8 +43,9 @@ python tools/test.py              # 49 golden cases through RIR8 + rvm/rcc
    `ARG/CALL` and small `DEC`/`SUBI` prefixes into `CALL`, `ADD+RET`, and
    `JGE_I+RET` base cases) while leaving the original records in place so
    branches targeting an interior instruction still work.  The fused
-   `JGE` loop tail packs its compare, ADD and INC register indices into the
-   record fields so the hot handler needs no extra tail-record loads.
+   `JGE` loop tail keeps the compare registers raw and packs the ADD/INC
+   operands and target offset into the other record fields so the hot handler
+   needs no extra tail-record loads and minimal unpacking.
    Same-chunk returns pack the caller chunk base, byte offset and destination
    register into `frame_ret` and resume without a division; cross-chunk
    returns fall back to `retarget`.  CALL/RET no longer maintain a spill
@@ -144,7 +145,7 @@ faults read 8B records instead of 20B:
 | `bloop3` x20 | 155 ms | 145 ms |
 | `hugeir` x5 | ~0 ms | ~0 ms |
 
-Host object size of the pure RIR8 `rvm` (`gcc -O2 -fwrapv`): `.text 10,336`,
+Host object size of the pure RIR8 `rvm` (`gcc -O2 -fwrapv`): `.text 10,256`,
 `.data 16`, `.bss 22,528` (the BSS includes the 5,160-byte decoded windows
 and the raised global/frame tables; the host page cache is on the stack).
 
@@ -154,7 +155,7 @@ estimate):
 
 | | main RIR2 `rvm` | RIR8 `rvm` |
 |---|---:|---:|
-| `.text` | — | 8,644 B |
+| `.text` | — | 8,616 B |
 | `.data` | — | 4 B |
 | board `.bss` | ~19.8 KB | **22,124 B (~21.6 KiB)** |
 | stack | 8 KiB | 8 KiB |
@@ -187,8 +188,8 @@ per-rep in parentheses.
 
 | case | `335cb8e` dispatch cleanup | current |
 |---|---:|---:|
-| recursive `fib(24)` | 306 ms | 204 ms (~33% faster) |
-| 10,000,000-iteration `benchloop` | 9529 ms | 4387 ms (~54% faster) |
+| recursive `fib(24)` | 306 ms | 205 ms (~33% faster) |
+| 10,000,000-iteration `benchloop` | 9529 ms | 4256 ms (~55% faster) |
 
 The current `fib(24)` and `benchloop` runs both report
 `page_miss=1 chunk_miss=1`.  A same-board re-measure of `335cb8e` gave
@@ -197,12 +198,13 @@ The current `fib(24)` and `benchloop` runs both report
 hot loop/call/return sequences into single decoded records, and resumes
 same-chunk returns from packed chunk-offset return addresses.  The recursive
 base-case `JGE_I+RET` pair is also fused, the hot `JGE + ADD+INC+JMP` loop
-tail runs as one decoded instruction with field-packed operands, CALL/RET no
-longer maintain a spill pointer unless `LOADL/STOREL` actually appears, and
-the frame arrays split regs/spills so frame indexing is a single shift.  The
-board also matched host output on `fib24` (204 ms), `bloop3` (440 ms), `bigir`
-(9 ms, `page_miss=12 chunk_miss=27`) and `hugeir` (14 ms, `page_miss=17
-chunk_miss=35`), covering cross-chunk branches, calls and refills.  The
+tail runs as one decoded instruction with field-packed operands and raw
+compare registers, CALL/RET no longer maintain a spill pointer unless
+`LOADL/STOREL` actually appears, and the frame arrays split regs/spills so
+frame indexing is a single shift.  The board also matched host output on
+`fib24` (205 ms), `bloop3` (427 ms), `bigir` (9 ms, `page_miss=12
+chunk_miss=27`) and `hugeir` (14 ms, `page_miss=17 chunk_miss=35`), covering
+cross-chunk branches, calls and refills.  The
 decoded-chunk cache still keeps large multi-page cases about 4x faster than
 mainline RIR2, and the 20-byte decoded `RIR` layout is why the window is now
 32 KiB instead of the earlier 28 KiB; only about 196 bytes remain before the

@@ -490,10 +490,8 @@ static int map_chunk(int pc)
                              (((unsigned)inc->a & 0xf) << 12) |
                              (((unsigned)inc->d & 0xf) << 16) |
                              (tail << 20));
-                q->a = ((unsigned)q->a & 0xf) |
-                       (((unsigned)q->b & 0xf) << 4);
-                q->b = exit_target;
-                q->d = exit_rel;
+                q->d = (int)(((unsigned)exit_target & 0xffff) |
+                             (((unsigned)exit_rel & 0xffff) << 16));
                 q->op = R_JGE_TAIL;
             }
         }
@@ -1136,19 +1134,24 @@ int main(int argc, char **argv)
                 ret = r[q.a];
                 goto do_ret;
             case R_JGE_TAIL: {
-                unsigned packed = (unsigned)q.a;
-                if (r[packed & 0xf] >= r[(packed >> 4) & 0xf])
-                    JUMP_DECODED(q.b, q.d);
-                packed = (unsigned)q.c;
-                r[(packed >> 8) & 0xf] =
-                    r[packed & 0xf] + r[(packed >> 4) & 0xf];
-                r[(packed >> 16) & 0xf] =
-                    r[(packed >> 12) & 0xf] + 1;
+                if (r[q.a] >= r[q.b]) {
+                    unsigned ex = (unsigned)q.d;
+                    int exit_target = (int)(int16_t)(ex & 0xffffu);
+                    int exit_rel = (int)(int16_t)(ex >> 16);
+                    JUMP_DECODED(exit_target, exit_rel);
+                }
                 {
-                    unsigned tail = packed >> 20;
-                    if (tail != 0xfffu) {
-                        ip = (RIR *)((char *)chunk + tail);
-                        continue;
+                    unsigned packed = (unsigned)q.c;
+                    r[(packed >> 8) & 0xf] =
+                        r[packed & 0xf] + r[(packed >> 4) & 0xf];
+                    r[(packed >> 16) & 0xf] =
+                        r[(packed >> 12) & 0xf] + 1;
+                    {
+                        unsigned tail = packed >> 20;
+                        if (tail != 0xfffu) {
+                            ip = (RIR *)((char *)chunk + tail);
+                            continue;
+                        }
                     }
                 }
                 pc = chunk_lo + ip[2].a + 3 +
