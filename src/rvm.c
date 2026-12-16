@@ -38,11 +38,11 @@ enum {
     NAT_YIELD, NAT_READY, NAT_ARGC, NAT_ARGV
 };
 
-/* Decoded instruction: all five fields are 32-bit.  The dispatcher used to
- * sign-extend 16-bit c/d on every instruction, and the shorter fields saved
- * nothing on RV32.  Array lengths in LOADA/STOREA/STOREA_I are unsigned
- * 16-bit, so those sites cast via uint16_t. */
-typedef struct { int op; int a, b, c, d; } RIR;
+/* Experimental compact decoded instruction (16 B): a/b stay 32-bit for
+ * wide immediates/offsets, c/d are 16-bit and op is 16-bit.  Array lengths
+ * in LOADA/STOREA/STOREA_I remain unsigned 16-bit via casts. */
+typedef struct { int a, b; int16_t c, d, op, pad; } RIR;
+_Static_assert(sizeof(RIR) == 16, "compact decoded RIR must be 16 bytes");
 typedef struct { uint32_t w0, w1; } IR8;
 #include "rir8.h"
 
@@ -410,7 +410,12 @@ static int map_chunk(int pc)
                 int target = j + 1 + rel;
                 q->d = (unsigned)target < (unsigned)cnt
                            ? target * (int)sizeof(RIR) : -1;
-            } else if (op == R_CALL || op == R_RET) {
+            } else if (op == R_CALL) {
+                int dst = q->b, argc = q->c;
+                q->b = 0;
+                q->c = (int16_t)dst;
+                q->d = (int16_t)argc;
+            } else if (op == R_RET) {
                 q->d = -1;
             }
         }
@@ -423,9 +428,13 @@ static int map_chunk(int pc)
                 if (j + 2 < cnt && next->op == R_INC &&
                     dcache[slot][j + 2].op == R_JMP) {
                     RIR *jmp = &dcache[slot][j + 2];
-                    unsigned target = jmp->d >= 0 ? (unsigned)jmp->d : 0xffffu;
-                    q->c = (int)(((unsigned)next->a << 24) |
-                                 ((unsigned)next->d << 16) | target);
+                    unsigned packed = ((unsigned)q->a & 0xf) |
+                                      (((unsigned)q->b & 0xf) << 4) |
+                                      (((unsigned)q->d & 0xf) << 8) |
+                                      (((unsigned)next->a & 0xf) << 12) |
+                                      (((unsigned)next->d & 0xf) << 16);
+                    q->a = (int)packed;
+                    q->b = jmp->d;
                     q->op = R_ADD_INC_JMP;
                 } else if (next->op == R_RET && next->a == q->d) {
                     q->c = q->d;
@@ -436,24 +445,26 @@ static int map_chunk(int pc)
                 q->c = next->d;
                 q->op = R_INC_JMP;
             } else if (q->op == R_ARG && next->op == R_CALL) {
-                q->d = ((q->a & 0xf) << 8) | (q->b & 0xf);
+                unsigned meta = 1u | (((unsigned)q->a & 0xf) << 2) |
+                                (((unsigned)q->b & 0xf) << 6);
                 q->a = next->a;
-                q->b = next->b;
+                q->b = (int)meta;
                 q->c = next->c;
+                q->d = next->d;
                 q->op = R_CALL;
             } else if (q->op == R_DEC && j + 2 < cnt &&
                        next->op == R_ARG &&
                        dcache[slot][j + 2].op == R_CALL) {
                 RIR *arg = next;
                 RIR *c = &dcache[slot][j + 2];
-                q->d = (int)(0x40000000u |
-                             (((unsigned)q->a & 0xf) << 16) |
-                             (((unsigned)q->d & 0xf) << 12) |
-                             (((unsigned)arg->a & 0xf) << 8) |
-                             ((unsigned)arg->b & 0xf));
+                unsigned meta = 2u | (((unsigned)arg->a & 0xf) << 2) |
+                                (((unsigned)arg->b & 0xf) << 6) |
+                                (((unsigned)q->a & 0xf) << 10) |
+                                (((unsigned)q->d & 0xf) << 14);
                 q->a = c->a;
-                q->b = c->b;
+                q->b = (int)meta;
                 q->c = c->c;
+                q->d = c->d;
                 q->op = R_CALL;
             } else if (q->op == R_SUBI && q->b >= -32768 &&
                        q->b <= 32767 && j + 2 < cnt &&
@@ -461,16 +472,15 @@ static int map_chunk(int pc)
                        dcache[slot][j + 2].op == R_CALL) {
                 RIR *arg = next;
                 RIR *c = &dcache[slot][j + 2];
-                unsigned packed = (((unsigned)q->a & 0xf) << 24) |
-                                  (((unsigned)q->d & 0xf) << 28) |
-                                  (((unsigned)q->b & 0xffff) << 8) |
-                                  ((unsigned)c->c & 0xff);
-                q->c = (int)packed;
-                q->d = (int)(0x20000000u |
-                             (((unsigned)arg->a & 0xf) << 8) |
-                             ((unsigned)arg->b & 0xf));
-                q->a = c->a;
-                q->b = c->b;
+                unsigned meta = 3u | (((unsigned)arg->a & 0xf) << 2) |
+                                (((unsigned)arg->b & 0xf) << 6) |
+                                (((unsigned)q->a & 0xf) << 10) |
+                                (((unsigned)q->d & 0xf) << 14);
+                q->a = (c->a & 0x1ff) |
+                       (((unsigned)q->b & 0xffffu) << 9);
+                q->b = (int)meta;
+                q->c = c->c;
+                q->d = c->d;
                 q->op = R_CALL;
             } else if (q->op == R_JGE_I && next->op == R_RET &&
                        next->a == q->a) {
@@ -481,17 +491,20 @@ static int map_chunk(int pc)
                        dcache[slot][j + 3].op == R_JMP) {
                 RIR *inc = &dcache[slot][j + 2];
                 RIR *jmp = &dcache[slot][j + 3];
-                int exit_target = q->d;
-                int exit_rel = q->c;
+                int cmp_a = q->a, cmp_b = q->b;
+                int exit_target = q->d, exit_rel = q->c;
                 unsigned tail = jmp->d >= 0 ? (unsigned)jmp->d : 0xfffu;
-                q->c = (int)(((unsigned)next->a & 0xf) |
-                             (((unsigned)next->b & 0xf) << 4) |
-                             (((unsigned)next->d & 0xf) << 8) |
-                             (((unsigned)inc->a & 0xf) << 12) |
-                             (((unsigned)inc->d & 0xf) << 16) |
-                             (tail << 20));
-                q->d = (int)(((unsigned)exit_target & 0xffff) |
-                             (((unsigned)exit_rel & 0xffff) << 16));
+                unsigned packed = ((unsigned)next->a & 0xf) |
+                                  (((unsigned)next->b & 0xf) << 4) |
+                                  (((unsigned)next->d & 0xf) << 8) |
+                                  (((unsigned)inc->a & 0xf) << 12) |
+                                  (((unsigned)inc->d & 0xf) << 16) |
+                                  (tail << 20);
+                q->a = (int)packed;
+                q->b = (int)(((unsigned)exit_target & 0xffffu) |
+                             (((unsigned)exit_rel & 0xffffu) << 16));
+                q->c = (int16_t)cmp_a;
+                q->d = (int16_t)cmp_b;
                 q->op = R_JGE_TAIL;
             }
         }
@@ -874,37 +887,44 @@ int main(int argc, char **argv)
             case R_PRINTV: if (verbose) putint(r[q.a]); break;
             case R_ARG: argbuf[q.a] = r[q.b]; break;
             case R_CALL: {
-                int nargs = q.c;
-                if (q.d >= 0) {
-                    unsigned ud = (unsigned)q.d;
-                    if (ud & 0x40000000u) {
-                        r[(ud >> 12) & 0xf] = r[(ud >> 16) & 0xf] - 1;
+                int func = q.a & 0x1ff;
+                int nargs = q.d;
+                int dst = q.c;
+                if (q.b) {
+                    unsigned meta = (unsigned)q.b;
+                    int mode = (int)(meta & 3u);
+                    int argix = (int)((meta >> 2) & 0xf);
+                    int argsrc = (int)((meta >> 6) & 0xf);
+                    if (mode == 2) {
+                        int ps = (int)((meta >> 10) & 0xf);
+                        int pd = (int)((meta >> 14) & 0xf);
+                        r[pd] = r[ps] - 1;
                         ip += 2;
-                    } else if (ud & 0x20000000u) {
-                        unsigned uc = (unsigned)q.c;
-                        nargs = (int)(uc & 0xffu);
-                        r[(uc >> 28) & 0xf] =
-                            r[(uc >> 24) & 0xf] - (int)(int16_t)(uc >> 8);
+                    } else if (mode == 3) {
+                        int ps = (int)((meta >> 10) & 0xf);
+                        int pd = (int)((meta >> 14) & 0xf);
+                        int imm = (int)(int16_t)((unsigned)q.a >> 9);
+                        r[pd] = r[ps] - imm;
                         ip += 2;
                     } else {
                         ip++;
                     }
-                    argbuf[(ud >> 8) & 0xf] = r[ud & 0xf];
+                    argbuf[argix] = r[argsrc];
                 }
-                if (q.a < 0 || q.a >= nfunc) { puts("rvm: bad call\n"); return 1; }
+                if ((unsigned)func >= (unsigned)nfunc) { puts("rvm: bad call\n"); return 1; }
                 if (nframe + 1 >= NFRAME) { puts("rvm: call depth\n"); return 1; }
                 nframe++;
                 r = frames.r[nframe];
                 frame_ret[nframe] = (uint32_t)(((unsigned)chunk_lo << 12) |
                     (unsigned)((uintptr_t)ip - (uintptr_t)chunk) |
-                    (((unsigned)q.b & 0xf) << 28));
+                    (((unsigned)dst & 0xf) << 28));
                 if (nargs == 1) {
                     frames.r[nframe][0] = argbuf[0];
                 } else {
                     for (int k = 0; k < nargs && k < 16; k++)
                         frames.r[nframe][k] = argbuf[k];
                 }
-                pc = func_pc[q.a];
+                pc = func_pc[func];
                 goto retarget;
             }
             case R_LOADL:
@@ -938,12 +958,13 @@ int main(int argc, char **argv)
                      (int)(((uintptr_t)ip - (uintptr_t)chunk) / sizeof(RIR));
                 goto retarget;
             case R_ADD_INC_JMP: {
-                unsigned packed = (unsigned)q.c;
-                r[q.d] = r[q.a] + r[q.b];
-                r[(packed >> 16) & 0xffu] =
-                    r[(packed >> 24) & 0xffu] + 1;
-                if ((packed & 0xffffu) != 0xffffu) {
-                    ip = (RIR *)((char *)chunk + (packed & 0xffffu));
+                unsigned packed = (unsigned)q.a;
+                r[(packed >> 8) & 0xf] =
+                    r[packed & 0xf] + r[(packed >> 4) & 0xf];
+                r[(packed >> 16) & 0xf] =
+                    r[(packed >> 12) & 0xf] + 1;
+                if (q.b >= 0) {
+                    ip = (RIR *)((char *)chunk + q.b);
                     continue;
                 }
                 pc = chunk_lo + ip[1].a + 2 +
@@ -1134,14 +1155,14 @@ int main(int argc, char **argv)
                 ret = r[q.a];
                 goto do_ret;
             case R_JGE_TAIL: {
-                if (r[q.a] >= r[q.b]) {
-                    unsigned ex = (unsigned)q.d;
+                if (r[q.c] >= r[q.d]) {
+                    unsigned ex = (unsigned)q.b;
                     int exit_target = (int)(int16_t)(ex & 0xffffu);
                     int exit_rel = (int)(int16_t)(ex >> 16);
                     JUMP_DECODED(exit_target, exit_rel);
                 }
                 {
-                    unsigned packed = (unsigned)q.c;
+                    unsigned packed = (unsigned)q.a;
                     r[(packed >> 8) & 0xf] =
                         r[packed & 0xf] + r[(packed >> 4) & 0xf];
                     r[(packed >> 16) & 0xf] =
