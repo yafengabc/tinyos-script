@@ -261,18 +261,72 @@ static int func_label_for(int fid)
 
 static label_ref_t func_epi[FUNC_MAX];
 
+/* RV32 frame size and packed callee-save layout.  Without spill slots the
+ * frame only needs the link register and the registers actually saved, packed
+ * from offset 0.  Spill slots still start at the fixed LOCAL_BASE 56. */
+static int rv32_frame_for(int fid, uint16_t save, int calls)
+{
+    int i, n = calls ? 1 : 0;
+
+    if (func_has_spills(fid))
+        return frame_for(fid);
+    for (i = 0; i <= 12; i++)
+        if (save & (uint16_t)(1u << i))
+            n++;
+    if (!n)
+        return 0;
+    return (n * 4 + 15) & ~15;
+}
+
+/* Detect the common C guard `if (arg0 <op> imm) return arg0;` at the entry
+ * of a register-argument function.  The fast path can return a0 before the
+ * prologue saves any callee-saved registers or allocates a frame. */
+static int rv32_fast_entry(int fid)
+{
+    int pc0, pc, op, b;
+
+    if (fid == main_fid || !rcc_reg_args || max_argc[fid] < 1 ||
+        max_argc[fid] > 8)
+        return -1;
+    pc0 = func_start[fid];
+    if (pc0 + 2 >= func_end[fid])
+        return -1;
+    op = ir_op(pc0);
+    if (op < R_JLT_I || op > R_JNE_I || ir_a(pc0) != 0 ||
+        ir_c(pc0) != pc0 + 2)
+        return -1;
+    if (ir_op(pc0 + 1) != R_RET || ir_a(pc0 + 1) != 0)
+        return -1;
+    b = ir_b(pc0);
+    (void)b;
+    for (pc = pc0; pc < func_end[fid]; pc++) {
+        int o = ir_op(pc), t = -1;
+        if (o == R_LOADD || o == R_STORED)
+            return -1;
+        if (o == R_JMP) t = ir_a(pc);
+        else if (o == R_JZ) t = ir_b(pc);
+        else if (o >= R_JLT && o <= R_JNE_I) t = ir_c(pc);
+        if (t == pc0 || t == pc0 + 1)
+            return -1;
+    }
+    return pc0;
+}
+
 static void emit_prologue(int fid, int frame, int argc, uint16_t save,
                           int calls)
 {
-    int i;
-    bind_label(func_label_for(fid));
+    int i, off = 0;
     if (frame)
         e_addi(X_SP, X_SP, -frame);
-    if (calls)
+    if (calls) {
         e_sw(X_RA, 0, X_SP);
+        off = 4;
+    }
     for (i = 0; i <= 12; i++)
-        if (save & (uint16_t)(1u << i))
-            e_sw(rreg(i), 4 + 4 * i, X_SP);
+        if (save & (uint16_t)(1u << i)) {
+            e_sw(rreg(i), off, X_SP);
+            off += 4;
+        }
     if (fid == main_fid && rcc_main_argc) {
         e_la_data(X_T3, data_rir_argc);
         e_lw(rreg(0), 0, X_T3);
@@ -292,12 +346,16 @@ static void emit_prologue(int fid, int frame, int argc, uint16_t save,
 
 static void emit_epilogue_body(int frame, uint16_t save, int calls)
 {
-    int i;
-    if (calls)
+    int i, off = 0;
+    if (calls) {
         e_lw(X_RA, 0, X_SP);
+        off = 4;
+    }
     for (i = 0; i <= 12; i++)
-        if (save & (uint16_t)(1u << i))
-            e_lw(rreg(i), 4 + 4 * i, X_SP);
+        if (save & (uint16_t)(1u << i)) {
+            e_lw(rreg(i), off, X_SP);
+            off += 4;
+        }
     if (frame)
         e_addi(X_SP, X_SP, frame);
     e32(enc_i(0, X_ZERO, X_RA, 0, 0x67));      /* ret */
@@ -703,6 +761,10 @@ static int rv32_index_bounded(int fid, int pc, int idx, int lim)
 }
 
 static int rv32_ptr_active, rv32_ptr_idx, rv32_ptr_exit;
+static int rv32_ptr_header, rv32_ptr_bound;
+static int rv32_magic_reg, rv32_magic_header, rv32_magic_back;
+static int rv32_magic_active;
+static uint32_t rv32_magic_value;
 
 /* unsigned magic M = ceil(2^(32+s) / d) with s = floor(log2 d), computed
  * with 32-bit shifts/subtracts only so the board rcc pulls no 64-bit
@@ -869,6 +931,24 @@ static void rv32_emit_divmod_const(int is_mod, int rd, int rn, int dval,
         uint32_t magic;
         int sh, ok = new_label();
         rv32_udiv_magic(dabs, &magic, &sh);
+        if (rv32_magic_active && magic == rv32_magic_value) {
+            e_mulhu(X_T6, rn, rreg(rv32_magic_reg));
+            if (sh)
+                e_srli(X_T6, X_T6, sh);
+            if (dreg >= 0 && !negd) {
+                e_mul(X_T3, X_T6, dreg);
+            } else {
+                e_li(X_A0, (int32_t)dabs);
+                e_mul(X_T3, X_T6, X_A0);
+            }
+            if (is_mod)
+                e_sub(rd, rn, X_T3);
+            else if (negd)
+                e_sub(rd, X_ZERO, X_T6);
+            else
+                e_mv(rd, X_T6);
+            return;
+        }
         if (nonneg) {
             e_li(X_T6, (int32_t)magic);
             e_mulhu(X_T6, rn, X_T6);
@@ -891,8 +971,12 @@ static void rv32_emit_divmod_const(int is_mod, int rd, int rn, int dval,
         e_srai(X_T3, rn, 31);
         e_xor(X_T5, rn, X_T3);
         e_sub(X_T5, X_T5, X_T3);        /* absn */
-        e_li(X_T6, (int32_t)magic);
-        e_mulhu(X_T6, X_T5, X_T6);
+        if (rv32_magic_active && magic == rv32_magic_value) {
+            e_mulhu(X_T6, X_T5, rreg(rv32_magic_reg));
+        } else {
+            e_li(X_T6, (int32_t)magic);
+            e_mulhu(X_T6, X_T5, X_T6);
+        }
         if (sh)
             e_srli(X_T6, X_T6, sh);     /* q approximate */
         e_li(X_A0, (int32_t)dabs);
@@ -939,12 +1023,82 @@ static int rv32_ptr_preserves_t4(int op)
     }
 }
 
+/* True when RIR register reg may be read on some path starting at pc
+ * before it is overwritten.  The bounded queue keeps this cheap on the board
+ * and conservatively treats paths needing more than 128 visits as live. */
+static int rv32_reg_live_at(int fid, int pc, int reg)
+{
+    uint16_t queue[128];
+    int head = 0, tail = 0;
+
+    if (pc < func_start[fid] || pc >= func_end[fid])
+        return 0;
+    queue[tail++] = (uint16_t)pc;
+    while (head < tail) {
+        int i = queue[head++], op = ir_op(i), vals[4], f[3], n, k, df;
+        vals[0] = ir_a(i); vals[1] = ir_b(i);
+        vals[2] = ir_c(i); vals[3] = ir_d(i);
+        n = ir_used_fields(op, f);
+        for (k = 0; k < n; k++)
+            if (vals[f[k]] == reg)
+                return 1;
+        df = ir_dest_field(op);
+        if (df >= 0 && vals[df] == reg)
+            continue;
+        if (op == R_RET || op == R_HALT)
+            continue;
+        if (op == R_JMP) {
+            int t = ir_a(i);
+            if (t >= 0 && t < func_end[fid]) {
+                int q, seen = 0;
+                for (q = 0; q < tail; q++)
+                    if (queue[q] == (uint16_t)t) { seen = 1; break; }
+                if (!seen) {
+                    if (tail >= 128)
+                        return 1;
+                    queue[tail++] = (uint16_t)t;
+                }
+            }
+            continue;
+        }
+        {
+            int succ[2], ns = 0, q;
+            if (op == R_JZ)
+                succ[ns++] = ir_b(i);
+            else if (op >= R_JLT && op <= R_JNE_I)
+                succ[ns++] = ir_c(i);
+            if (i + 1 < func_end[fid])
+                succ[ns++] = i + 1;
+            for (q = 0; q < ns; q++) {
+                int t = succ[q], k2, seen = 0;
+                if (t < func_start[fid] || t >= func_end[fid])
+                    continue;
+                for (k2 = 0; k2 < tail; k2++)
+                    if (queue[k2] == (uint16_t)t) { seen = 1; break; }
+                if (!seen) {
+                    if (tail >= 128)
+                        return 1;
+                    queue[tail++] = (uint16_t)t;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 /* Canonical zero-based `for` loop whose index matches at least one array
  * access: maintain tp + i*4 in scratch t4 across iterations, so matching
- * LOADA/STOREA instructions use a direct lw/sw offset from t4. */
-static int rv32_ptr_loop_start(int fid, int h, int *exit_out, int *idx_out)
+ * LOADA/STOREA instructions use a direct lw/sw offset from t4.  When the
+ * loop is otherwise branch-free, its bound is a positive compile-time
+ * constant, the index is dead after the loop, and it is not used for
+ * anything except the canonical condition/array index/increment, also
+ * replace the index condition with a pointer-end comparison and keep the
+ * end pointer in the now-unused index register. */
+static int rv32_ptr_loop_start(int fid, int h, int *exit_out, int *idx_out,
+                               int *bound_val_out)
 {
-    int op = ir_op(h), exit, idx, bound, used = 0, j, pre = h;
+    int op = ir_op(h), exit, idx, bound, bound_val = 0;
+    int used = 0, j, pre = h, strict = 1;
     int found_init = 0, found_bound = 0;
     if (op != R_JGE)
         return 0;
@@ -971,11 +1125,14 @@ static int rv32_ptr_loop_start(int fid, int h, int *exit_out, int *idx_out)
             if (found_bound)
                 return 0;
             found_bound = 1;
+            bound_val = v;
         }
         pre = j;
     }
     if (!found_init || !found_bound)
         return 0;
+    if (bound_val <= 0 || bound_val > 0x1fffffff)
+        strict = 0;
     /* No outside branch may skip initialization or pointer setup. */
     for (j = func_start[fid]; j < func_end[fid]; j++) {
         int o = ir_op(j), target = -1;
@@ -988,7 +1145,7 @@ static int rv32_ptr_loop_start(int fid, int h, int *exit_out, int *idx_out)
             return 0;
     }
     for (j = h; j < exit - 1; j++) {
-        int o = ir_op(j), df, vals[4];
+        int o = ir_op(j), df, vals[4], f[3], n, k;
         if (!rv32_ptr_preserves_t4(o))
             return 0;
         vals[0] = ir_a(j); vals[1] = ir_b(j);
@@ -999,11 +1156,40 @@ static int rv32_ptr_loop_start(int fid, int h, int *exit_out, int *idx_out)
         if ((o == R_LOADA || o == R_STOREA || o == R_STOREA_I) &&
             ir_b(j) == idx)
             used = 1;
+        if (!strict)
+            continue;
+        if (j > h && j < exit - 2) {
+            if (o == R_JMP || o == R_JZ ||
+                (o >= R_JLT && o <= R_JNE_I)) {
+                strict = 0;
+                continue;
+            }
+        }
+        n = ir_used_fields(o, f);
+        for (k = 0; k < n; k++) {
+            if (vals[f[k]] != idx)
+                continue;
+            if (j == h && o == R_JGE && f[k] == 0)
+                continue;
+            if (j == exit - 2 && o == R_INC && (f[k] == 0 || f[k] == 3))
+                continue;
+            if ((o == R_LOADA || o == R_STOREA || o == R_STOREA_I) &&
+                f[k] == 1) {
+                int lim = (o == R_LOADA) ? vals[2] : vals[3];
+                if (lim != bound_val)
+                    strict = 0;
+                continue;
+            }
+            strict = 0;
+        }
     }
     if (!used)
         return 0;
+    if (strict && rv32_reg_live_at(fid, exit, idx))
+        strict = 0;
     *exit_out = exit;
     *idx_out = idx;
+    *bound_val_out = strict ? bound_val : 0;
     return 1;
 }
 
@@ -1263,7 +1449,12 @@ static void emit_insn(int fid, int pc)
         e_mul(rreg(d), rreg(a), X_T3);
         break;
     case R_JLT: cond_jump(5, rreg(a), rreg(b), pc_label_for(c)); break;
-    case R_JGE: cond_jump(4, rreg(a), rreg(b), pc_label_for(c)); break;
+    case R_JGE:
+        if (rv32_ptr_active && rv32_ptr_bound && pc == rv32_ptr_header)
+            cond_jump(4, X_T4, rreg(rv32_ptr_idx), pc_label_for(c));
+        else
+            cond_jump(4, rreg(a), rreg(b), pc_label_for(c));
+        break;
     case R_JGT: cond_jump(5, rreg(b), rreg(a), pc_label_for(c)); break;
     case R_JLE: cond_jump(4, rreg(b), rreg(a), pc_label_for(c)); break;
     case R_JEQ: cond_jump(1, rreg(a), rreg(b), pc_label_for(c)); break;
@@ -1749,6 +1940,88 @@ static int rv32_tail_ret_fuse(int fid, int *fuse_pc, int *fuse_reg)
     return 1;
 }
 
+/* Pick one free callee-saved RIR register and a canonical inner loop whose
+ * constant non-power-of-two DIV/MOD needs a two-instruction 32-bit magic
+ * constant.  Loading that magic in the loop preheader avoids rematerialising
+ * it every iteration.  The loop must have a constant bound >= 4 (so the
+ * hoist pays for the added save/restore even in a short call) and may not
+ * rewrite that bound. */
+static void rv32_magic_plan(int fid)
+{
+    uint16_t used = (uint16_t)(func_used_mask(fid) & 0x1fff);
+    int reg = -1, r, back, h, j, k;
+
+    rv32_magic_reg = -1;
+    rv32_magic_active = 0;
+    for (r = 11; r >= 0; r--)
+        if (!(used & (uint16_t)(1u << r))) {
+            reg = r;
+            break;
+        }
+    if (reg < 0)
+        return;
+    for (back = func_start[fid]; back < func_end[fid]; back++) {
+        int idx, bound, bound_val = -1, found_idx = 0, found_bound = 0;
+        int bad = 0;
+        if (ir_op(back) != R_JMP)
+            continue;
+        h = ir_a(back);
+        if (h <= func_start[fid] || h >= back || ir_op(h) != R_JGE)
+            continue;
+        idx = ir_a(h);
+        bound = ir_b(h);
+        if (idx == bound)
+            continue;
+        for (j = h - 1; j >= func_start[fid] && ir_op(j) == R_CONST; j--) {
+            int v = ir_a(j), dst = ir_d(j);
+            if (dst == idx) {
+                if (v == 0)
+                    found_idx = 1;
+                else
+                    bad = 1;
+            } else if (dst == bound && !found_bound) {
+                found_bound = 1;
+                bound_val = v;
+            }
+        }
+        if (bad || !found_idx || !found_bound || bound_val < 4)
+            continue;
+        for (j = h; j <= back; j++) {
+            int df = ir_dest_field(ir_op(j)), vals[4];
+            if (df < 0)
+                continue;
+            vals[0] = ir_a(j); vals[1] = ir_b(j);
+            vals[2] = ir_c(j); vals[3] = ir_d(j);
+            if (vals[df] == bound) {
+                bad = 1;
+                break;
+            }
+        }
+        if (bad)
+            continue;
+        for (k = h; k <= back; k++) {
+            int op = ir_op(k), cval, dabs;
+            uint32_t magic;
+            int sh;
+            if (op != R_DIV && op != R_MOD)
+                continue;
+            if (!rv32_const_value(fid, k, ir_b(k), &cval) || cval == 0)
+                continue;
+            dabs = cval < 0 ? -cval : cval;
+            if ((dabs & (dabs - 1)) == 0)
+                continue;
+            rv32_udiv_magic((uint32_t)dabs, &magic, &sh);
+            if ((int32_t)magic >= -2048 && (int32_t)magic <= 2047)
+                continue;
+            rv32_magic_reg = reg;
+            rv32_magic_value = magic;
+            rv32_magic_header = h;
+            rv32_magic_back = back;
+            return;
+        }
+    }
+}
+
 static void emit_function(int fid)
 {
     uint16_t save = (uint16_t)(func_used_mask(fid) & 0x1fffu);
@@ -1757,7 +2030,10 @@ static void emit_function(int fid)
     int call_fuse_pc = -1, tail_sub_v = -1;
     int frame;
     int pc, skip_arg = -1;
-    int epi, nret = 0;
+    int epi, nret = 0, fast_entry;
+
+    rv32_magic_plan(fid);
+    fast_entry = rv32_fast_entry(fid);
 
     if (rv32_tail_ret_fuse(fid, &tail_pc, &tail_d) &&
         tail_d >= 0 && tail_d < 16 &&
@@ -1788,7 +2064,10 @@ static void emit_function(int fid)
         rv32_vreg_unmaterialized(fid, tail_sub_v, tail_pc,
                                  tail_sub_v, call_fuse_pc))
         save &= (uint16_t)~(1u << tail_sub_v);
-    frame = (save || calls || func_has_spills(fid)) ? frame_for(fid) : 0;
+    if (rv32_magic_reg >= 0)
+        save |= (uint16_t)(1u << rv32_magic_reg);
+    frame = (save || calls || func_has_spills(fid)) ?
+            rv32_frame_for(fid, save, calls) : 0;
     for (pc = func_start[fid]; pc < func_end[fid]; pc++)
         if (ir_op(pc) == R_RET)
             nret++;
@@ -1798,21 +2077,59 @@ static void emit_function(int fid)
     rv32_inline_epi = (nret == 2);
     epi = new_label();
     func_epi[fid] = epi;
+    bind_label(func_label_for(fid));
+    if (fast_entry >= 0) {
+        int slow = new_label(), op = ir_op(fast_entry);
+        int b = ir_b(fast_entry), rs1, rs2, f3;
+        int rb = b ? X_T3 : X_ZERO;
+        if (b)
+            e_li(X_T3, b);
+        switch (op) {
+        case R_JLT_I: f3 = 4; rs1 = X_A0; rs2 = rb; break;
+        case R_JGE_I: f3 = 5; rs1 = X_A0; rs2 = rb; break;
+        case R_JGT_I: f3 = 4; rs1 = rb; rs2 = X_A0; break;
+        case R_JLE_I: f3 = 5; rs1 = rb; rs2 = X_A0; break;
+        case R_JEQ_I: f3 = 0; rs1 = X_A0; rs2 = rb; break;
+        default:      f3 = 1; rs1 = X_A0; rs2 = rb; break;
+        }
+        e_branch_to(f3, rs1, rs2, slow);
+        e32(enc_i(0, X_ZERO, X_RA, 0, 0x67)); /* ret a0 */
+        bind_label(slow);
+    }
     emit_prologue(fid, frame, max_argc[fid], save, calls);
     rv32_ptr_active = 0;
+    rv32_ptr_bound = 0;
+    rv32_magic_active = 0;
     for (pc = func_start[fid]; pc < func_end[fid]; pc++) {
-        int ptr_exit = 0, ptr_idx = 0;
+        int ptr_exit = 0, ptr_idx = 0, ptr_bound = 0;
         int l;
+        if (rv32_magic_reg >= 0 && pc == rv32_magic_header) {
+            e_li(rreg(rv32_magic_reg), (int32_t)rv32_magic_value);
+            rv32_magic_active = 1;
+        }
         if (!rv32_ptr_active &&
-            rv32_ptr_loop_start(fid, pc, &ptr_exit, &ptr_idx)) {
+            rv32_ptr_loop_start(fid, pc, &ptr_exit, &ptr_idx, &ptr_bound)) {
+            int off = ptr_bound * 4;
             e_mv(X_T4, X_TP);
             rv32_ptr_active = 1;
             rv32_ptr_idx = ptr_idx;
             rv32_ptr_exit = ptr_exit;
+            rv32_ptr_header = pc;
+            rv32_ptr_bound = ptr_bound;
+            if (ptr_bound) {
+                if (off <= 2047) {
+                    e_addi(rreg(ptr_idx), X_TP, off);
+                } else {
+                    e_li(X_T3, off);
+                    e_add(rreg(ptr_idx), X_TP, X_T3);
+                }
+            }
         }
         l = pc_label_for(pc);
         if (rcc_repass || label_off[l] < 0)
             bind_label(l);
+        if (fast_entry >= 0 && pc <= fast_entry + 1)
+            continue;
         if (pc == skip_arg)
             continue;
         if (tail_pc >= 0 && pc == tail_pc + 1)
@@ -1830,13 +2147,23 @@ static void emit_function(int fid)
             skip_arg = pc + 1;
             continue;
         }
+        if (rv32_ptr_active && rv32_ptr_bound &&
+            pc == rv32_ptr_exit - 2) {
+            e_addi(X_T4, X_T4, 4);   /* pointer-end loop: index is dead */
+            continue;
+        }
         emit_insn(fid, pc);
         if (rv32_ptr_active && pc == rv32_ptr_exit - 2)
             e_addi(X_T4, X_T4, 4);
         if (rv32_ptr_active && pc == rv32_ptr_exit - 1)
             rv32_ptr_active = 0;
+        if (rv32_magic_active && rv32_magic_reg >= 0 &&
+            pc == rv32_magic_back)
+            rv32_magic_active = 0;
     }
     rv32_ptr_active = 0;
+    rv32_ptr_bound = 0;
+    rv32_magic_active = 0;
     emit_epilogue(fid, frame, save, calls);
 }
 

@@ -3338,6 +3338,269 @@ static int find_preheader_const(int start, int back, int val, int *reg_out)
     return 0;
 }
 
+/* True when virtual register v may be read on some path starting at pc
+ * before it is overwritten.  Used by the loop strength-reduction pass to
+ * prove that an expression temporary is dead after its loop. */
+static int vreg_live_at(int pc, int v)
+{
+    uint8_t seen[IR_MAX];
+    uint16_t work[IR_MAX];
+    int sp = 0;
+
+    if (pc < 0 || pc >= nir)
+        return 0;
+    memset(seen, 0, sizeof seen);
+    seen[pc] = 1;
+    work[sp++] = (uint16_t)pc;
+    while (sp) {
+        int i = work[--sp];
+        int op = ir[i].op, f[3], n, df, t;
+
+        n = rir_uses(&ir[i], f);
+        for (int k = 0; k < n; k++)
+            if (rir_get(&ir[i], f[k]) == v)
+                return 1;
+        df = rir_dest_field(&ir[i]);
+        if (df >= 0 && rir_get(&ir[i], df) == v)
+            continue;
+        if (op == R_RET || op == R_HALT)
+            continue;
+        if (op == R_JMP) {
+            t = ir[i].a;
+            if (t >= 0 && t < nir && !seen[t]) {
+                seen[t] = 1;
+                work[sp++] = (uint16_t)t;
+            }
+            continue;
+        }
+        if (op == R_JZ || branch_is_fused(op)) {
+            t = (op == R_JZ) ? ir[i].b : ir[i].c;
+            if (t >= 0 && t < nir && !seen[t]) {
+                seen[t] = 1;
+                work[sp++] = (uint16_t)t;
+            }
+        }
+        if (i + 1 < nir && !seen[i + 1]) {
+            seen[i + 1] = 1;
+            work[sp++] = (uint16_t)(i + 1);
+        }
+    }
+    return 0;
+}
+
+/* Loop induction strength reduction for straight-line canonical loops.
+ *
+ * For `for (i = 0; ...; i = i + 1)` bodies containing `(i * c) + inv`
+ * where inv is loop-invariant, maintain acc = i*c + inv across iterations:
+ * initialise acc = inv in the preheader, replace the expression result with
+ * acc, and add c to acc before the back-edge.  This removes the multiply and
+ * add from the loop.  Only simple branch-free bodies with a unique back-edge
+ * and a zero preheader initialiser are transformed. */
+static int max_ir_vreg(void)
+{
+    int maxv = -1;
+    for (int i = 0; i < nir; i++) {
+        int f[3], n = rir_uses(&ir[i], f), df;
+        for (int k = 0; k < n; k++) {
+            int v = rir_get(&ir[i], f[k]);
+            if (v > maxv && v < VREG_MAX)
+                maxv = v;
+        }
+        df = rir_dest_field(&ir[i]);
+        if (df >= 0) {
+            int v = rir_get(&ir[i], df);
+            if (v > maxv && v < VREG_MAX)
+                maxv = v;
+        }
+    }
+    return maxv;
+}
+
+static void strength_reduce_loops(void)
+{
+    int changed = 1;
+
+    while (changed) {
+        changed = 0;
+        for (int back = 0; back < nir && !changed; back++) {
+            int h, idx, bound, exit_pc, init_pc = -1, j, bad = 0;
+
+            if (ir[back].op != R_JMP)
+                continue;
+            h = ir[back].a;
+            if (h < 0 || h >= back || ir[h].op != R_JGE)
+                continue;
+            idx = ir[h].a;
+            bound = ir[h].b;
+            exit_pc = ir[h].c;
+            if (idx < 0 || idx >= VREG_MAX || back - 1 <= h)
+                continue;
+            if (ir[back - 1].op != R_INC ||
+                ir[back - 1].a != idx || ir[back - 1].d != idx)
+                continue;
+            if (loop_has_outside_entry(h, back))
+                continue;
+
+            /* Simple straight-line body: no inner branch or direct exit. */
+            for (j = h + 1; j < back - 1; j++) {
+                int op = ir[j].op;
+                if (op == R_JMP || op == R_JZ || op == R_RET ||
+                    op == R_HALT || branch_is_fused(op)) {
+                    bad = 1;
+                    break;
+                }
+            }
+            if (bad)
+                continue;
+
+            /* Latest preheader initialiser for the index must be zero. */
+            {
+                for (j = h - 1; j >= 0 && ir[j].op == R_CONST; j--) {
+                    if (ir[j].d == idx) {
+                        if (ir[j].a == 0)
+                            init_pc = j;
+                        break;
+                    }
+                }
+                if (init_pc < 0)
+                    continue;
+                /* No branch may enter after the initialiser except the
+                 * loop's own back-edge to the header. */
+                for (j = 0; j < nir; j++) {
+                    int tf = branch_target_field(ir[j].op), t;
+                    if (tf < 0)
+                        continue;
+                    t = rir_get(&ir[j], tf);
+                    if (t > init_pc && t <= h) {
+                        if (j == back && t == h)
+                            continue;
+                        bad = 1;
+                        break;
+                    }
+                }
+                if (bad)
+                    continue;
+            }
+
+            /* Only the canonical tail R_INC may rewrite the index. */
+            for (j = h; j <= back; j++) {
+                int df = rir_dest_field(&ir[j]);
+                if (df >= 0 && rir_get(&ir[j], df) == idx && j != back - 1) {
+                    bad = 1;
+                    break;
+                }
+            }
+            if (bad)
+                continue;
+
+            /* Find one `R_MULI idx,c -> t; R_ADD t,inv -> val` pair. */
+            {
+                int mul_pc = -1, add_pc = -1, val = -1;
+                int inv = -1, c = 0;
+
+                for (j = h + 1; j + 1 < back - 1 && !bad; j++) {
+                    int mt, mv, minv, val_uses = 0, ok = 1;
+                    if (ir[j].op != R_MULI || ir[j].a != idx)
+                        continue;
+                    if (ir[j + 1].op != R_ADD)
+                        continue;
+                    mt = ir[j].d;
+                    mv = ir[j + 1].d;
+                    if (mt < 0 || mt >= VREG_MAX || mv < 0 || mv >= VREG_MAX ||
+                        mt == mv)
+                        continue;
+                    if (ir[j + 1].a == mt)
+                        minv = ir[j + 1].b;
+                    else if (ir[j + 1].b == mt)
+                        minv = ir[j + 1].a;
+                    else
+                        continue;
+                    if (minv < 0 || minv >= VREG_MAX || minv == idx ||
+                        loop_writes_reg(h, back, minv))
+                        continue;
+                    if (ir[j].b == 0 || mv == bound)
+                        continue;
+                    for (int k = init_pc; k < h && ok; k++) {
+                        int df = rir_dest_field(&ir[k]);
+                        if (df >= 0 && rir_get(&ir[k], df) == minv)
+                            ok = 0;
+                    }
+                    if (!ok)
+                        continue;
+
+                    /* t must be read only by this ADD inside the loop and
+                     * dead after it. */
+                    for (int k = h + 1; k < back; k++) {
+                        int f[3], n = rir_uses(&ir[k], f);
+                        for (int q = 0; q < n; q++)
+                            if (rir_get(&ir[k], f[q]) == mt && k != j + 1)
+                                ok = 0;
+                    }
+                    if (!ok || vreg_live_at(exit_pc, mt))
+                        continue;
+
+                    /* val must not be read before the ADD (including the
+                     * header) and must be rewritten after it. */
+                    for (int k = h; k <= j + 1; k++) {
+                        int f[3], n = rir_uses(&ir[k], f);
+                        for (int q = 0; q < n; q++)
+                            if (rir_get(&ir[k], f[q]) == mv)
+                                ok = 0;
+                    }
+                    for (int k = j + 2; k < back && ok; k++) {
+                        int f[3], n = rir_uses(&ir[k], f), df;
+                        df = rir_dest_field(&ir[k]);
+                        if (df >= 0 && rir_get(&ir[k], df) == mv)
+                            ok = 0;
+                        for (int q = 0; q < n; q++)
+                            if (rir_get(&ir[k], f[q]) == mv)
+                                val_uses++;
+                    }
+                    if (!ok || val_uses == 0 || vreg_live_at(exit_pc, mv))
+                        continue;
+                    mul_pc = j;
+                    add_pc = j + 1;
+                    val = mv;
+                    inv = minv;
+                    c = ir[j].b;
+                    break;
+                }
+                if (mul_pc < 0)
+                    continue;
+
+                if (nir + 2 > IR_MAX)
+                    continue;
+                {
+                    int acc = max_ir_vreg() + 1;
+                    if (acc >= VREG_MAX)
+                        continue;
+
+                    for (j = add_pc + 1; j < back; j++) {
+                        int f[3], n = rir_uses(&ir[j], f);
+                        for (int q = 0; q < n; q++)
+                            if (rir_get(&ir[j], f[q]) == val)
+                                rir_put(&ir[j], f[q], acc);
+                    }
+                    ir[mul_pc].op = R_NOP;
+                    ir[add_pc].op = R_NOP;
+                    /* Keep R_INC immediately before the back-edge JMP so
+                     * rcc's canonical loop-tail recognition still applies. */
+                    if (!insert_ir_before(back - 1,
+                            (RIR){ R_ADDI, acc, c, 0, acc }))
+                        die("RIR overflow in strength reduction");
+                    /* Insert before the preheader constant run so rcc's
+                     * preheader-constant recognition still sees it. */
+                    if (!insert_ir_before(init_pc,
+                            (RIR){ R_MOV, inv, 0, 0, acc }))
+                        die("RIR overflow in strength reduction");
+                    changed = 1;
+                    break;
+                }
+            }
+        }
+    }
+}
+
 static void hoist_loop_consts(void)
 {
     int maxv = -1, nextv, changed = 1;
@@ -3856,6 +4119,7 @@ static void parse_function(int pass, int rtype, int rstruct, const char *name, i
     trim_unreachable();
     peephole();
     dce();
+    strength_reduce_loops();
     hoist_loop_consts();
     compact();
     regalloc_one(*fi);

@@ -60,7 +60,8 @@ The C tests write extensionless images and let `rvm` detect them by the
 - Optimizer: integer and Q16.16 constant folding, straight-line copy
   propagation, unreachable-tail and fallthrough-branch cleanup, dead pure
   definitions, NOP compaction with branch remap, while/for-loop integer-bound
-  hoisting, and loop-invariant constant/immediate hoisting.
+  hoisting, affine loop-induction strength reduction, and loop-invariant
+  constant/immediate hoisting.
 - `tests/benchfib.c` / `tests/benchloop.c` are manual on-board speed
   benchmarks (uptime-based), not part of the golden runner.
 - `src/rcc/rcc.c` compiles RIR8 to a TinyOS-loadable native ELF and a stored-
@@ -73,8 +74,11 @@ The C tests write extensionless images and let `rvm` detect them by the
   `a0..a7`/`a0`, keeps tail call results in `a0` when the temp is dead, holds
   `data_g` in `tp` with one-instruction tp-relative data addresses, folds
   constant-multiply/divide/zero-branch peepholes, elides array bounds checks
-  and keeps `tp + i*4` in scratch `t4` for canonical indexed loops, and
-  inlines the epilogue at the early return of two-return functions.
+  and keeps `tp + i*4` in scratch `t4` for canonical indexed loops with an
+  end-pointer condition, hoists loop-constant reciprocal magic out of loops,
+  packs minimal stack frames, returns simple argument guards before the
+  prologue, and inlines the epilogue at the early return of two-return
+  functions.
 - Strings: `char[]` byte arrays and `string` variables in a 1 KiB mutable
   arena, with `strlen`, `strcmp`, `strlcpy`, `strlcat`, `atoi`, `print` and
   `printf("%s")`.  String parameters and string returns are supported.
@@ -90,11 +94,11 @@ Same source, timed with `uptime()` around the workload:
 
 | workload | csc + rvm | native rcc |
 |---|---:|---:|
-| recursive `fib(24)` | 205 ms | 28 ms |
+| recursive `fib(24)` | 205 ms | 18 ms |
 | 10,000,000-iteration loop | 4256 ms | 327 ms |
 
 `tests/benchfib.c` and `tests/benchloop.c` are the manual benchmark sources.
-Native `rcc` is about 7.3x faster than `rvm` on recursion and 13x faster on
+Native `rcc` is about 11x faster than `rvm` on recursion and 13x faster on
 the tight loop.  The tight-loop case hoists its integer loop bound outside the
 loop and uses a single taken RV32 branch per iteration (targets within ±4 KiB
 relax from an inverted branch over `JAL` to one direct `Bcc`).  The recursive
@@ -102,9 +106,9 @@ case passes its argument in `a0` instead of through `data_argbuf`, folds
 argument/return producers directly into `a0`, keeps the second recursive call's
 result in `a0`, omits the dead `main` argc load and leaf `ra` saves, and drops
 the unreachable default return after an explicit return.  A same-board A/B
-measured `benchloop` 458 -> 327 ms and `fib(24)` 49 -> 28 ms (host-built
+measured `benchloop` 458 -> 327 ms and `fib(24)` 49 -> 18 ms (host-built
 images).  On TinyOS `bench/bench.c` on the same C3 the four kernels now
-measure `fib` 27-28, `loop` 15-16, `array` 37 and `div` 19-20 ms.  The
+measure `fib` 18, `loop` 15-16, `array` 32 and `div` 17 ms.  The
 `rvm` figures include lazy-PC/chunk-local dispatch, decode-time branch-target
 precompute, single-pass fusion of hot loop/call/return sequences (including
 the field-packed full `JGE + ADD+INC+JMP` loop tail and `JGE_I+RET` base

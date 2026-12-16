@@ -38,11 +38,16 @@ After a function body is parsed:
 4. peephole rewrites (`peephole`), including fallthrough branches whose target
    is the next instruction;
 5. dead pure definitions (`dce`);
-6. loop-invariant constants and immediate operands are hoisted to the loop
+6. affine induction expressions in straight-line canonical loops
+   (`strength_reduce_loops`) rewrite `(i * c) + inv` into a running accumulator
+   incremented by `c` at the loop tail, removing the per-iteration multiply
+   and add while proving the expression temporary dead with a CFG liveness
+   check;
+7. loop-invariant constants and immediate operands are hoisted to the loop
    preheader (`hoist_loop_consts`) and converted to register forms where that
    removes per-iteration immediate materialisation;
-7. NOP compaction with branch remap (`compact`);
-8. register allocation (`regalloc_one`) with spill slots through
+8. NOP compaction with branch remap (`compact`);
+9. register allocation (`regalloc_one`) with spill slots through
    `LOADL`/`STOREL`.
 
 At code generation, a `while` or `for` comparison whose RHS is an integer
@@ -51,7 +56,9 @@ the loop header then uses `R_Jxx` register compare instead of rematerializing
 the immediate (including wide constants) every iteration.  The IR pass after
 DCE extends the same idea to repeated constants and immediate operands inside
 loop bodies, including wide arithmetic/compare immediates and `R_MOD`/`R_DIV`
-divisors.
+divisors.  The accumulator initialiser is inserted before the preheader
+constant run and its update before the tail `R_INC`, preserving the canonical
+constant/loop-tail shapes used by `rcc`.
 
 Call arguments are evaluated into temporaries first, then emitted as one
 contiguous `R_ARG` block before `R_CALL`.  This keeps nested calls in arguments

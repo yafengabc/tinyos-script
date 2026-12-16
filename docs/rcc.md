@@ -115,8 +115,13 @@ register has to survive another call; non-canonical images fall back to
   skips the `data_rir_argc` load when its first IR instruction overwrites RIR0
   without reading it.  Functions with exactly two `R_RET` instructions inline
   the epilogue at the early return instead of branching to the shared one.
-  This removes two memory operations from leaf functions, three instructions
-  from most entry points, and a taken jump from common early returns.
+  Frames without spill slots are sized and packed from the actually saved
+  registers instead of reserving the full callee-save/spill area, and an entry
+  guard `if (arg0 <cmp> imm) return arg0;` in a register-argument function is
+  emitted before the prologue as a direct `ret` from `a0`, so base cases pay
+  no stack saves or frame setup.  This removes two memory operations from leaf
+  functions, three instructions from most entry points, and a taken jump from
+  common early returns.
 - **RV32 fused call/return sequences.**  A single-argument call whose argument
   producer is a simple register op writes directly into the argument register
   when the temporary is dead after the `CALL`, so the `ARG` copy disappears.  A
@@ -140,7 +145,10 @@ register has to survive another call; non-canonical images fall back to
   non-negative `for` induction operand uses the ceil reciprocal directly,
   skipping the abs/sign wrapper and quotient correction branch.  Straight-line
   constant divisions stay one hardware instruction so `bigir`/`hugeir` code
-  size does not grow.
+  size does not grow.  When a canonical loop with a constant bound of at least
+  four contains such a divisor and a callee-saved RIR register is free, the
+  two-instruction 32-bit magic is loaded once in the loop preheader and reused
+  across iterations.
 - **RV32 instruction selection.**  Small `R_ADDI`/`R_SUBI` immediates become
   one `addi` instead of `li t3 + add/sub`; `R_ADDI`/`R_SUBI` 0 become moves,
   `R_MULI` by 0/1/-1/power-of-two becomes one instruction, and immediate
@@ -164,21 +172,27 @@ register has to survive another call; non-canonical images fall back to
   entry, no rewrite of `i`/bound), matching `LOADA`/`STOREA` accesses omit the
   per-access unsigned bounds check.  Simple loops with matching array accesses
   also keep `tp + i*4` in scratch `t4`, turning each access into a direct
-  `lw`/`sw offset(t4)` instead of recomputing the index address.
+  `lw`/`sw offset(t4)` instead of recomputing the index address.  If such a
+  loop is branch-free, its bound is a positive constant matching every array
+  length, and the index is dead after the loop, the header compares `t4`
+  against an end pointer held in the now-unused index register and the index
+  increment is dropped (five instructions per iteration become four for the
+  loop body/back-edge).
 - **Float.**  Q16.16 only: `smull` for multiply, a 16-step shift/subtract loop
   for divide.  `print(float)` prints up to four decimals with trailing zeros
   removed; `printf("%.Nf")` keeps exactly N digits.
 
 With `csc`'s unreachable-tail cleanup, RV32 near-branch relaxation, register
 argument passing, prologue trimming and fused call/return producers,
-`benchloop` native text is 360 B (was 388 B) and `benchfib` is 424 B (was
+`benchloop` native text is 360 B (was 388 B) and `benchfib` is 404 B (was
 516 B); the hoisted loop condition executes one `bge` per iteration instead of
-`blt` + `j`, `fib` passes its argument in `a0` instead of `data_argbuf`, and
-its recursive tail produces the result directly in `a0`.  A same-board
-ESP32-C3 A/B measured `benchloop` 458 -> 327 ms and `fib(24)` 49 -> 28 ms
-(host-built images, same board session).  On TinyOS `bench/bench.c` on the
-same C3 the four kernels now measure `fib` 27-28, `loop` 15-16, `array` 37
-and `div` 19-20 ms; the `bench.c` native image is 1,524 B.
+`blt` + `j`, `fib` passes its argument in `a0` instead of `data_argbuf`, its
+base guard returns before the prologue, and its recursive tail produces the
+result directly in `a0`.  A same-board ESP32-C3 A/B measured `benchloop`
+458 -> 327 ms; recursive `fib(24)` is now 18 ms (host-built images, same board
+session).  On TinyOS `bench/bench.c` on the same C3 the four kernels now
+measure `fib` 18, `loop` 15-16, `array` 32 and `div` 17 ms; the `bench.c`
+native image is 1,500 B.
 
 ## Limits
 
@@ -213,7 +227,7 @@ tables are kept narrow: pass-2 `label_seen`/`label_used` are bitsets (2 KiB
 each instead of 16 KiB bytes), `pc_label` and label references are signed
 16-bit indices, and function PC/order/argc tables are 16-bit; `label_off` stays
 32-bit because board text can reach 128 KiB.  On the board `rcc.o` is now about
-`.text 24.7 KiB`, `.data 12`, `.bss 110,844 B` (up from 67,800 B for the
+`.text 26.6 KiB`, `.data 12`, `.bss 110,872 B` (up from 67,800 B for the
 8192-IR/16384-label tables, still well below the old 102,612 B at 4096/8192;
 the roughly 127 KiB span rounds to a 128 KiB window) with `PC_MAX=8192`/
 `LABEL_MAX=16384`.
