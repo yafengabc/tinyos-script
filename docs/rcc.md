@@ -67,6 +67,7 @@ it; a file without the hint is refused.  The exact kernel-side layout is in
 | 13..15 | `t0..t2` | callee saved in this ABI |
 | scratch | `t3..t6`, `a0..a7` | |
 | args | `a0..a7` | first 8 call arguments; overflow/legacy uses `data_argbuf[]` |
+| globals | `tp` | fixed `data_g` base, initialised once at entry |
 | return | `a0` | |
 | syscall | `a7` = number, `a0..a2` = args | `ecall` |
 
@@ -140,18 +141,26 @@ register has to survive another call; non-canonical images fall back to
   registers a function actually uses: RV32 drops unused `sw`/`lw` prologue
   entries, while Thumb pushes/pops a subset (using the 16-bit form when only
   `r4..r7` are live).  This cuts `bigir`/`hugeir` native text by about 26–40%.
+- **Global addressing and bounds checks.**  RV32 reserves `tp` as the fixed
+  `data_g` base instead of materialising it at every access; small global and
+  field byte offsets fold directly into `lw`/`sw` immediates.  For canonical
+  `for (i = 0; i < len; i = i + 1)` loops after bound hoisting (no external
+  entry, no rewrite of `i`/bound), matching `LOADA`/`STOREA` accesses omit the
+  per-access unsigned bounds check.
 - **Float.**  Q16.16 only: `smull` for multiply, a 16-step shift/subtract loop
   for divide.  `print(float)` prints up to four decimals with trailing zeros
   removed; `printf("%.Nf")` keeps exactly N digits.
 
 With `csc`'s unreachable-tail cleanup, RV32 near-branch relaxation, register
 argument passing, prologue trimming and fused call/return producers,
-`benchloop` native text is 356 B (was 388 B) and `benchfib` is 404 B (was
+`benchloop` native text is 364 B (was 388 B) and `benchfib` is 412 B (was
 516 B); the hoisted loop condition executes one `bge` per iteration instead of
 `blt` + `j`, `fib` passes its argument in `a0` instead of `data_argbuf`, and
 its recursive tail produces the result directly in `a0`.  A same-board
 ESP32-C3 A/B measured `benchloop` 458 -> 327 ms and `fib(24)` 49 -> 29 ms
-(host-built images, same board session).
+(host-built images, same board session).  On TinyOS `bench/bench.c` on the
+same C3 the four kernels now measure `fib` 29, `loop` 19-20, `array` 42 and
+`div` 49-50 ms.
 
 ## Limits
 

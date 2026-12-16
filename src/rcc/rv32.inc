@@ -3,7 +3,7 @@
 /* ---- register mapping and instruction encoders ---------------------- */
 
 enum {
-    X_ZERO = 0, X_RA = 1, X_SP = 2, X_GP = 3,
+    X_ZERO = 0, X_RA = 1, X_SP = 2, X_GP = 3, X_TP = 4,
     X_T0 = 5, X_T1 = 6, X_T2 = 7,
     X_S0 = 8, X_S1 = 9,
     X_A0 = 10, X_A1, X_A2, X_A3, X_A4, X_A5, X_A6, X_A7,
@@ -514,6 +514,73 @@ static int divisor_known_nonzero(int fid, int pc, int divisor)
     return !pc_has_branch_target(fid, pc);
 }
 
+/* A plain `for (i = 0; i < len; i = i + 1)` loop proves every array access
+ * indexed by i is in range.  Recognize the canonical rotated-free IR csc
+ * emits after loop-bound hoisting and skip the redundant per-access bounds
+ * check for matching LOADA/STOREA instructions. */
+static int rv32_index_bounded(int fid, int pc, int idx, int lim)
+{
+    int h, j;
+
+    if (lim <= 0)
+        return 0;
+    for (h = func_start[fid]; h < pc; h++) {
+        int exit, bound, bad = 0;
+        if (ir_op(h) != R_JGE || ir_a(h) != idx)
+            continue;
+        exit = ir_c(h);
+        if (exit <= pc || exit >= func_end[fid] || exit - 2 <= h)
+            continue;
+        if (ir_op(exit - 1) != R_JMP || ir_a(exit - 1) != h)
+            continue;
+        if (ir_op(exit - 2) != R_INC ||
+            ir_a(exit - 2) != idx || ir_d(exit - 2) != idx)
+            continue;
+        bound = ir_b(h);
+        if (idx == bound || h - 2 < func_start[fid])
+            continue;
+        if (ir_op(h - 2) != R_CONST || ir_a(h - 2) != 0 ||
+            ir_d(h - 2) != idx)
+            continue;
+        if (ir_op(h - 1) != R_CONST || ir_a(h - 1) != lim ||
+            ir_d(h - 1) != bound)
+            continue;
+        /* No branch may enter the bound/header except the loop's own back
+         * edge, nor enter the loop body from outside its range. */
+        for (j = func_start[fid]; j < func_end[fid]; j++) {
+            int op = ir_op(j), target = -1;
+            if (op == R_JMP) target = ir_a(j);
+            else if (op == R_JZ) target = ir_b(j);
+            else if (op >= R_JLT && op <= R_JNE_I) target = ir_c(j);
+            if (target == h - 1 || (target == h && j != exit - 1)) {
+                bad = 1;
+                break;
+            }
+            if ((j < h || j >= exit) && target > h && target < exit) {
+                bad = 1;
+                break;
+            }
+        }
+        if (bad)
+            continue;
+        /* The induction variable and bound must not be rewritten in body. */
+        for (j = h + 1; j < exit - 2; j++) {
+            int op = ir_op(j), df;
+            int vals[4];
+            vals[0] = ir_a(j); vals[1] = ir_b(j);
+            vals[2] = ir_c(j); vals[3] = ir_d(j);
+            df = ir_dest_field(op);
+            if (df >= 0 && (vals[df] == idx || vals[df] == bound)) {
+                bad = 1;
+                break;
+            }
+        }
+        if (!bad)
+            return 1;
+    }
+    return 0;
+}
+
 static void emit_insn(int fid, int pc)
 {
     int op = ir_op(pc);
@@ -591,37 +658,56 @@ static void emit_insn(int fid, int pc)
         e_li(X_A7, 0);
         e_ecall();
         break;
-    case R_LOADG:
-        e_la(X_T3, data_g);
-        e_lw(rreg(d), a * 4, X_T3);
+    case R_LOADG: {
+        int off = a * 4;
+        if (off >= -2048 && off <= 2047) {
+            e_lw(rreg(d), off, X_TP);
+        } else {
+            e_li(X_T3, off);
+            e_add(X_T3, X_TP, X_T3);
+            e_lw(rreg(d), 0, X_T3);
+        }
         break;
-    case R_STOREG:
-        e_la(X_T3, data_g);
-        e_sw(rreg(b), a * 4, X_T3);
+    }
+    case R_STOREG: {
+        int off = a * 4;
+        if (off >= -2048 && off <= 2047) {
+            e_sw(rreg(b), off, X_TP);
+        } else {
+            e_li(X_T3, off);
+            e_add(X_T3, X_TP, X_T3);
+            e_sw(rreg(b), 0, X_T3);
+        }
         break;
+    }
     case R_LOADA:
     case R_STOREA:
     case R_STOREA_I: {
         int lim = (op == R_LOADA) ? c : d;
-        int ok = new_label();
-        e_li(X_T3, lim);
-        e_branch_to(6, rreg(b), X_T3, ok);  /* bltu idx, len, ok */
-        e_call(L_bounds);
-        bind_label(ok);
-        e_la(X_T4, data_g);
-        if (a) {
-            e_li(X_T5, a * 4);
-            e_add(X_T4, X_T4, X_T5);
+        int off = a * 4;
+        if (!rv32_index_bounded(fid, pc, b, lim)) {
+            int ok = new_label();
+            e_li(X_T3, lim);
+            e_branch_to(6, rreg(b), X_T3, ok);  /* bltu idx, len, ok */
+            e_call(L_bounds);
+            bind_label(ok);
         }
         e_slli(X_T3, rreg(b), 2);
-        e_add(X_T4, X_T4, X_T3);
-        if (op == R_LOADA)
-            e_lw(rreg(d), 0, X_T4);
-        else if (op == R_STOREA)
-            e_sw(rreg(c), 0, X_T4);
-        else {
+        e_add(X_T3, X_TP, X_T3);
+        if (off < -2048 || off > 2047) {
+            e_li(X_T5, off);
+            e_add(X_T3, X_T3, X_T5);
+            off = 0;
+        }
+        if (op == R_LOADA) {
+            e_lw(rreg(d), off, X_T3);
+        } else if (op == R_STOREA) {
+            e_sw(rreg(c), off, X_T3);
+        } else if (c == 0) {
+            e_sw(X_ZERO, off, X_T3);
+        } else {
             e_li(X_T6, c);
-            e_sw(X_T6, 0, X_T4);
+            e_sw(X_T6, off, X_T3);
         }
         break;
     }
@@ -737,22 +823,32 @@ static void emit_insn(int fid, int pc)
         cond_jump(0, rreg(a), X_T3, pc_label_for(c));
         break;
     case R_NOP: e_nop(); break;
-    case R_LOADD:
+    case R_LOADD: {
+        int off = b * 4;
         e_slli(X_T3, rreg(a), 2);
-        if (b)
-            e_addi(X_T3, X_T3, b * 4);
-        e_la(X_T4, data_g);
-        e_add(X_T3, X_T4, X_T3);
-        e_lw(rreg(d), 0, X_T3);
+        e_add(X_T3, X_TP, X_T3);
+        if (off >= -2048 && off <= 2047) {
+            e_lw(rreg(d), off, X_T3);
+        } else {
+            e_li(X_T4, off);
+            e_add(X_T3, X_T3, X_T4);
+            e_lw(rreg(d), 0, X_T3);
+        }
         break;
-    case R_STORED:
+    }
+    case R_STORED: {
+        int off = b * 4;
         e_slli(X_T3, rreg(a), 2);
-        if (b)
-            e_addi(X_T3, X_T3, b * 4);
-        e_la(X_T4, data_g);
-        e_add(X_T3, X_T4, X_T3);
-        e_sw(rreg(c), 0, X_T3);
+        e_add(X_T3, X_TP, X_T3);
+        if (off >= -2048 && off <= 2047) {
+            e_sw(rreg(c), off, X_T3);
+        } else {
+            e_li(X_T4, off);
+            e_add(X_T3, X_T3, X_T4);
+            e_sw(rreg(c), 0, X_T3);
+        }
         break;
+    }
     case R_SHLI: e_slli(rreg(d), rreg(a), b); break;
     case R_SHRI: e_srai(rreg(d), rreg(a), b); break;
     case R_BOUNDS: {
@@ -949,10 +1045,17 @@ static int rv32_fused_arg_insn(int pc, int argreg, int sub_v, int sub_reg)
         break;
     case R_SHLI: e_slli(argreg, rv32_fused_reg(a, sub_v, sub_reg), b); break;
     case R_SHRI: e_srai(argreg, rv32_fused_reg(a, sub_v, sub_reg), b); break;
-    case R_LOADG:
-        e_la(X_T3, data_g);
-        e_lw(argreg, a * 4, X_T3);
+    case R_LOADG: {
+        int off = a * 4;
+        if (off >= -2048 && off <= 2047) {
+            e_lw(argreg, off, X_TP);
+        } else {
+            e_li(X_T3, off);
+            e_add(X_T3, X_TP, X_T3);
+            e_lw(argreg, 0, X_T3);
+        }
         break;
+    }
     case R_LOADL:
         e_lw(argreg, 56 + 4 * a, X_SP);
         break;
@@ -2019,6 +2122,7 @@ void rcc_arch_emit_body(void)
     e_addi(X_A1, X_SP, 4);
     e_la(X_T3, data_rir_argc);
     e_sw(X_A0, 0, X_T3);
+    e_la(X_TP, data_g);
     if (needs.argv)
         emit_rir_args_copy();
     e_call(func_label_for(main_fid));

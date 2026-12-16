@@ -2875,15 +2875,22 @@ static void gen_stmt(Node *n)
     case N_FOR: {
         int save = vreg;
         int start, br = -1;
+        int hoist = -1;
         if (n->lhs) {
             int s2 = vreg;
             gen_stmt(n->lhs);
             vreg = s2;
         }
+        /* Hoist a loop-invariant integer comparison bound out of `for` loops
+         * too, not just `while` loops. */
+        if (n->cond && cond_has_int_imm(n->cond)) {
+            hoist = new_temp();
+            emit(R_CONST, n->cond->rhs->val, 0, 0, hoist);
+        }
         loop_push(-1);
         start = nir;
         if (n->cond)
-            br = gen_cond_false(n->cond);
+            br = gen_cond_false_pre(n->cond, hoist);
         gen_stmt(n->body);
         loop_set_cont(nir);
         if (n->rhs) {

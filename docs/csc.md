@@ -42,10 +42,10 @@ After a function body is parsed:
 7. register allocation (`regalloc_one`) with spill slots through
    `LOADL`/`STOREL`.
 
-At code generation, a `while` comparison whose RHS is an integer literal keeps
-that literal in a temporary register emitted before the loop; the loop header
-then uses `R_Jxx` register compare instead of rematerializing the immediate
-(including wide constants) every iteration.
+At code generation, a `while` or `for` comparison whose RHS is an integer
+literal keeps that literal in a temporary register emitted before the loop;
+the loop header then uses `R_Jxx` register compare instead of rematerializing
+the immediate (including wide constants) every iteration.
 
 Call arguments are evaluated into temporaries first, then emitted as one
 contiguous `R_ARG` block before `R_CALL`.  This keeps nested calls in arguments

@@ -59,8 +59,8 @@ The C tests write extensionless images and let `rvm` detect them by the
   comparison and logical forms.
 - Optimizer: integer and Q16.16 constant folding, straight-line copy
   propagation, unreachable-tail and fallthrough-branch cleanup, dead pure
-  definitions, NOP compaction with branch remap, and while-loop integer-bound
-  hoisting.
+  definitions, NOP compaction with branch remap, and while/for-loop
+  integer-bound hoisting.
 - `tests/benchfib.c` / `tests/benchloop.c` are manual on-board speed
   benchmarks (uptime-based), not part of the golden runner.
 - `src/rcc/rcc.c` compiles RIR8 to a TinyOS-loadable native ELF and a stored-
@@ -70,7 +70,9 @@ The C tests write extensionless images and let `rvm` detect them by the
   contiguous `ARG` group before the call (up to 8 in RV32 `a0..a7`, 4 in Thumb
   `r0..r3`); larger lists and non-canonical images use `data_argbuf`.  RV32
   also folds single-argument setup and final return producers directly into
-  `a0..a7`/`a0` and keeps tail call results in `a0` when the temp is dead.
+  `a0..a7`/`a0`, keeps tail call results in `a0` when the temp is dead, holds
+  `data_g` in `tp`, and elides array bounds checks proven by canonical `for`
+  loops.
 - Strings: `char[]` byte arrays and `string` variables in a 1 KiB mutable
   arena, with `strlen`, `strcmp`, `strlcpy`, `strlcat`, `atoi`, `print` and
   `printf("%s")`.  String parameters and string returns are supported.
