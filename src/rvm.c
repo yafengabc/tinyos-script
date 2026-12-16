@@ -19,7 +19,7 @@ enum {
     R_LOADB, R_STOREB, R_STRCPY, R_STRCAT,
     R_STRLEN, R_STRCMP, R_ATOI, R_PRINTSTR,
     R_NE, R_LE, R_GE, R_NATIVEC,
-    R_INC_JMP, R_ADD_INC_JMP, R_BAD, R_REFILL
+    R_INC_JMP, R_ADD_INC_JMP, R_JGEI_RET, R_BAD, R_REFILL
 };
 
 /* Decoded-cache-only opcodes, never encoded in an image record: R_INC_JMP
@@ -292,7 +292,6 @@ typedef struct {
 
 static Frame frames[NFRAME];
 static uint32_t frame_ret[NFRAME];
-static uint8_t frame_dst[NFRAME];
 static int argbuf[16];
 static int entry_pc;
 #define FUNCMAX 512
@@ -487,7 +486,8 @@ static int map_chunk(int pc)
                 }
             }
         }
-        /* Fold ADD + RET when RET returns the ADD destination. */
+        /* Fold ADD + RET (returning the ADD destination) and the common
+         * JGE_I + RET base-case pair into single decoded records. */
         for (int j = 0; j + 1 < cnt; j++) {
             RIR *q = &dcache[slot][j];
             if (q->op == R_ADD) {
@@ -497,6 +497,10 @@ static int map_chunk(int pc)
                     q->d = -2;
                     q->op = R_RET;
                 }
+            } else if (q->op == R_JGE_I) {
+                RIR *ret = &dcache[slot][j + 1];
+                if (ret->op == R_RET && ret->a == q->a && ret->d == -1)
+                    q->op = R_JGEI_RET;
             }
         }
         /* Sequential execution runs off the end of the decoded chunk into
@@ -669,7 +673,6 @@ int main(int argc, char **argv)
     int m, pc, ret = 0, nframe = 0, rep, reps = 1, i;
     int summary = 0, quiet = 0, verbose;
     int t0, t1;
-    int *spillp;
     const char *path = 0;
     int ai = 1;
     IR8 pagebuf[NSLOT][PAGE_IR];
@@ -752,7 +755,6 @@ int main(int argc, char **argv)
         }
         nframe = 0;
         frames[0].r[0] = prog_argc;   /* main(argc, ...) */
-        spillp = frames[0].spill;
         RIR *ip, *chunk;
         int chunk_lo, chunk_len;
         int *r = frames[0].r;
@@ -839,15 +841,15 @@ int main(int argc, char **argv)
                 } else {
                     ret = r[q.a];
                 }
+            do_ret:
                 if (nframe == 0) goto done;
                 {
                     unsigned code = frame_ret[nframe];
-                    int cbase = (int)(code >> 12);
+                    int cbase = (int)((code >> 12) & 0xffffu);
                     unsigned off = code & 0xfffu;
-                    int dst = frame_dst[nframe];
+                    int dst = (int)(code >> 28);
                     nframe--;
                     r = frames[nframe].r;
-                    spillp = frames[nframe].spill;
                     frames[nframe].r[dst] = ret;
                     /* Same-chunk returns resume directly from the packed
                      * chunk-offset address; cross-chunk returns reconstruct
@@ -901,10 +903,9 @@ int main(int argc, char **argv)
                 if (nframe + 1 >= NFRAME) { puts("rvm: call depth\n"); return 1; }
                 nframe++;
                 r = frames[nframe].r;
-                spillp = frames[nframe].spill;
                 frame_ret[nframe] = (uint32_t)(((unsigned)chunk_lo << 12) |
-                    (unsigned)((uintptr_t)ip - (uintptr_t)chunk));
-                frame_dst[nframe] = (uint8_t)q.b;
+                    (unsigned)((uintptr_t)ip - (uintptr_t)chunk) |
+                    (((unsigned)q.b & 0xf) << 28));
                 if (nargs == 1) {
                     frames[nframe].r[0] = argbuf[0];
                 } else {
@@ -916,11 +917,11 @@ int main(int argc, char **argv)
             }
             case R_LOADL:
                 if ((unsigned)q.a >= NSPILL) { puts("spill load out of range\n"); return 1; }
-                r[q.d] = spillp[q.a];
+                r[q.d] = frames[nframe].spill[q.a];
                 break;
             case R_STOREL:
                 if ((unsigned)q.b >= NSPILL) { puts("spill store out of range\n"); return 1; }
-                spillp[q.b] = r[q.a];
+                frames[nframe].spill[q.b] = r[q.a];
                 break;
             case R_LOADD: r[q.d] = g[r[q.a] + q.b]; break;
             case R_STORED: g[r[q.a] + q.b] = r[q.c]; break;
@@ -1136,6 +1137,10 @@ int main(int argc, char **argv)
                 if (q.b >= 0) r[q.b] = res;
                 break;
             }
+            case R_JGEI_RET:
+                if (r[q.a] >= q.b) JUMP_DECODED(q.d, q.c);
+                ret = r[q.a];
+                goto do_ret;
             case R_BAD:
                 puts("rvm: bad op\n"); return 1;
             case R_REFILL:
