@@ -42,7 +42,7 @@ After a function body is parsed:
 
 | Limit | Host build | Board build (`__riscv` / `__arm__`) |
 |---|---:|---:|
-| AST nodes per function | 4096 | 256 |
+| AST nodes per function | 4096 | 512 |
 | IR instructions per function | 1024 | 256 |
 | Functions per program | 1024 | 256 |
 | Symbols | 64 | 64 |
@@ -52,21 +52,33 @@ After a function body is parsed:
 | Declaration/field text | per function, 3072 B | same |
 
 Hitting one prints a diagnostic and exits non-zero; nothing is truncated
-silently.  The board limits are why the large tests (`bigbody`, and the `-rir`
-images) are compiled on the host and only `rcc` runs on the target.
+silently.  The board limits are still below the host's (IR 256, 96 vregs,
+256 functions), so programs past those ceilings are compiled on the host and
+only `rcc` runs on the target; the 40-byte node layout lets the current tests
+including `bigbody` and `hugeir` fit the board AST cap.
 
 ## AST representation
 
-An AST node is 56 bytes:
+An AST node is 40 bytes on the 32-bit targets:
 
 ```c
 uint64_t hash;        /* 64-bit FNV-1a of an identifier; N_DECL: text offset */
-Node *lhs, *rhs, *cond, *then, *els, *body, *next, *args;
-int val;
-uint32_t field_off;   /* dotted field path, in the per-function text pool */
+union { Node *lhs; Node *els; Node *args; };   /* disjoint by node kind */
+Node *rhs;
+Node *cond;
+union { Node *body; Node *then; };             /* N_IF uses then, not body */
+Node *next;
+union { int val; uint32_t field_off; };        /* disjoint by node kind */
 uint16_t alen, line;
-uint8_t kind, stype, ftype, ctype;
+uint16_t kind : 6, stype : 5, ftype : 1, ctype : 2;
 ```
+
+The overlaid pointers and payloads are never live on the same node kind:
+`IF` uses `cond/then/els`, `FOR` uses `lhs/cond/rhs/body`, calls use `args`,
+and blocks/loops use `body`; `val` is only on literal/format/case nodes while
+`field_off` is only on struct-member nodes.  Compared with the previous 56-byte
+layout, the board AST pool doubles from 256 to 512 nodes with about 6 KiB more
+BSS.
 
 Identifiers are hashes; the symbol, function, struct and constant tables keep
 the real names, so a collision (equal hash, different spelling) is detected at

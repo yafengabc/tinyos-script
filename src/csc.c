@@ -18,26 +18,44 @@ TOS_STACK(16 * 1024);
 #undef IR_MAX
 #undef VREG_MAX
 #define SRC_MAX 4096
-#define NODE_MAX 256
+#define NODE_MAX 512
 #define IR_MAX 256
 #define VREG_MAX 96
 #endif
 
 typedef struct Node Node;
+/* 40 bytes on the 32-bit targets.  The child pointers are overlaid by node
+ * kind (IF uses cond/then/els; FOR uses lhs/cond/rhs/body; calls use args;
+ * blocks/loops use body), and val/field_off are never live together.  That
+ * keeps the pointer payload to five words plus the 64-bit hash and lets a
+ * board compile hold 512 nodes in ~6 KiB more BSS than the old 256x56 B. */
 struct Node {
-    uint64_t hash;      /* identifier hash; N_DECL keeps a text-pool offset */
-    Node *lhs, *rhs;
-    Node *cond, *then, *els, *body, *next;
-    Node *args;
-    int val;
-    uint32_t field_off; /* text-pool offset of a (possibly dotted) field path */
+    uint64_t hash;      /* identifier hash; N_DECL: text-pool offset */
+    union {
+        Node *lhs;
+        Node *els;      /* N_IF */
+        Node *args;     /* calls / printf */
+    };
+    Node *rhs;
+    Node *cond;         /* if / while / do / for */
+    union {
+        Node *body;     /* blocks / loops / switch cases */
+        Node *then;     /* N_IF */
+    };
+    Node *next;
+    union {
+        int val;
+        uint32_t field_off; /* dotted field path in text_pool */
+    };
     uint16_t alen;
     uint16_t line;
-    uint8_t kind;
-    uint8_t stype;
-    uint8_t ftype;      /* 1 = Q16.16 float literal/value */
-    uint8_t ctype;      /* 1 = char, 2 = char array, 3 = string */
+    uint16_t kind : 6;
+    uint16_t stype : 5;
+    uint16_t ftype : 1; /* 1 = Q16.16 float literal/value */
+    uint16_t ctype : 2; /* 1 = char, 2 = char array, 3 = string */
 };
+_Static_assert(sizeof(void *) != 4 || sizeof(Node) == 40,
+               "Node layout must stay 40 bytes on 32-bit targets");
 
 enum {
     N_NUM, N_VAR, N_ADD, N_SUB, N_MUL, N_DIV, N_MOD,
@@ -51,6 +69,7 @@ enum {
     N_MEMBER, N_ASSIGN_MEMBER,
     N_MEMBER_INDEX, N_ASSIGN_MEMBER_INDEX
 };
+_Static_assert(N_ASSIGN_MEMBER_INDEX < 64, "Node.kind bitfield too narrow");
 
 typedef struct {
     char name[32];
