@@ -258,94 +258,92 @@ static int func_pc[FUNCMAX];
 static int nfunc;
 
 static inline int sx5(int v) { return (v & 16) ? (v | ~31) : v; }
+static inline int sx12(int v) { return (v & 0x800) ? (v | ~0xfff) : v; }
 
-/* Decode one packed RIR8 record straight into the RIR dispatch struct. */
+/* Decode one packed RIR8 record into the RIR dispatch struct.  Normal records
+ * (all operators/branches/loads/stores) take the straight-line four-field
+ * path with no switch; only the rare wide immediate/array/native opcodes use
+ * the bit-unpacking cases.  Bit 7 of w0 marks the wide form. */
 static inline RIR decode8fast(uint32_t w0, uint32_t w1)
 {
     RIR q;
-    uint64_t bits = ((uint64_t)w1 << 32) | (uint64_t)w0;
-    int op = (int)(w0 & 0xffu);
-    int a = 0, b = 0, c = 0, d = 0;
+    int raw = (int)(w0 & 0xffu);
 
-    q.op = op;
-    switch (op) {
-    case R_CONST:
-        a = (int)(bits >> 8);
-        d = (int)((bits >> 40) & 31u);
-        break;
-    case R_ADDI: case R_SUBI: case R_MULI:
-        a = (int)((bits >> 8) & 31u);
-        b = (int)(bits >> 13);
-        d = (int)((bits >> 45) & 31u);
-        break;
-    case R_JLT_I: case R_JGE_I: case R_JGT_I:
-    case R_JLE_I: case R_JEQ_I: case R_JNE_I:
-        a = (int)((bits >> 8) & 31u);
-        b = (int)(bits >> 13);
-        c = (int)((bits >> 45) & 0x1ffffu);
-        break;
-    case R_JMP:
-        a = (int)((bits >> 8) & 0x1ffffu);
-        break;
-    case R_JZ:
-        a = (int)((bits >> 8) & 31u);
-        b = (int)((bits >> 13) & 0x1ffffu);
-        break;
-    case R_JLT: case R_JGE: case R_JGT: case R_JLE: case R_JEQ: case R_JNE:
-        a = (int)((bits >> 8) & 31u);
-        b = (int)((bits >> 13) & 31u);
-        c = (int)((bits >> 18) & 0x1ffffu);
-        break;
-    case R_LOADA:
-        a = (int)((bits >> 8) & 0xfffu);
-        b = (int)((bits >> 20) & 31u);
-        c = (int)((bits >> 25) & 0xffffu);
-        d = (int)((bits >> 41) & 31u);
-        break;
-    case R_STOREA:
-        a = (int)((bits >> 8) & 0xfffu);
-        b = (int)((bits >> 20) & 31u);
-        c = (int)((bits >> 25) & 31u);
-        d = (int)((bits >> 30) & 0xffffu);
-        break;
-    case R_STOREA_I:
-        a = (int)((bits >> 8) & 0xfffu);
-        b = (int)((bits >> 20) & 31u);
-        c = (int)((bits >> 25) & 0xffffu);
-        if (c & 0x8000) c |= ~0xffff;
-        d = (int)((bits >> 41) & 0xffffu);
-        break;
-    case R_BOUNDS:
-        a = (int)((bits >> 8) & 31u);
-        b = (int)((bits >> 13) & 0xffffu);
-        break;
-    case R_NATIVE:
-        a = (int)((bits >> 8) & 63u);
-        b = sx5((int)((bits >> 14) & 31u));
-        c = sx5((int)((bits >> 19) & 31u));
-        d = sx5((int)((bits >> 24) & 31u));
-        break;
-    case R_NATIVER:
-        a = (int)((bits >> 8) & 63u);
-        b = sx5((int)((bits >> 14) & 31u));
-        c = sx5((int)((bits >> 19) & 31u));
-        d = (int)((bits >> 24) & 31u);
-        break;
-    case R_NATIVEC:
-        a = (int)((bits >> 8) & 63u);
-        b = sx5((int)((bits >> 14) & 31u));
-        break;
-    default:
-        a = (int)((w0 >> 8) & 0xfffu);
-        b = (int)((w0 >> 20) & 0xfffu);
-        c = (int)(w1 & 0xfffu);
-        d = (int)((w1 >> 12) & 0xfffu);
-        break;
+    if (!(raw & 0x80)) {
+        q.op = raw;
+        q.a = sx12((int)((w0 >> 8) & 0xfffu));
+        q.b = sx12((int)((w0 >> 20) & 0xfffu));
+        q.c = sx12((int)(w1 & 0xfffu));
+        q.d = sx12((int)((w1 >> 12) & 0xfffu));
+        return q;
     }
-    q.a = a; q.b = b; q.c = c; q.d = d;
-    return q;
+    {
+        uint64_t bits = ((uint64_t)w1 << 32) | (uint64_t)w0;
+        int op = raw & 0x7f;
+        int a = 0, b = 0, c = 0, d = 0;
+        q.op = op;
+        switch (op) {
+        case R_CONST:
+            a = (int)(bits >> 8);
+            d = (int)((bits >> 40) & 31u);
+            break;
+        case R_ADDI: case R_SUBI: case R_MULI:
+            a = (int)((bits >> 8) & 31u);
+            b = (int)(bits >> 13);
+            d = (int)((bits >> 45) & 31u);
+            break;
+        case R_JLT_I: case R_JGE_I: case R_JGT_I:
+        case R_JLE_I: case R_JEQ_I: case R_JNE_I:
+            a = (int)((bits >> 8) & 31u);
+            b = (int)(bits >> 13);
+            c = sx12((int)((bits >> 45) & 0xfffu));
+            break;
+        case R_LOADA:
+            a = (int)((bits >> 8) & 0xfffu);
+            b = (int)((bits >> 20) & 31u);
+            c = (int)((bits >> 25) & 0xffffu);
+            d = (int)((bits >> 41) & 31u);
+            break;
+        case R_STOREA:
+            a = (int)((bits >> 8) & 0xfffu);
+            b = (int)((bits >> 20) & 31u);
+            c = (int)((bits >> 25) & 31u);
+            d = (int)((bits >> 30) & 0xffffu);
+            break;
+        case R_STOREA_I:
+            a = (int)((bits >> 8) & 0xfffu);
+            b = (int)((bits >> 20) & 31u);
+            c = (int)((bits >> 25) & 0xffffu);
+            if (c & 0x8000) c |= ~0xffff;
+            d = (int)((bits >> 41) & 0xffffu);
+            break;
+        case R_BOUNDS:
+            a = (int)((bits >> 8) & 31u);
+            b = (int)((bits >> 13) & 0xffffu);
+            break;
+        case R_NATIVE:
+            a = (int)((bits >> 8) & 63u);
+            b = sx5((int)((bits >> 14) & 31u));
+            c = sx5((int)((bits >> 19) & 31u));
+            d = sx5((int)((bits >> 24) & 31u));
+            break;
+        case R_NATIVER:
+            a = (int)((bits >> 8) & 63u);
+            b = sx5((int)((bits >> 14) & 31u));
+            c = sx5((int)((bits >> 19) & 31u));
+            d = (int)((bits >> 24) & 31u);
+            break;
+        case R_NATIVEC:
+            a = (int)((bits >> 8) & 63u);
+            b = sx5((int)((bits >> 14) & 31u));
+            break;
+        default:
+            break;
+        }
+        q.a = a; q.b = b; q.c = c; q.d = d;
+        return q;
+    }
 }
-
 
 static int map_page(int pc)
 {
@@ -580,8 +578,8 @@ int main(int argc, char **argv)
             case R_NE: r[q.d] = r[q.a] != r[q.b]; break;
             case R_LE: r[q.d] = r[q.a] <= r[q.b]; break;
             case R_GE: r[q.d] = r[q.a] >= r[q.b]; break;
-            case R_JZ: if (r[q.a] == 0) pc = q.b; break;
-            case R_JMP: pc = q.a; break;
+            case R_JZ: if (r[q.a] == 0) pc += q.b; break;
+            case R_JMP: pc += q.a; break;
             case R_RET:
                 ret = r[q.a];
                 if (nframe == 0) goto done;
@@ -652,18 +650,18 @@ int main(int argc, char **argv)
             case R_ADDI: r[q.d] = r[q.a] + q.b; break;
             case R_SUBI: r[q.d] = r[q.a] - q.b; break;
             case R_MULI: r[q.d] = r[q.a] * q.b; break;
-            case R_JLT: if (r[q.a] < r[q.b]) pc = q.c; break;
-            case R_JGE: if (r[q.a] >= r[q.b]) pc = q.c; break;
-            case R_JGT: if (r[q.a] > r[q.b]) pc = q.c; break;
-            case R_JLE: if (r[q.a] <= r[q.b]) pc = q.c; break;
-            case R_JEQ: if (r[q.a] == r[q.b]) pc = q.c; break;
-            case R_JNE: if (r[q.a] != r[q.b]) pc = q.c; break;
-            case R_JLT_I: if (r[q.a] < q.b) pc = q.c; break;
-            case R_JGE_I: if (r[q.a] >= q.b) pc = q.c; break;
-            case R_JGT_I: if (r[q.a] > q.b) pc = q.c; break;
-            case R_JLE_I: if (r[q.a] <= q.b) pc = q.c; break;
-            case R_JEQ_I: if (r[q.a] == q.b) pc = q.c; break;
-            case R_JNE_I: if (r[q.a] != q.b) pc = q.c; break;
+            case R_JLT: if (r[q.a] < r[q.b]) pc += q.c; break;
+            case R_JGE: if (r[q.a] >= r[q.b]) pc += q.c; break;
+            case R_JGT: if (r[q.a] > r[q.b]) pc += q.c; break;
+            case R_JLE: if (r[q.a] <= r[q.b]) pc += q.c; break;
+            case R_JEQ: if (r[q.a] == r[q.b]) pc += q.c; break;
+            case R_JNE: if (r[q.a] != r[q.b]) pc += q.c; break;
+            case R_JLT_I: if (r[q.a] < q.b) pc += q.c; break;
+            case R_JGE_I: if (r[q.a] >= q.b) pc += q.c; break;
+            case R_JGT_I: if (r[q.a] > q.b) pc += q.c; break;
+            case R_JLE_I: if (r[q.a] <= q.b) pc += q.c; break;
+            case R_JEQ_I: if (r[q.a] == q.b) pc += q.c; break;
+            case R_JNE_I: if (r[q.a] != q.b) pc += q.c; break;
             case R_STOREA_I: {
                 int ix = r[q.b];
                 if (ix < 0 || ix >= q.d) { puts("bounds\n"); return 1; }

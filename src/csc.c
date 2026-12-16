@@ -3536,12 +3536,13 @@ static void parse_function(int pass, int rtype, int rstruct, const char *name, i
 
     for (int pc = 0; pc < nir; pc++) {
         RIR q = ir[pc];
+        /* RIR8 branches are relative to the next instruction. */
         if (q.op == R_JMP)
-            q.a += out_nir;
+            q.a = q.a - (pc + 1);
         else if (q.op == R_JZ)
-            q.b += out_nir;
+            q.b = q.b - (pc + 1);
         else if (branch_is_fused(q.op))
-            q.c += out_nir;
+            q.c = q.c - (pc + 1);
         write_ir(&q);
     }
     out_nir += nir;
