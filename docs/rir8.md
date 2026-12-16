@@ -1,17 +1,19 @@
 # RIR8: 8-byte instruction records (experiment)
 
-Status: experiment on the `rir8` branch, not for `main`.  `csc -b i8` writes
-it and `rvm` reads it; the default `csc`/`rvm` path is still RIR2 (20-byte
-records) and `rcc` still accepts RIR2 images only.
+Status: experiment branch `rir8`.  This branch's `csc` emits 8-byte records by
+default and its `rvm` is an RIR8-only interpreter; there is no compile-time
+compatibility switch.  The 20-byte RIR2 toolchain (and `rcc` native backend)
+lives on `main`, so switch branches to build/run that format.
 
 ```text
-csc -b i8 input.c output.rir     # magic "RIR8", 28-byte header
-python tools/test.py --i8        # same golden matrix through RIR8 + rvm
+source.c --csc--> RIR8 image --rvm--> run
+python tools/test.py             # 43 golden cases through RIR8 + rvm
 ```
 
-The header and section order are unchanged (`nir`, `gsize`, `entry`,
-`nfuncs`, `strsize`, `dsize`; records, function table, string pool, arena).
-Only the record stride changes; `rvm` detects RIR8 by its magic.
+The header is the RIR2 28-byte header with magic `"RIR8"` and the same section
+order (`nir`, `gsize`, `entry`, `nfuncs`, `strsize`, `dsize`; records,
+function table, string pool, arena).  Only the record stride and encoding
+change.
 
 ## Encoding
 
@@ -37,34 +39,30 @@ forms are:
 | `NATIVE/NATIVER/NATIVEC` | 6-bit native id + signed 5-bit register/-1 fields |
 
 `STOREA_I` values outside signed 16 bits are lowered by `csc` to
-`CONST + STOREA`, as in the 12-byte experiment.  Branch targets are 17-bit
-(up to 131,071 instructions); `csc` reports an operand-range error rather
-than truncating a value that does not fit.
+`CONST + STOREA`.  Branch targets are 17-bit (up to 131,071 instructions);
+`csc` reports an operand-range error rather than truncating a value that does
+not fit.
 
-## Decoding
+## RIR8-only interpreter
 
-Two profiles are provided:
+`rvm` on this branch loads only RIR8 images (`rvm: RIR8 image required` for
+other magic).  Page slots hold packed 8-byte records directly
+(`IR8 page[NSLOT][PAGE_IR]`), and the dispatch loop decodes the current record
+with an opcode-specialised `decode8fast()`; there is no 20-byte `RIR` page
+cache, no `recbuf`, and no legacy RIR2 loader.
 
-- **Dual `rvm` (default)**: keeps the usual 20-byte `RIR page[NSLOT][PAGE_IR]`
-  dispatch cache and expands RIR8 records into it when a page is mapped, 32
-  records (`REC_CHUNK`) at a time via a 256-byte `recbuf`.  The hot dispatch
-  loop and `RIR` layout are untouched, so CPU-bound speed is neutral; only
-  page-map work changes.  RIR8 also compiles/loads the legacy 20-byte path.
-- **RIR8-only `rvm8` (`-DRIR8_ONLY`, also built by `make` and exercised by
-  `tools/test.py --i8`)**: drops 20-byte compatibility and stores packed
-  8-byte records directly in the page slots (`2 x 256 x 8B = 4 KiB` on the
-  board instead of 20B slots = 10 KiB).  Each instruction is decoded on fetch
-  by an opcode-specialised `decode8fast()`; there is no `recbuf` and no
-  legacy loader.  This is the memory-oriented profile: host BSS drops from
-  51,168 B (dual RIR8) to 26,336 B; the target board BSS is about **13.7 KB**
-  plus the 8 KB stack, ~21.7 KB RAM per VM instance (versus ~20 KB BSS /
-  ~28 KB RAM for the 20B dual build).  The cost is per-instruction decode:
-  host `bloop3` is ~10% slower and `fib24` ~36% slower than the page-expanded
-  dual build; `hugeir` is unchanged.  For RV32 the per-instruction penalty is
-  expected to be larger (the 12-byte experiment measured +38..43%), while
-  the page-expanded dual build stays speed-neutral.  Use `rvm8` when the
-  RAM/instance window matters more than CPU-bound code, `rvm` when speed is
-  the priority.
+Removing the 20-byte compatibility path cuts the board VM window
+substantially:
+
+| build (`__riscv` target profile) | `.bss` | stack | RAM window / instance |
+|---|---:|---:|---:|
+| main RIR2 `rvm` (20B records) | ~19.8 KB | 8 KB | ~28 KB |
+| this branch RIR8 `rvm` | **~13.7 KB** | 8 KB | **~21.7 KB** |
+
+Host object size also drops from ~51 KB BSS (dual 20B+8B prototype) to
+**26,336 B** BSS / 8,328 B text for the pure RIR8 interpreter.  The 8-byte
+page slot means a board 2 × 256 page cache is 4 KiB instead of 10 KiB, and
+each page fault reads 2 KiB instead of 5 KiB from flash.
 
 ## Measurements (host)
 
@@ -78,14 +76,10 @@ Image sizes:
 | `bigir` | 28,864 | 11,632 | 40.3% |
 | `hugeir` | 59,112 | 23,736 | 40.2% |
 
-The fixed 28-byte header, function table, string pool and arena are not
-compressed, so small images land around 45% while large code-heavy images
-approach the 8/20 = 40% record ratio.
-
-`python tools/test.py --i8` passes the same 43 deterministic cases with
-matching output through both `rvm` and `rvm8`.  Host `rvm` page-expanded
-timings are neutral within noise (for example `bloop3` 5 reps: RIR2 39 ms vs
-RIR8 dual 39 ms; `hugeir` 5 reps: both around 0-1 ms), while `rvm8` pays
-per-instruction decode (see above).  The expected board win of the dual path
-is smaller page reads (2 KiB instead of 5 KiB per page) for page-fault-heavy
-scripts; this has not yet been measured on QEMU/board.
+`python tools/test.py` passes the same 43 deterministic cases with matching
+output.  Host `rvm` timings show the per-instruction decode cost: for example
+`bloop3` 5 reps is 43 ms vs 38 ms on main RIR2 (+13%) and `fib24` 15 ms vs
+11 ms (+36%); `hugeir` is unchanged.  On RV32 the decode penalty is expected
+to be larger (the 12-byte experiment measured +38..43% for per-instruction
+decode); the trade is explicitly RAM/flash window for CPU time.  `rcc` is
+not ported to RIR8 on this branch.

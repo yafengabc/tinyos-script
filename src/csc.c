@@ -178,8 +178,6 @@ static int gdata_next;
 
 static RIR ir[IR_MAX];
 static int nir;
-/* -b i8 writes 8-byte compact records; in-memory RIR stays 20 bytes. */
-static int rec8;
 static int vreg;
 static int last_type;
 static int cur_rtype;
@@ -2223,7 +2221,7 @@ static int gen_expr_into(Node *n, int dst)
         a = gen_value(n->lhs);
         a = coerce_to(a, last_type, 0);
         if (n->rhs->kind == N_NUM && !n->rhs->ftype) {
-            if (rec8 && (n->rhs->val < -32768 || n->rhs->val > 32767)) {
+            if (n->rhs->val < -32768 || n->rhs->val > 32767) {
                 int t = new_temp();
                 emit(R_CONST, n->rhs->val, 0, 0, t);
                 emit(R_STOREA, s->offset, a, t, s->alen);
@@ -3342,20 +3340,11 @@ static void write_u32(int fd, int v)
 
 static void write_ir(const RIR *q)
 {
-    uint8_t b[20];
-    int v[5];
-    if (rec8) {
-        uint32_t w0, w1;
-        if (rir8_pack(q->op, q->a, q->b, q->c, q->d, &w0, &w1) != 0)
-            die("RIR8 operand out of range");
-        write_u32(out_fd, (int)w0);
-        write_u32(out_fd, (int)w1);
-        return;
-    }
-    v[0] = q->op; v[1] = q->a; v[2] = q->b; v[3] = q->c; v[4] = q->d;
-    for (int k = 0; k < 5; k++)
-        put32(b + k * 4, v[k]);
-    write_all(out_fd, b, 20);
+    uint32_t w0, w1;
+    if (rir8_pack(q->op, q->a, q->b, q->c, q->d, &w0, &w1) != 0)
+        die("RIR8 operand out of range");
+    write_u32(out_fd, (int)w0);
+    write_u32(out_fd, (int)w1);
 }
 
 static int out_begin(const char *path)
@@ -3380,7 +3369,7 @@ static int out_finish(int mainid)
         write_all(out_fd, arena, arena_next);
 
     memset(h, 0, sizeof h);
-    h[0] = 'R'; h[1] = 'I'; h[2] = 'R'; h[3] = rec8 ? '8' : '2';
+    h[0] = 'R'; h[1] = 'I'; h[2] = 'R'; h[3] = '8';
     put32(h + 4, out_nir);
     put32(h + 8, gdata_next);
     put32(h + 12, sigs[mainid].entry_pc);
@@ -3784,9 +3773,7 @@ int main(int argc, char **argv)
     in = argv[ai];
     out = argv[ai + 1];
 
-    if (!strcmp(be, "i8")) {
-        rec8 = 1;
-    } else if (strcmp(be, "ir")) {
+    if (strcmp(be, "ir")) {
         if (!strcmp(be, "mc"))
             puts("csc: machine-code backend not implemented yet\n");
         else

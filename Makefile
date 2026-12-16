@@ -4,7 +4,7 @@ BUILD := build
 
 .PHONY: all test clean
 
-all: $(BUILD)/csc $(BUILD)/rvm $(BUILD)/rvm8 $(BUILD)/rcc
+all: $(BUILD)/csc $(BUILD)/rvm $(BUILD)/rcc
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -14,9 +14,6 @@ $(BUILD)/csc: src/csc.c src/rir8.h include/lib.h | $(BUILD)
 
 $(BUILD)/rvm: src/rvm.c src/rir8.h include/lib.h | $(BUILD)
 	$(CC) $(CFLAGS) src/rvm.c -o $@
-
-$(BUILD)/rvm8: src/rvm.c src/rir8.h include/lib.h | $(BUILD)
-	$(CC) $(CFLAGS) -DRIR8_ONLY src/rvm.c -o $@
 
 $(BUILD)/rcc: src/rcc/rcc.c src/rcc/rv32.inc include/lib.h | $(BUILD)
 	$(CC) $(CFLAGS) -DRCC_ARCH_RV32 src/rcc/rcc.c -o $@

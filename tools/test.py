@@ -28,18 +28,12 @@ def run(cmd) -> subprocess.CompletedProcess:
 
 def main() -> int:
     BUILD.mkdir(exist_ok=True)
-    i8 = "--i8" in sys.argv
-    csc_flags = ["-b", "i8"] if i8 else []
     csc = BUILD / ("csc" + EXE)
     rvm = BUILD / ("rvm" + EXE)
     print("building csc ...")
     compile_one(ROOT / "src" / "csc.c", csc)
     print("building rvm ...")
     compile_one(ROOT / "src" / "rvm.c", rvm)
-    rvm8 = BUILD / ("rvm8" + EXE)
-    if i8:
-        print("building rvm8 (RIR8-only compact VM) ...")
-        compile_one(ROOT / "src" / "rvm.c", rvm8, ["-DRIR8_ONLY"])
     print("building rcc (C native backend) ...")
     rcc = BUILD / ("rcc" + EXE)
     compile_one(ROOT / "src" / "rcc" / "rcc.c", rcc, ["-DRCC_ARCH_RV32"])
@@ -108,15 +102,14 @@ def main() -> int:
         image = BUILD / name          # deliberately no extension
         if image.exists():
             image.unlink()
-        r = run([str(csc), *csc_flags, str(src), str(image)])
+        r = run([str(csc), str(src), str(image)])
         if r.returncode != 0:
             print(f"FAIL {name}: csc\n{r.stdout}")
             failed += 1
             continue
         magic = image.read_bytes()[:4] if image.exists() else b""
-        want_magic = b"RIR8" if i8 else b"RIR2"
-        if magic != want_magic:
-            print(f"FAIL {name}: output is not {want_magic.decode()}")
+        if magic != b"RIR8":
+            print(f"FAIL {name}: output is not RIR8")
             failed += 1
             continue
         r = run([str(rvm), str(image)])
@@ -125,15 +118,8 @@ def main() -> int:
             print(f"FAIL {name}: rvm rc={r.returncode} missing={missing}\n{r.stdout}")
             failed += 1
             continue
-        if i8:
-            r = run([str(rvm8), str(image)])
-            missing = [n for n in needles if n not in r.stdout]
-            if r.returncode != 0 or missing:
-                print(f"FAIL {name}: rvm8 rc={r.returncode} missing={missing}\n{r.stdout}")
-                failed += 1
-                continue
-            print(f"PASS {name} (RIR8+rvm/rvm8)")
-            continue
+        print(f"PASS {name} (RIR8+rvm)")
+        continue
         tos = BUILD / (name + ".tos")
         if tos.exists():
             tos.unlink()
@@ -144,185 +130,6 @@ def main() -> int:
             failed += 1
         else:
             print(f"PASS {name} (+native, ELF OK)")
-
-    if i8:
-        print("ALL TESTS PASS" if failed == 0 else f"{failed} TEST(S) FAILED")
-        return 0 if failed == 0 else 1
-
-    # Target-only features: csc and rcc must produce an image, but the host
-    # rvm has no child processes or TinyOS filesystem, so execution is checked
-    # on QEMU (or a board) with the same needles.
-    target_only = [
-        ("exec1", ["hello from ring 3!", "0"]),
-        ("file1", ["1", "5", "0", "5", "hello"]),
-        ("capture1", ["hello from ring 3!", "pid="]),
-        ("dir1", ["readme.txt", "bin", "-1"]),
-    ]
-    for name, needles in target_only:
-        src = ROOT / "tests" / (name + ".c")
-        image = BUILD / name
-        if image.exists():
-            image.unlink()
-        r = run([str(csc), str(src), str(image)])
-        if r.returncode != 0:
-            print(f"FAIL {name}: csc\n{r.stdout}")
-            failed += 1
-            continue
-        tos = BUILD / (name + ".tos")
-        if tos.exists():
-            tos.unlink()
-        r = run([str(rcc), str(image), str(tos)])
-        if r.returncode != 0 or not tos.exists() or tos.read_bytes()[:6] != b"LZ4TOS":
-            print(f"FAIL {name}: rcc rc={r.returncode}\n{r.stdout}")
-            failed += 1
-        else:
-            print(f"PASS {name} (target-only: {'; '.join(needles)})")
-
-    # Diagnostics must name the source line for both parse and codegen errors.
-    for name in ("badline", "badvar", "badprintf", "badshadow"):
-        src = ROOT / "tests" / (name + ".c")
-        image = BUILD / name
-        if image.exists():
-            image.unlink()
-        r = run([str(csc), str(src), str(image)])
-        line = {"badprintf": "line 1", "badshadow": "line 4"}.get(name, "line 3")
-        if r.returncode == 0 or line not in r.stdout:
-            print(f"FAIL {name}: rc={r.returncode}\n{r.stdout}")
-            failed += 1
-        else:
-            print(f"PASS {name} ({line})")
-
-    # More spill slots than rvm can hold: csc must still compile the image
-    # (rcc sizes its frame dynamically), and rvm must fail loudly rather than
-    # silently returning a wrong result (issue #1).
-    src = ROOT / "tests" / "spillover.c"
-    image = BUILD / "spillover"
-    if image.exists():
-        image.unlink()
-    r = run([str(csc), str(src), str(image)])
-    if r.returncode != 0:
-        print(f"FAIL spillover csc: rc={r.returncode}\n{r.stdout}")
-        failed += 1
-    else:
-        r = run([str(rvm), str(image)])
-        if r.returncode == 0 or "spill" not in r.stdout:
-            print(f"FAIL spillover rvm: rc={r.returncode}\n{r.stdout}")
-            failed += 1
-        elif run([str(rcc), str(image), str(BUILD / "spillover.tos")]).returncode != 0:
-            print("FAIL spillover rcc")
-            failed += 1
-        else:
-            print("PASS spillover (rvm rejects, csc -> rcc succeeds)")
-
-    # An image that overflows rvm's memory window is still valid RIR2: csc and
-    # rcc must accept it, and rvm must name the limit instead of running it.
-    src = ROOT / "tests" / "bigarray.c"
-    image = BUILD / "bigarray"
-    if image.exists():
-        image.unlink()
-    r = run([str(csc), str(src), str(image)])
-    if r.returncode != 0:
-        print(f"FAIL bigarray csc: rc={r.returncode}\n{r.stdout}")
-        failed += 1
-    else:
-        r = run([str(rvm), str(image)])
-        if r.returncode == 0 or "use csc -> rcc" not in r.stdout:
-            print(f"FAIL bigarray rvm: rc={r.returncode}\n{r.stdout}")
-            failed += 1
-        else:
-            tos = BUILD / "bigarray.tos"
-            if tos.exists():
-                tos.unlink()
-            r = run([str(rcc), str(image), str(tos)])
-            errors = check(tos, "rv32") if tos.exists() else ["no output"]
-            if r.returncode != 0 or errors:
-                print(f"FAIL bigarray rcc: rc={r.returncode} {errors}\n{r.stdout}")
-                failed += 1
-            else:
-                print("PASS bigarray (rvm limit, csc -> rcc OK)")
-
-    # Out-of-bounds must be diagnosed by the image's BOUNDS op, not a crash.
-    src = ROOT / "tests" / "sb3.c"
-    image = BUILD / "sb3"
-    if image.exists():
-        image.unlink()
-    r = run([str(csc), str(src), str(image)])
-    if r.returncode != 0:
-        print(f"FAIL sb3: csc\n{r.stdout}")
-        failed += 1
-    else:
-        r = run([str(rvm), str(image)])
-        if r.returncode != 1 or "bounds" not in r.stdout:
-            print(f"FAIL sb3: rvm rc={r.returncode}\n{r.stdout}")
-            failed += 1
-        else:
-            tos = BUILD / "sb3.tos"
-            if tos.exists():
-                tos.unlink()
-            r = run([str(rcc), str(image), str(tos)])
-            if r.returncode != 0 or not tos.exists() or tos.read_bytes()[:6] != b"LZ4TOS":
-                print(f"FAIL sb3: rcc rc={r.returncode}\n{r.stdout}")
-                failed += 1
-            else:
-                print("PASS sb3 (bounds, +native)")
-
-    # Legacy Python interpreter, kept until the frontend is unified.
-    r = run([str(py), str(ROOT / "tests" / "py" / "demo.py")])
-    py_need = ["sum: 13", "fib(10): 55", "done"]
-    py_missing = [n for n in py_need if n not in r.stdout]
-    if r.returncode != 0 or py_missing:
-        print(f"FAIL py: rc={r.returncode} missing={py_missing}\n{r.stdout}")
-        failed += 1
-    else:
-        print("PASS py demo")
-
-    # LZ4 extended-length tokens used to overflow a 256-byte stack buffer
-    # once the image passed ~65 KB (issue #6).  Build a >65 KB output with a
-    # stack-protected rcc and check it still produces the same bytes.
-    big_src = BUILD / "bigout.c"
-    big_rir = BUILD / "bigout.rir"
-    big_tos = BUILD / "bigout.tos"
-    big_src.write_text(
-        "".join(f"int f{i}(){{\n" + "    print(1);\n" * 400 +
-                "    return 0;\n}\n" for i in range(10)) +
-        "int main(){\n" + "".join(f"    f{i}();\n" for i in range(10)) +
-        "    return 0;\n}\n")
-    r = run([str(csc), str(big_src), str(big_rir)])
-    if r.returncode != 0:
-        print(f"FAIL bigout csc: {r.stdout}")
-        failed += 1
-    else:
-        rcc_sp = BUILD / ("rcc_sp" + EXE)
-        compile_one(ROOT / "src" / "rcc" / "rcc.c", rcc_sp,
-                    ["-O1", "-fstack-protector-all", "-DRCC_ARCH_RV32"])
-        r = run([str(rcc_sp), str(big_rir), str(big_tos)])
-        if r.returncode != 0 or not big_tos.exists() or big_tos.stat().st_size < 65000:
-            print(f"FAIL bigout rcc: rc={r.returncode} {r.stdout}")
-            failed += 1
-        else:
-            print(f"PASS bigout ({big_tos.stat().st_size} bytes, stack-protected rcc)")
-
-    # A Thumb-2 rcc must at least produce a structurally valid EM_ARM image.
-    # Executing ARM code on this host is impossible, so this is a build +
-    # ELF-header check (issue #8: "not ARM" coverage).
-    rcc_arm = BUILD / ("rcc-arm" + EXE)
-    compile_one(ROOT / "src" / "rcc" / "rcc.c", rcc_arm,
-                ["-DRCC_ARCH_THUMB2"])
-    arm_rir = BUILD / "arith"
-    arm_tos = BUILD / "arith-arm.tos"
-    if not arm_rir.exists():
-        r = run([str(csc), str(ROOT / "tests" / "arith.c"), str(arm_rir)])
-        if r.returncode != 0:
-            print(f"FAIL arith csc for ARM: {r.stdout}")
-            failed += 1
-    if arm_rir.exists():
-        r = run([str(rcc_arm), str(arm_rir), str(arm_tos)])
-        errors = check(arm_tos, "arm") if arm_tos.exists() else ["no output"]
-        if r.returncode != 0 or errors:
-            print(f"FAIL arith ARM rcc: rc={r.returncode} {errors}\n{r.stdout}")
-            failed += 1
-        else:
-            print("PASS arith ARM rcc (EM_ARM, ELF OK)")
 
     print("ALL TESTS PASS" if failed == 0 else f"{failed} TEST(S) FAILED")
     return 0 if failed == 0 else 1

@@ -14,7 +14,7 @@ source.c --csc--> RIR2 image --rvm--> run
 - [`rcc.md`](rcc.md) — the native backend: backend selection, ELF/LZ4TOS
   layout, RV32 and Thumb-2 ABIs, code generation, limits, QEMU procedure.
 - [`rir8.md`](rir8.md) — experiment on the `rir8` branch: 8-byte compact
-  instruction records for `csc -b i8` + `rvm`.
+  instruction records with an RIR8-only `rvm` interpreter.
 
 The byte-level image format and opcode semantics are in
 [`../spec/rir2.md`](../spec/rir2.md).  The TinyOS integration (pinned copies,

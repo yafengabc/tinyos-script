@@ -52,21 +52,10 @@ typedef struct { uint32_t w0, w1; } IR8;
 #define IRMAX   (1 << 16)      /* header sanity cap, not a RAM budget */
 
 static int page_tag[NSLOT];
-#ifdef RIR8_ONLY
-/* Compact-only profile: page slots hold packed 8-byte records directly; the
- * legacy 20-byte loader/page-expansion path is compiled out. */
+/* This branch's VM is a native RIR8 interpreter: page slots hold packed
+ * 8-byte records directly and fetch decodes one instruction at a time. */
 static IR8 page[NSLOT][PAGE_IR];
 static IR8 *cur8;
-static int rec_bytes = 8;
-#else
-static RIR page[NSLOT][PAGE_IR];
-/* RIR2 records are 20 bytes; RIR8 records are 8 bytes and are expanded into
- * the normal 20-byte RIR page when a page is mapped (hot loop is unchanged). */
-static int rec_bytes = 20;
-#define REC_CHUNK 32
-static uint8_t recbuf[REC_CHUNK * 8];
-static RIR *cur;
-#endif
 static int rir_fd = -1;
 static int nir;
 
@@ -268,7 +257,6 @@ static int entry_pc;
 static int func_pc[FUNCMAX];
 static int nfunc;
 
-#ifdef RIR8_ONLY
 static inline int sx5(int v) { return (v & 16) ? (v | ~31) : v; }
 
 /* Decode one packed RIR8 record straight into the RIR dispatch struct. */
@@ -357,7 +345,7 @@ static inline RIR decode8fast(uint32_t w0, uint32_t w1)
     q.a = a; q.b = b; q.c = c; q.d = d;
     return q;
 }
-#endif
+
 
 static int map_page(int pc)
 {
@@ -366,7 +354,6 @@ static int map_page(int pc)
     int n = nir - base < PAGE_IR ? nir - base : PAGE_IR;
     int slot = pg & (NSLOT - 1);
 
-#ifdef RIR8_ONLY
     if (page_tag[slot] != pg) {
         if (lseek(rir_fd, 28L + (long)base * 8L, 0) < 0)
             return 0;
@@ -375,35 +362,6 @@ static int map_page(int pc)
         page_tag[slot] = pg;
     }
     cur8 = page[slot];
-#else
-    if (page_tag[slot] != pg) {
-        if (lseek(rir_fd, 28L + (long)base * rec_bytes, 0) < 0)
-            return 0;
-        if (rec_bytes == 8) {
-            int i;
-            for (i = 0; i < n; i += REC_CHUNK) {
-                int k = n - i < REC_CHUNK ? n - i : REC_CHUNK;
-                int j;
-                if (read(rir_fd, recbuf, k * 8) != k * 8)
-                    return 0;
-                for (j = 0; j < k; j++) {
-                    const uint8_t *p = recbuf + j * 8;
-                    uint32_t w0 = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-                                  ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-                    uint32_t w1 = (uint32_t)p[4] | ((uint32_t)p[5] << 8) |
-                                  ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24);
-                    int op, a, b, c, d;
-                    rir8_unpack(w0, w1, &op, &a, &b, &c, &d);
-                    page[slot][i + j] = (RIR){ op, a, b, c, d };
-                }
-            }
-        } else if (read(rir_fd, page[slot], n * 20) != n * 20) {
-            return 0;
-        }
-        page_tag[slot] = pg;
-    }
-    cur = page[slot];
-#endif
     cur_lo = base;
     cur_hi = base + n;
     return 1;
@@ -436,19 +394,11 @@ static int load_rir(const char *path)
         return -1;
     if (read(rir_fd, hdr, 28) != 28)
         goto bad;
-#ifdef RIR8_ONLY
     if (hdr[0] != RIR8_MAGIC) {
         puts("rvm: RIR8 image required\n");
         rc = -2;
         goto bad;
     }
-    rec_bytes = 8;
-#else
-    if (hdr[0] == RIR8_MAGIC)
-        rec_bytes = 8;
-    else if (hdr[0] != 0x32524952u)
-        goto bad;
-#endif
     m = (int)hdr[1];
     gs = (int)hdr[2];
     entry_pc = (int)hdr[3];
@@ -475,9 +425,9 @@ static int load_rir(const char *path)
      * Refuse a header that claims more bytes than the file holds, so a
      * truncated image still fails at load time rather than mid-run. */
     fsize = lseek(rir_fd, 0, 2);
-    if (fsize < 28L + (long)m * rec_bytes + (long)nfunc * 4 + ss + as)
+    if (fsize < 28L + (long)m * 8 + (long)nfunc * 4 + ss + as)
         goto bad;
-    if (lseek(rir_fd, 28L + (long)m * rec_bytes, 0) < 0)
+    if (lseek(rir_fd, 28L + (long)m * 8, 0) < 0)
         goto bad;
     for (i = 0; i < nfunc; i++) {
         uint32_t v;
@@ -565,14 +515,10 @@ int main(int argc, char **argv)
                     return 1;
                 }
             }
-#ifdef RIR8_ONLY
             {
                 IR8 r8 = cur8[pc - cur_lo];
                 q = decode8fast(r8.w0, r8.w1);
             }
-#else
-            q = cur[pc - cur_lo];
-#endif
             pc++;
             r = regs;
             switch (q.op) {
