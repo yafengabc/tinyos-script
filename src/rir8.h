@@ -80,21 +80,21 @@ static inline void rir8_wide_layout(int op, int *wa, int *wb, int *wc, int *wd,
 static inline int rir8_fits(int v, int w, int sign)
 {
     if (sign) {
-        long long lo, hi;
-        if (w == 32) {
-            lo = -2147483648LL;
-            hi = 2147483647LL;
-        } else {
-            lo = -(1LL << (w - 1));
-            hi = (1LL << (w - 1)) - 1;
-        }
-        return v >= lo && v <= hi;
+        int lim;
+        if (w >= 32)
+            return 1;
+        if (w <= 0)
+            return v == 0;
+        lim = (int)(1u << (w - 1));
+        return v >= -lim && v <= lim - 1;
     }
     if (v < 0)
         return 0;
     if (w >= 32)
         return 1;
-    return (long long)v <= (1LL << w) - 1;
+    if (w <= 0)
+        return v == 0;
+    return (uint32_t)v <= (1u << w) - 1u;
 }
 
 static inline void rir8_put_bits(uint32_t *w0, uint32_t *w1, int pos, int width,

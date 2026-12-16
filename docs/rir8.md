@@ -107,6 +107,39 @@ Board target estimate (`2 × 256 × 8B` page cache, 32 frames, one chunk cache):
 `python tools/test.py` passes the 43 deterministic cases with matching output.
 `rcc` is not ported to RIR8 on this branch.
 
+## Board measurements (ESP32-C3, `esp32c3-rir.conf`)
+
+Measured on the board at COM12 with host-compiled images sent by `tosput`.
+Each row is `rvm <image> <reps>` (160 MHz, 1 ms `uptime()` resolution);
+times are the board's `exec_ms`, with per-rep in parentheses.
+
+| case | main RIR2 `rvm` | RIR8 `rvm` | speed ratio |
+|---|---:|---:|---:|
+| `bloop3` x1 / x5 | 1442 ms / 7203 ms (1441/rep) | 1887 ms / 9430 ms (1886/rep) | 0.76x |
+| `fib24` x1 / x5 | 368 ms / 1836 ms (367/rep) | 446 ms / 2228 ms (446/rep) | 0.82x |
+| `bigir` x1 / x20 | 43 ms / 825 ms (41/rep) | 15 ms / 289 ms (14.5/rep) | 2.85x |
+| `hugeir` x1 / x20 | 68 ms / 1327 ms (66/rep) | 32 ms / 632 ms (31.6/rep) | 2.10x |
+
+RIR8 miss counters on the same runs (`page_miss` / `chunk_miss`):
+
+| case | x1 | x5 or x20 | per extra rep |
+|---|---:|---:|---:|
+| `bloop3` | 1 / 1 | 1 / 1 (x5) | 0 / 0 |
+| `fib24` | 1 / 1 | 1 / 1 (x5) | 0 / 0 |
+| `bigir` | 22 / 73 | 421 / 1441 (x20) | ~21 / ~72 |
+| `hugeir` | 41 / 121 | 801 / 2420 (x20) | ~40 / ~121 |
+
+On the board's 2-slot page cache, `bigir`/`hugeir` refill pages on every
+call/return sweep (the host's 8 slots hold all 6/12 pages, which is why host
+`page_miss` was only 6/17). The 2-slot decoded chunk cache also re-decodes
+~72/~121 chunks per repeated pass. Small single-chunk programs (`bloop3`,
+`fib24`) stay at 1/1 and are dispatch-bound; that is where RIR8 is ~20-30%
+slower than mainline RIR2, while the large multi-page programs are ~2-3x
+faster. A board build also caught a target-only issue: the encoder's wide
+width check used 64-bit shifts, which pulled in `__ashldi3`/`__lshrdi3` on
+RV32; `rir8_fits` is now pure 32-bit arithmetic so TinyOS links it with no
+libgcc helpers.
+
 ## Diagnostics on the summary line
 
 `rvm` appends packed-page and decoded-chunk miss counters to its summary:
