@@ -23,11 +23,16 @@ python tools/test.py             # 43 golden cases through RIR8 + rvm
    the rare wide forms (32-bit immediates, 16-bit array lengths, `BOUNDS`) use
    two-word bit extraction (`rir8_get_bits`) rather than 64-bit shifts, so
    RV32 does not pay long-long helpers in the decoder.
-3. **Small decoded chunk cache**: the page cache still stores packed 8-byte
-   records (`2 x 256 x 8B = 4 KiB` on the board); a two-slot, 32-instruction
-   decoded `RIR` window (`1.28 KiB`) is filled on demand.  Hot loops and
-   straight-line code execute decoded instructions with no per-instruction
-   bit extraction, and loops across one chunk boundary fit both slots.
+3. **Decoded chunk cache**: the page cache still stores packed 8-byte
+   records (`2 x 256 x 8B = 4 KiB` on the board); two 128-instruction decoded
+   `RIR` slots (`2 x 128 x 20B = 5 KiB`) are filled on demand.  128 covers a
+   whole generated function, so call/return sweeps reuse chunks instead of
+   re-decoding every 32 instructions.  The dispatch loop keeps the active
+   chunk pointer/range and checks `[dcur_lo, dcur_hi)` like RIR2's page
+   check; a chunk miss is resolved through the two-slot lookup in
+   `map_chunk()`.  This cut board `bigir`/`hugeir` chunk misses from ~73/~121
+   per pass to ~26/~35, and the loop bench (`bloop3`/`fib24`) from ~20-30%
+   behind RIR2 to parity.
 4. **32-byte aligned header**: header is padded to 32 bytes so the 8-byte
    record stream and page reads (`32 + base*8`) are 8/32-byte aligned for
    flash/DMA-friendly I/O.
@@ -92,17 +97,20 @@ faults read 8B records instead of 20B:
 | `bloop3` x20 | 155 ms | 145 ms |
 | `hugeir` x5 | ~0 ms | ~0 ms |
 
-Host object size of the pure RIR8 `rvm`: `.text 8,520`, `.data 16`,
-`.bss 27,136` (the BSS includes the 1.28KB decoded window; the packed page
+Host object size of the pure RIR8 `rvm`: `.text 8,744`, `.data 16`,
+`.bss 31,008` (the BSS includes the 5 KiB decoded windows; the packed page
 cache is 8 × 256 × 8B on the host).
 
-Board target estimate (`2 × 256 × 8B` page cache, 32 frames, one chunk cache):
+Board target size (`size` on TinyOS `build/user/rvm/rvm.o` for
+`esp32c3-rir.conf`, `-Oz`; RIR2 row from the earlier board estimate):
 
 | | main RIR2 `rvm` | RIR8 `rvm` |
 |---|---:|---:|
-| board `.bss` | ~19.8 KB | **~14.5 KB** |
-| stack | 8 KB | 8 KB |
-| RAM window / instance | ~28 KB | **~22.5 KB** |
+| `.text` | — | 6,440 B |
+| `.data` | — | 4 B |
+| board `.bss` | ~19.8 KB | **18,304 B (~17.9 KiB)** |
+| stack | 8 KiB | 8 KiB |
+| BSS + stack / instance | ~28 KB | **~26 KiB** |
 
 `python tools/test.py` passes the 43 deterministic cases with matching output.
 `rcc` is not ported to RIR8 on this branch.
@@ -113,48 +121,49 @@ Measured on the board at COM12 with host-compiled images sent by `tosput`.
 Each row is `rvm <image> <reps>` (160 MHz, 1 ms `uptime()` resolution);
 times are the board's `exec_ms`, with per-rep in parentheses.
 
+After the active-chunk range dispatch and `DCHUNK=128` changes:
+
 | case | main RIR2 `rvm` | RIR8 `rvm` | speed ratio |
 |---|---:|---:|---:|
-| `bloop3` x1 / x5 | 1442 ms / 7203 ms (1441/rep) | 1887 ms / 9430 ms (1886/rep) | 0.76x |
-| `fib24` x1 / x5 | 368 ms / 1836 ms (367/rep) | 446 ms / 2228 ms (446/rep) | 0.82x |
-| `bigir` x1 / x20 | 43 ms / 825 ms (41/rep) | 15 ms / 289 ms (14.5/rep) | 2.85x |
-| `hugeir` x1 / x20 | 68 ms / 1327 ms (66/rep) | 32 ms / 632 ms (31.6/rep) | 2.10x |
+| `bloop3` x1 / x5 | 1442 ms / 7203 ms (1441/rep) | 1469 ms / 7334 ms (1467/rep) | 0.98x |
+| `fib24` x1 / x5 | 368 ms / 1836 ms (367/rep) | 362 ms / 1808 ms (362/rep) | 1.01-1.02x |
+| `bigir` x1 / x20 | 43 ms / 825 ms (41.3/rep) | 9 ms / 182 ms (9.1/rep) | **4.5-4.8x** |
+| `hugeir` x1 / x20 | 68 ms / 1327 ms (66.4/rep) | 14 ms / 334 ms (16.7/rep) | **4.0-4.9x** |
 
 RIR8 miss counters on the same runs (`page_miss` / `chunk_miss`):
 
-| case | x1 | x5 or x20 | per extra rep |
-|---|---:|---:|---:|
-| `bloop3` | 1 / 1 | 1 / 1 (x5) | 0 / 0 |
-| `fib24` | 1 / 1 | 1 / 1 (x5) | 0 / 0 |
-| `bigir` | 22 / 73 | 421 / 1441 (x20) | ~21 / ~72 |
-| `hugeir` | 41 / 121 | 801 / 2420 (x20) | ~40 / ~121 |
+| case | x1 | x5 or x20 |
+|---|---:|---:|
+| `bloop3` | 1 / 1 | 1 / 1 (x5) |
+| `fib24` | 1 / 1 | 1 / 1 (x5) |
+| `bigir` | 12 / 27 | 261 / 511 (x20) |
+| `hugeir` | 17 / 35 | 421 / 690 (x20) |
 
 On the board's 2-slot page cache, `bigir`/`hugeir` refill pages on every
-call/return sweep (the host's 8 slots hold all 6/12 pages, which is why host
-`page_miss` was only 6/17). The 2-slot decoded chunk cache also re-decodes
-~72/~121 chunks per repeated pass. Small single-chunk programs (`bloop3`,
-`fib24`) stay at 1/1 and are dispatch-bound; that is where RIR8 is ~20-30%
-slower than mainline RIR2, while the large multi-page programs are ~2-3x
-faster. A board build also caught a target-only issue: the encoder's wide
-width check used 64-bit shifts, which pulled in `__ashldi3`/`__lshrdi3` on
-RV32; `rir8_fits` is now pure 32-bit arithmetic so TinyOS links it with no
-libgcc helpers.
+call/return sweep; the earlier 32-instruction chunk build re-decoded ~72/~121
+chunks per repeated pass and was 20-30% slower than RIR2 on the loop cases.
+The 128-instruction window brings the loop cases to parity and, despite the
+remaining 2-slot page misses, makes the large multi-page cases 4-5x faster
+than mainline RIR2. A board build also caught a target-only issue: the
+encoder's wide width check used 64-bit shifts, which pulled in
+`__ashldi3`/`__lshrdi3` on RV32; `rir8_fits` is now pure 32-bit arithmetic so
+TinyOS links it with no libgcc helpers.
 
 ## Diagnostics on the summary line
 
 `rvm` appends packed-page and decoded-chunk miss counters to its summary:
 
 ```text
-result=66 ir=2948 reps=1 exec_ms=0 page_miss=17 chunk_miss=121
+result=66 ir=2948 reps=1 exec_ms=0 page_miss=13 chunk_miss=35
 ```
 
 - `page_miss` counts packed 8-byte page loads from the image file;
-- `chunk_miss` counts 32-instruction decoded-window fills.
+- `chunk_miss` counts 128-instruction decoded-window fills.
 
 Small single-chunk programs show `page_miss=1 chunk_miss=1` (`bloop3` 10 IR,
 `fib24` 18 IR); `bigir` (1436 IR, 6 pages) reports `page_miss=6
-chunk_miss=73`, and `hugeir` (2948 IR, 12 pages, plus call/return traffic)
-reports `page_miss=17 chunk_miss=121` on the host 8-slot page cache.  These
+chunk_miss=27`, and `hugeir` (2948 IR, 12 pages, plus call/return traffic)
+reports `page_miss=13 chunk_miss=35` on the host 8-slot page cache.  These
 counters are the board-side diagnostic for deciding whether CPU-bound time is
 dominated by page loads or chunk re-decodes (and whether `DCHUNK`/slot count
 needs tuning).

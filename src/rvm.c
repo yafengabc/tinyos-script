@@ -57,14 +57,20 @@ static uint32_t page_misses, chunk_misses;
  * 8-byte records directly and fetch decodes one instruction at a time. */
 static IR8 page[NSLOT][PAGE_IR];
 static IR8 *cur8;
-/* Small decoded window: the packed page cache stays 8-byte records, while
- * up to two 32-instruction chunks are decoded on demand (1.28 KB target).
- * Hot loops and straight-line code execute the decoded RIRs without per-
- * instruction bit extraction; jumping between two chunks is also covered. */
-#define DCHUNK 32
+/* Two decoded windows of 128 instructions (5 KiB): the packed page cache
+ * stays 8-byte records, while each chunk is decoded on demand.  128 covers one
+ * generated function (~98 IR in hugeir), so call/return sequences reuse a
+ * chunk instead of re-decoding every 32 instructions.  The hot loop checks
+ * [dcur_lo, dcur_hi) like RIR2's page check; map_chunk() is only entered when
+ * execution leaves the active chunk. */
+#ifndef DCHUNK
+#define DCHUNK 128
+#endif
 static RIR dcache[2][DCHUNK];
 static int dbase[2];
 static int dnext;
+static RIR *cur_d;
+static int dcur_lo, dcur_hi;
 static int rir_fd = -1;
 static int nir;
 
@@ -342,6 +348,40 @@ static inline RIR decode8fast(uint32_t w0, uint32_t w1)
     }
 }
 
+static int map_page(int pc);
+
+static int map_chunk(int pc)
+{
+    int cbase = pc & ~(DCHUNK - 1);
+    int cnt = nir - cbase < DCHUNK ? nir - cbase : DCHUNK;
+    int slot;
+
+    if (dbase[0] == cbase) {
+        cur_d = dcache[0];
+    } else if (dbase[1] == cbase) {
+        cur_d = dcache[1];
+    } else {
+        const IR8 *src;
+        chunk_misses++;
+        if ((unsigned)(cbase - cur_lo) >= (unsigned)(cur_hi - cur_lo)) {
+            if (!map_page(cbase))
+                return 0;
+        }
+        slot = dnext;
+        dnext ^= 1;
+        src = cur8 + (cbase - cur_lo);
+        for (int j = 0; j < cnt; j++) {
+            IR8 r8 = src[j];
+            dcache[slot][j] = decode8fast(r8.w0, r8.w1);
+        }
+        dbase[slot] = cbase;
+        cur_d = dcache[slot];
+    }
+    dcur_lo = cbase;
+    dcur_hi = cbase + cnt;
+    return 1;
+}
+
 static int map_page(int pc)
 {
     int pg = pc / PAGE_IR;
@@ -464,6 +504,8 @@ static int load_rir(const char *path)
     for (i = 0; i < 2; i++)
         dbase[i] = -1;
     dnext = 0;
+    cur_d = dcache[0];
+    dcur_lo = dcur_hi = 0;
     for (i = 0; i < gs; i++)
         g[i] = 0;
     return m;
@@ -506,40 +548,17 @@ int main(int argc, char **argv)
         for (;;) {
             RIR q;
             int *r;
-            if ((unsigned)pc >= (unsigned)nir) {
-                puts("rvm: pc out of range\n");
-                return 1;
-            }
-            {
-                int cbase = pc & ~(DCHUNK - 1);
-                RIR *cq;
-                if (dbase[0] == cbase) {
-                    cq = dcache[0];
-                } else if (dbase[1] == cbase) {
-                    cq = dcache[1];
-                } else {
-                    int slot, cnt;
-                    const IR8 *src;
-                    chunk_misses++;
-                    if ((unsigned)(cbase - cur_lo) >= (unsigned)(cur_hi - cur_lo)) {
-                        if (!map_page(cbase)) {
-                            puts("rvm: image read failed\n");
-                            return 1;
-                        }
-                    }
-                    slot = dnext;
-                    dnext ^= 1;
-                    cnt = nir - cbase < DCHUNK ? nir - cbase : DCHUNK;
-                    src = cur8 + (cbase - cur_lo);
-                    for (int j = 0; j < cnt; j++) {
-                        IR8 r8 = src[j];
-                        dcache[slot][j] = decode8fast(r8.w0, r8.w1);
-                    }
-                    dbase[slot] = cbase;
-                    cq = dcache[slot];
+            if ((unsigned)(pc - dcur_lo) >= (unsigned)(dcur_hi - dcur_lo)) {
+                if ((unsigned)pc >= (unsigned)nir) {
+                    puts("rvm: pc out of range\n");
+                    return 1;
                 }
-                q = cq[pc - cbase];
+                if (!map_chunk(pc)) {
+                    puts("rvm: image read failed\n");
+                    return 1;
+                }
             }
+            q = cur_d[pc - dcur_lo];
             pc++;
             r = regs;
             switch (q.op) {
