@@ -81,20 +81,21 @@ Same source, timed with `uptime()` around the workload:
 
 | workload | csc + rvm | native rcc |
 |---|---:|---:|
-| recursive `fib(24)` | 208 ms | 48 ms |
-| 10,000,000-iteration loop | 4714 ms | 451 ms |
+| recursive `fib(24)` | 204 ms | 48 ms |
+| 10,000,000-iteration loop | 4387 ms | 451 ms |
 
 `tests/benchfib.c` and `tests/benchloop.c` are the manual benchmark sources.
-Native `rcc` is about 4.3x faster than `rvm` on recursion and 10.5x faster on
+Native `rcc` is about 4.3x faster than `rvm` on recursion and 9.7x faster on
 the tight loop; the recursive case is dominated by call/prologue traffic, while
 the tight-loop case now hoists its integer loop bound outside the loop.  The
 `rvm` figures include lazy-PC/chunk-local dispatch, decode-time branch-target
 precompute, single-pass fusion of hot loop/call/return sequences (including
-the full `JGE + ADD+INC+JMP` loop tail and `JGE_I+RET` base cases), split
-reg/spill frame arrays and packed chunk-offset return addresses with TinyOS
-building `rvm` at `-O2` via `user/rvm/opt`; the previous lazy-PC commit
-measured 309 ms and 8576 ms, the remote `335cb8e` cleanup measured 306 ms and
-9529 ms, and before that the same board measured 390 ms and 15,647 ms.
+the field-packed full `JGE + ADD+INC+JMP` loop tail and `JGE_I+RET` base
+cases), split reg/spill frame arrays and packed chunk-offset return addresses
+with TinyOS building `rvm` at `-O2` via `user/rvm/opt`; the previous lazy-PC
+commit measured 309 ms and 8576 ms, the remote `335cb8e` cleanup measured
+306 ms and 9529 ms, and before that the same board measured 390 ms and
+15,647 ms.
 
 ## Roadmap
 

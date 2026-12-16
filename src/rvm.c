@@ -479,6 +479,21 @@ static int map_chunk(int pc)
                        next->op == R_ADD &&
                        dcache[slot][j + 2].op == R_INC &&
                        dcache[slot][j + 3].op == R_JMP) {
+                RIR *inc = &dcache[slot][j + 2];
+                RIR *jmp = &dcache[slot][j + 3];
+                int exit_target = q->d;
+                int exit_rel = q->c;
+                unsigned tail = jmp->d >= 0 ? (unsigned)jmp->d : 0xfffu;
+                q->c = (int)(((unsigned)next->a & 0xf) |
+                             (((unsigned)next->b & 0xf) << 4) |
+                             (((unsigned)next->d & 0xf) << 8) |
+                             (((unsigned)inc->a & 0xf) << 12) |
+                             (((unsigned)inc->d & 0xf) << 16) |
+                             (tail << 20));
+                q->a = ((unsigned)q->a & 0xf) |
+                       (((unsigned)q->b & 0xf) << 4);
+                q->b = exit_target;
+                q->d = exit_rel;
                 q->op = R_JGE_TAIL;
             }
         }
@@ -1120,22 +1135,26 @@ int main(int argc, char **argv)
                 if (r[q.a] >= q.b) JUMP_DECODED(q.d, q.c);
                 ret = r[q.a];
                 goto do_ret;
-            case R_JGE_TAIL:
-                if (r[q.a] >= r[q.b]) JUMP_DECODED(q.d, q.c);
+            case R_JGE_TAIL: {
+                unsigned packed = (unsigned)q.a;
+                if (r[packed & 0xf] >= r[(packed >> 4) & 0xf])
+                    JUMP_DECODED(q.b, q.d);
+                packed = (unsigned)q.c;
+                r[(packed >> 8) & 0xf] =
+                    r[packed & 0xf] + r[(packed >> 4) & 0xf];
+                r[(packed >> 16) & 0xf] =
+                    r[(packed >> 12) & 0xf] + 1;
                 {
-                    RIR *n = ip;
-                    unsigned packed = (unsigned)n->c;
-                    r[n->d] = r[n->a] + r[n->b];
-                    r[(packed >> 16) & 0xffu] =
-                        r[(packed >> 24) & 0xffu] + 1;
-                    if ((packed & 0xffffu) != 0xffffu) {
-                        ip = (RIR *)((char *)chunk + (packed & 0xffffu));
+                    unsigned tail = packed >> 20;
+                    if (tail != 0xfffu) {
+                        ip = (RIR *)((char *)chunk + tail);
                         continue;
                     }
-                    pc = chunk_lo + ip[2].a + 3 +
-                         (int)(((uintptr_t)ip - (uintptr_t)chunk) / sizeof(RIR));
-                    goto retarget;
                 }
+                pc = chunk_lo + ip[2].a + 3 +
+                     (int)(((uintptr_t)ip - (uintptr_t)chunk) / sizeof(RIR));
+                goto retarget;
+            }
             case R_BAD:
                 puts("rvm: bad op\n"); return 1;
             case R_REFILL:
