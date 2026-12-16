@@ -114,6 +114,14 @@ register has to survive another call; non-canonical images fall back to
   skips the `data_rir_argc` load when its first IR instruction overwrites RIR0
   without reading it.  This removes two memory operations from leaf functions
   and three instructions from most entry points.
+- **RV32 fused call/return sequences.**  A single-argument call whose argument
+  producer is a simple register op writes directly into the argument register
+  when the temporary is dead after the `CALL`, so the `ARG` copy disappears.  A
+  final return producer writes `a0` and skips the final `RET` move; if that
+  temporary is untouched elsewhere, its callee-saved register is not saved.
+  When a `CALL` result feeds that final producer and is unused elsewhere, it
+  stays in `a0` and its temporary is elided too.  Branch-targeted or
+  unsupported patterns stay on the normal path.
 - **Address materialisation.**  RV32 uses `auipc`+`addi`.  Thumb-2 has no
   cheap PC-relative 32-bit address, so `e_la` does `bl .+4` (LR := next
   instruction), clears the Thumb bit, and adds the link-time delta with
@@ -137,12 +145,13 @@ register has to survive another call; non-canonical images fall back to
   removed; `printf("%.Nf")` keeps exactly N digits.
 
 With `csc`'s unreachable-tail cleanup, RV32 near-branch relaxation, register
-argument passing and prologue trimming, `benchloop` native text is 360 B (was
-388 B) and `benchfib` is 444 B (was 516 B); the hoisted loop condition executes
-one `bge` per iteration instead of `blt` + `j`, and `fib` passes its argument
-in `a0` instead of `data_argbuf`.  A same-board ESP32-C3 A/B measured
-`benchloop` 458 -> 327 ms and `fib(24)` 49 -> 39 ms (host-built images, same
-board session).
+argument passing, prologue trimming and fused call/return producers,
+`benchloop` native text is 356 B (was 388 B) and `benchfib` is 404 B (was
+516 B); the hoisted loop condition executes one `bge` per iteration instead of
+`blt` + `j`, `fib` passes its argument in `a0` instead of `data_argbuf`, and
+its recursive tail produces the result directly in `a0`.  A same-board
+ESP32-C3 A/B measured `benchloop` 458 -> 327 ms and `fib(24)` 49 -> 29 ms
+(host-built images, same board session).
 
 ## Limits
 

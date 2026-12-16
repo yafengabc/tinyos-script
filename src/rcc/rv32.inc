@@ -853,19 +853,347 @@ static void emit_insn(int fid, int pc)
     (void)rd;
 }
 
+static int rv32_fused_op_ok(int op)
+{
+    switch (op) {
+    case R_CONST: case R_MOV:
+    case R_ADD: case R_SUB: case R_MUL:
+    case R_LT: case R_GT: case R_EQ: case R_NE: case R_LE: case R_GE:
+    case R_INC: case R_DEC: case R_ADDI: case R_SUBI: case R_MULI:
+    case R_SHLI: case R_SHRI: case R_LOADG: case R_LOADL:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int rv32_fused_reg(int v, int sub_v, int sub_reg)
+{
+    return v == sub_v ? sub_reg : rreg(v);
+}
+
+/* Compute a single-argument call producer directly into its argument
+ * register when the temp is immediately consumed by ARG and overwritten by
+ * CALL (the allocator reuses the temp slot for the result).  Only simple
+ * register-destination ops are folded; anything control-flow/helper-like
+ * stays on the normal path. */
+static int rv32_fused_arg_insn(int pc, int argreg, int sub_v, int sub_reg)
+{
+    int op = ir_op(pc);
+    int a = ir_a(pc), b = ir_b(pc), d = ir_d(pc);
+
+    switch (op) {
+    case R_CONST: e_li(argreg, a); break;
+    case R_MOV: e_mv(argreg, rv32_fused_reg(a, sub_v, sub_reg)); break;
+    case R_ADD:
+        e_add(argreg, rv32_fused_reg(a, sub_v, sub_reg),
+              rv32_fused_reg(b, sub_v, sub_reg));
+        break;
+    case R_SUB:
+        e_sub(argreg, rv32_fused_reg(a, sub_v, sub_reg),
+              rv32_fused_reg(b, sub_v, sub_reg));
+        break;
+    case R_MUL:
+        e_mul(argreg, rv32_fused_reg(a, sub_v, sub_reg),
+              rv32_fused_reg(b, sub_v, sub_reg));
+        break;
+    case R_LT:
+        e_slt(argreg, rv32_fused_reg(a, sub_v, sub_reg),
+              rv32_fused_reg(b, sub_v, sub_reg));
+        break;
+    case R_GT:
+        e_slt(argreg, rv32_fused_reg(b, sub_v, sub_reg),
+              rv32_fused_reg(a, sub_v, sub_reg));
+        break;
+    case R_EQ:
+        e_xor(argreg, rv32_fused_reg(a, sub_v, sub_reg),
+              rv32_fused_reg(b, sub_v, sub_reg));
+        e_sltiu(argreg, argreg, 1);
+        break;
+    case R_NE:
+        e_xor(argreg, rv32_fused_reg(a, sub_v, sub_reg),
+              rv32_fused_reg(b, sub_v, sub_reg));
+        e_sltu(argreg, X_ZERO, argreg);
+        break;
+    case R_LE:
+        e_slt(argreg, rv32_fused_reg(b, sub_v, sub_reg),
+              rv32_fused_reg(a, sub_v, sub_reg));
+        e_xori(argreg, argreg, 1);
+        break;
+    case R_GE:
+        e_slt(argreg, rv32_fused_reg(a, sub_v, sub_reg),
+              rv32_fused_reg(b, sub_v, sub_reg));
+        e_xori(argreg, argreg, 1);
+        break;
+    case R_INC: e_addi(argreg, rv32_fused_reg(a, sub_v, sub_reg), 1); break;
+    case R_DEC: e_addi(argreg, rv32_fused_reg(a, sub_v, sub_reg), -1); break;
+    case R_ADDI:
+        if (b >= -2048 && b <= 2047) {
+            e_addi(argreg, rv32_fused_reg(a, sub_v, sub_reg), b);
+        } else {
+            e_li(X_T3, b);
+            e_add(argreg, rv32_fused_reg(a, sub_v, sub_reg), X_T3);
+        }
+        break;
+    case R_SUBI:
+        if (b >= -2047 && b <= 2048) {
+            e_addi(argreg, rv32_fused_reg(a, sub_v, sub_reg), -b);
+        } else {
+            e_li(X_T3, b);
+            e_sub(argreg, rv32_fused_reg(a, sub_v, sub_reg), X_T3);
+        }
+        break;
+    case R_MULI:
+        e_li(X_T3, b);
+        e_mul(argreg, rv32_fused_reg(a, sub_v, sub_reg), X_T3);
+        break;
+    case R_SHLI: e_slli(argreg, rv32_fused_reg(a, sub_v, sub_reg), b); break;
+    case R_SHRI: e_srai(argreg, rv32_fused_reg(a, sub_v, sub_reg), b); break;
+    case R_LOADG:
+        e_la(X_T3, data_g);
+        e_lw(argreg, a * 4, X_T3);
+        break;
+    case R_LOADL:
+        e_lw(argreg, 56 + 4 * a, X_SP);
+        break;
+    default:
+        return 0;
+    }
+    (void)d;
+    return 1;
+}
+
+static int rv32_cond_branch(int op)
+{
+    return op == R_JZ || (op >= R_JLT && op <= R_JNE_I);
+}
+
+/* True when no control-flow path after start_pc can read vreg d before it is
+ * overwritten or the function returns.  Conservative around branches (stops
+ * at the first split), which covers the straight-line call/setup sequences
+ * produced by csc. */
+static int rv32_vreg_dead_after(int fid, int start_pc, int d)
+{
+    int pc;
+    for (pc = start_pc; pc < func_end[fid]; pc++) {
+        int op = ir_op(pc), vals[4], f[3], n, i, df;
+        vals[0] = ir_a(pc); vals[1] = ir_b(pc);
+        vals[2] = ir_c(pc); vals[3] = ir_d(pc);
+        n = ir_used_fields(op, f);
+        for (i = 0; i < n; i++)
+            if (vals[f[i]] == d)
+                return 0;
+        df = ir_dest_field(op);
+        if (df >= 0 && vals[df] == d)
+            return 1;
+        if (op == R_JMP || rv32_cond_branch(op))
+            return 0;
+        if (op == R_RET || op == R_HALT)
+            return 1;
+    }
+    return 1;
+}
+
+static int rv32_arg_fuse_ok(int fid, int pc, int *arg_out)
+{
+    int op = ir_op(pc), df, vals[4], d, arg;
+
+    if (!rv32_fused_op_ok(op))
+        return 0;
+    if (pc + 2 >= func_end[fid])
+        return 0;
+    if (ir_op(pc + 1) != R_ARG || ir_op(pc + 2) != R_CALL)
+        return 0;
+    if (ir_c(pc + 2) != 1 || !arg_group_uses_regs(pc + 1, 8))
+        return 0;
+    if (pc_has_branch_target(fid, pc + 1))
+        return 0;
+    df = ir_dest_field(op);
+    if (df < 0)
+        return 0;
+    vals[0] = ir_a(pc); vals[1] = ir_b(pc);
+    vals[2] = ir_c(pc); vals[3] = ir_d(pc);
+    d = vals[df];
+    if (d != ir_b(pc + 1))
+        return 0;
+    if (!rv32_vreg_dead_after(fid, pc + 2, d))
+        return 0;
+    arg = ir_a(pc + 1);
+    if (arg < 0 || arg >= 8)
+        return 0;
+    *arg_out = arg;
+    return 1;
+}
+
+static int rv32_try_fused_arg(int fid, int pc)
+{
+    int arg;
+    if (!rv32_arg_fuse_ok(fid, pc, &arg))
+        return 0;
+    return rv32_fused_arg_insn(pc, X_A0 + arg, -1, -1);
+}
+
+/* True when a final return producer is the only place vreg d appears in the
+ * function (apart from the fused producer/return pair), so its callee-saved
+ * register does not need saving when the producer writes a0 instead. */
+static int rv32_vreg_untouched_outside(int fid, int skip1, int skip2, int d)
+{
+    int pc;
+    for (pc = func_start[fid]; pc < func_end[fid]; pc++) {
+        int op, vals[4], f[3], n, i, df;
+        if (pc == skip1 || pc == skip2)
+            continue;
+        op = ir_op(pc);
+        vals[0] = ir_a(pc); vals[1] = ir_b(pc);
+        vals[2] = ir_c(pc); vals[3] = ir_d(pc);
+        n = ir_used_fields(op, f);
+        for (i = 0; i < n; i++)
+            if (vals[f[i]] == d)
+                return 0;
+        df = ir_dest_field(op);
+        if (df >= 0 && vals[df] == d)
+            return 0;
+    }
+    return 1;
+}
+
+/* True when every mention of vreg d is in an elided/fused position, so no
+ * machine register ever needs to hold or preserve d. */
+static int rv32_vreg_unmaterialized(int fid, int d, int tail_pc,
+                                    int tail_sub_v, int call_fuse_pc)
+{
+    int pc;
+    for (pc = func_start[fid]; pc < func_end[fid]; pc++) {
+        int op, vals[4], f[3], n, i, df, arg;
+
+        if (tail_pc >= 0 && pc == tail_pc + 1)
+            continue;                   /* final RET skipped */
+        if (call_fuse_pc >= 0 && pc == call_fuse_pc) {
+            if (ir_b(pc) != d)
+                return 0;
+            continue;                   /* CALL result stays in a0 */
+        }
+        if (tail_pc >= 0 && pc == tail_pc && d == tail_sub_v)
+            continue;                   /* source reads a0; dest goes to a0 */
+        if (rv32_arg_fuse_ok(fid, pc, &arg)) {
+            op = ir_op(pc);
+            vals[0] = ir_a(pc); vals[1] = ir_b(pc);
+            vals[2] = ir_c(pc); vals[3] = ir_d(pc);
+            n = ir_used_fields(op, f);
+            for (i = 0; i < n; i++)
+                if (vals[f[i]] == d)
+                    return 0;           /* source still read from register */
+            continue;                   /* destination written to arg reg */
+        }
+        if (pc > func_start[fid] &&
+            ir_op(pc) == R_ARG &&
+            rv32_arg_fuse_ok(fid, pc - 1, &arg))
+            continue;                   /* ARG skipped with fused producer */
+        op = ir_op(pc);
+        vals[0] = ir_a(pc); vals[1] = ir_b(pc);
+        vals[2] = ir_c(pc); vals[3] = ir_d(pc);
+        n = ir_used_fields(op, f);
+        for (i = 0; i < n; i++)
+            if (vals[f[i]] == d)
+                return 0;
+        df = ir_dest_field(op);
+        if (df >= 0 && vals[df] == d)
+            return 0;
+    }
+    return 1;
+}
+
+static int rv32_tail_ret_fuse(int fid, int *fuse_pc, int *fuse_reg)
+{
+    int last, prev, op, df, vals[4], d, a;
+
+    if (func_end[fid] - func_start[fid] < 2)
+        return 0;
+    last = func_end[fid] - 1;
+    prev = last - 1;
+    if (ir_op(last) != R_RET || pc_has_branch_target(fid, last))
+        return 0;
+    op = ir_op(prev);
+    if (!rv32_fused_op_ok(op))
+        return 0;
+    df = ir_dest_field(op);
+    if (df < 0)
+        return 0;
+    vals[0] = ir_a(prev); vals[1] = ir_b(prev);
+    vals[2] = ir_c(prev); vals[3] = ir_d(prev);
+    d = vals[df];
+    a = ir_a(last);
+    if (d != a)
+        return 0;
+    *fuse_pc = prev;
+    *fuse_reg = d;
+    return 1;
+}
+
 static void emit_function(int fid)
 {
     uint16_t save = (uint16_t)(func_used_mask(fid) & 0x1fffu);
     int calls = func_clobbers_lr(fid);
-    int frame = (save || calls || func_has_spills(fid)) ? frame_for(fid) : 0;
-    int pc;
-    int epi = new_label();
+    int tail_pc = -1, tail_d = -1;
+    int call_fuse_pc = -1, tail_sub_v = -1;
+    int frame;
+    int pc, skip_arg = -1;
+    int epi;
+
+    if (rv32_tail_ret_fuse(fid, &tail_pc, &tail_d) &&
+        tail_d >= 0 && tail_d < 16 &&
+        tail_d >= max_argc[fid] &&
+        !(fid == main_fid && rcc_main_argc && tail_d == 0) &&
+        rv32_vreg_untouched_outside(fid, tail_pc, tail_pc + 1, tail_d))
+        save &= (uint16_t)~(1u << tail_d);
+    if (tail_pc >= func_start[fid] + 1 && !pc_has_branch_target(fid, tail_pc)) {
+        int prev = tail_pc - 1;
+        if (ir_op(prev) == R_CALL) {
+            int cd = ir_b(prev), op = ir_op(tail_pc);
+            int vals[4], f[3], n, i;
+            vals[0] = ir_a(tail_pc); vals[1] = ir_b(tail_pc);
+            vals[2] = ir_c(tail_pc); vals[3] = ir_d(tail_pc);
+            n = ir_used_fields(op, f);
+            for (i = 0; i < n; i++) {
+                if (vals[f[i]] == cd) {
+                    call_fuse_pc = prev;
+                    tail_sub_v = cd;
+                    break;
+                }
+            }
+        }
+    }
+    if (call_fuse_pc >= 0 && tail_sub_v >= 0 && tail_sub_v < 16 &&
+        tail_sub_v >= max_argc[fid] &&
+        !(fid == main_fid && rcc_main_argc && tail_sub_v == 0) &&
+        rv32_vreg_unmaterialized(fid, tail_sub_v, tail_pc,
+                                 tail_sub_v, call_fuse_pc))
+        save &= (uint16_t)~(1u << tail_sub_v);
+    frame = (save || calls || func_has_spills(fid)) ? frame_for(fid) : 0;
+    epi = new_label();
     func_epi[fid] = epi;
     emit_prologue(fid, frame, max_argc[fid], save, calls);
     for (pc = func_start[fid]; pc < func_end[fid]; pc++) {
         int l = pc_label_for(pc);
         if (rcc_repass || label_off[l] < 0)
             bind_label(l);
+        if (pc == skip_arg)
+            continue;
+        if (tail_pc >= 0 && pc == tail_pc + 1)
+            continue;
+        if (call_fuse_pc >= 0 && pc == call_fuse_pc) {
+            e_call(func_label_for(ir_a(pc)));
+            continue;
+        }
+        if (tail_pc >= 0 && pc == tail_pc) {
+            rv32_fused_arg_insn(pc, X_A0, tail_sub_v,
+                                tail_sub_v >= 0 ? X_A0 : -1);
+            continue;
+        }
+        if (rv32_try_fused_arg(fid, pc)) {
+            skip_arg = pc + 1;
+            continue;
+        }
         emit_insn(fid, pc);
     }
     emit_epilogue(fid, frame, save, calls);

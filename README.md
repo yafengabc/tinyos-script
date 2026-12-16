@@ -68,7 +68,9 @@ The C tests write extensionless images and let `rvm` detect them by the
   (`user/rcc.c`) and on the host; every golden test is also assembled natively
   by `tools/test.py`.  Calls use register arguments when `csc` emits one
   contiguous `ARG` group before the call (up to 8 in RV32 `a0..a7`, 4 in Thumb
-  `r0..r3`); larger lists and non-canonical images use `data_argbuf`.
+  `r0..r3`); larger lists and non-canonical images use `data_argbuf`.  RV32
+  also folds single-argument setup and final return producers directly into
+  `a0..a7`/`a0` and keeps tail call results in `a0` when the temp is dead.
 - Strings: `char[]` byte arrays and `string` variables in a 1 KiB mutable
   arena, with `strlen`, `strcmp`, `strlcpy`, `strlcat`, `atoi`, `print` and
   `printf("%s")`.  String parameters and string returns are supported.
@@ -84,18 +86,20 @@ Same source, timed with `uptime()` around the workload:
 
 | workload | csc + rvm | native rcc |
 |---|---:|---:|
-| recursive `fib(24)` | 205 ms | 39 ms |
+| recursive `fib(24)` | 205 ms | 29 ms |
 | 10,000,000-iteration loop | 4256 ms | 327 ms |
 
 `tests/benchfib.c` and `tests/benchloop.c` are the manual benchmark sources.
-Native `rcc` is about 5.3x faster than `rvm` on recursion and 13x faster on
+Native `rcc` is about 7.1x faster than `rvm` on recursion and 13x faster on
 the tight loop.  The tight-loop case hoists its integer loop bound outside the
 loop and uses a single taken RV32 branch per iteration (targets within ±4 KiB
 relax from an inverted branch over `JAL` to one direct `Bcc`).  The recursive
-case now passes its argument in `a0` instead of through `data_argbuf`, omits the
-dead `main` argc load and leaf `ra` saves, and drops the unreachable default
-return after an explicit return.  A same-board A/B measured `benchloop`
-458 -> 327 ms and `fib(24)` 49 -> 39 ms (host-built images).  The
+case passes its argument in `a0` instead of through `data_argbuf`, folds
+argument/return producers directly into `a0`, keeps the second recursive call's
+result in `a0`, omits the dead `main` argc load and leaf `ra` saves, and drops
+the unreachable default return after an explicit return.  A same-board A/B
+measured `benchloop` 458 -> 327 ms and `fib(24)` 49 -> 29 ms (host-built
+images).  The
 `rvm` figures include lazy-PC/chunk-local dispatch, decode-time branch-target
 precompute, single-pass fusion of hot loop/call/return sequences (including
 the field-packed full `JGE + ADD+INC+JMP` loop tail and `JGE_I+RET` base
