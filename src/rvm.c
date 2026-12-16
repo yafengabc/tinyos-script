@@ -52,6 +52,7 @@ typedef struct { uint32_t w0, w1; } IR8;
 #define IRMAX   (1 << 16)      /* header sanity cap, not a RAM budget */
 
 static int16_t page_tag[NSLOT];
+static uint32_t page_misses, chunk_misses;
 /* This branch's VM is a native RIR8 interpreter: page slots hold packed
  * 8-byte records directly and fetch decodes one instruction at a time. */
 static IR8 page[NSLOT][PAGE_IR];
@@ -349,6 +350,7 @@ static int map_page(int pc)
     int slot = pg & (NSLOT - 1);
 
     if (page_tag[slot] != pg) {
+        page_misses++;
         if (lseek(rir_fd, 32L + (long)base * 8L, 0) < 0)
             return 0;
         if (read(rir_fd, page[slot], n * 8) != n * 8)
@@ -518,6 +520,7 @@ int main(int argc, char **argv)
                 } else {
                     int slot, cnt;
                     const IR8 *src;
+                    chunk_misses++;
                     if ((unsigned)(cbase - cur_lo) >= (unsigned)(cur_hi - cur_lo)) {
                         if (!map_page(cbase)) {
                             puts("rvm: image read failed\n");
@@ -852,6 +855,10 @@ done:
     putint(reps);
     puts(" exec_ms=");
     putint(t1 - t0);
+    puts(" page_miss=");
+    putint((int)page_misses);
+    puts(" chunk_miss=");
+    putint((int)chunk_misses);
     puts("\n");
     return 0;
 }

@@ -106,3 +106,22 @@ Board target estimate (`2 × 256 × 8B` page cache, 32 frames, one chunk cache):
 
 `python tools/test.py` passes the 43 deterministic cases with matching output.
 `rcc` is not ported to RIR8 on this branch.
+
+## Diagnostics on the summary line
+
+`rvm` appends packed-page and decoded-chunk miss counters to its summary:
+
+```text
+result=66 ir=2948 reps=1 exec_ms=0 page_miss=17 chunk_miss=121
+```
+
+- `page_miss` counts packed 8-byte page loads from the image file;
+- `chunk_miss` counts 32-instruction decoded-window fills.
+
+Small single-chunk programs show `page_miss=1 chunk_miss=1` (`bloop3` 10 IR,
+`fib24` 18 IR); `bigir` (1436 IR, 6 pages) reports `page_miss=6
+chunk_miss=73`, and `hugeir` (2948 IR, 12 pages, plus call/return traffic)
+reports `page_miss=17 chunk_miss=121` on the host 8-slot page cache.  These
+counters are the board-side diagnostic for deciding whether CPU-bound time is
+dominated by page loads or chunk re-decodes (and whether `DCHUNK`/slot count
+needs tuning).
