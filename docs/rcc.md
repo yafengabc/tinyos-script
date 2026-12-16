@@ -109,8 +109,10 @@ register allocator's spill slots, starting after the nine RIR slots.
   divide-by-zero guard when the divisor came from a preceding non-zero
   `R_CONST` in the same basic block; internal calls use a single `jal` (the
   image fits the ±1 MiB range) instead of `auipc+jalr`; and a final `R_RET`
-  falls through into the epilogue.  This cuts `bigir`/`hugeir` native text by
-  about 26–32%.
+  falls through into the epilogue.  All backends also save only the callee-saved
+  registers a function actually uses: RV32 drops unused `sw`/`lw` prologue
+  entries, while Thumb pushes/pops a subset (using the 16-bit form when only
+  `r4..r7` are live).  This cuts `bigir`/`hugeir` native text by about 26–40%.
 - **Float.**  Q16.16 only: `smull` for multiply, a 16-step shift/subtract loop
   for divide.  `print(float)` prints up to four decimals with trailing zeros
   removed; `printf("%.Nf")` keeps exactly N digits.

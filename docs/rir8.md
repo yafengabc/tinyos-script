@@ -156,7 +156,7 @@ inside the declared 8 KiB stack.
 `deep40` with 41 call frames), and runs the same cases through `rcc` to native
 ELF/LZ4TOS with `check_tos` validation.  On the C3, board `csc -> rcc` native
 round-trips were verified for `/tests/cover.c`, `bigarray`, `spillover` and
-`deep40`, plus the host-built 2948-IR `hugeir` image (18,868 B native text,
+`deep40`, plus the host-built 2948-IR `hugeir` image (16,636 B native text,
 3041 labels, output `1536`).  The command-line tests `args`/`args2` were run
 end-to-end through RV32 QEMU (`csc -> rvm` and `csc -> rcc -> native` with
 `-l foo`), matching `argc=3`, each argument and the `-l` result; the Thumb-1

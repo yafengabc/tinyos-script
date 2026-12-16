@@ -84,12 +84,14 @@ Same source, timed with `uptime()` around the workload:
 
 | workload | csa + pvm | csc + rvm | native rcc |
 |---|---:|---:|---:|
-| recursive `fib(24)` | 608 ms | 242 ms | 84 ms |
-| 10,000,000-iteration loop | 53698 ms | 8286 ms | 578 ms |
+| recursive `fib(24)` | 608 ms | 242 ms | 48 ms |
+| 10,000,000-iteration loop | 53698 ms | 8286 ms | 579 ms |
 
 `tests/benchfib.c` and `tests/benchloop.c` are the manual benchmark sources.
-Native is 7.2x faster than `csa + pvm` on recursion and 92.9x faster on the
-loop; the recursive case is dominated by the 13-register frame save/restore.
+Native is about 12.7x faster than `csa + pvm` on recursion and 92.7x faster on
+the loop; the recursive case is still dominated by call/prologue traffic, while
+the tight-loop case is dominated by the loop-bound constant rematerialized
+every iteration.
 
 ## Legacy `py`
 

@@ -397,6 +397,112 @@ static int frame_for(int fid)
     return (frame + 15) & ~15;
 }
 
+/* Field indices of register operands read by an RIR instruction.  This is
+ * the backend-independent half of csc's register-use map; func_used_mask
+ * also marks the destination fields so every callee-saved slot a function
+ * touches is preserved. */
+static int ir_used_fields(int op, int *f)
+{
+    switch (op) {
+    case R_MOV: case R_JZ: case R_RET: case R_PRINT: case R_PRINTV:
+        f[0] = 0; return 1;
+    case R_ADD: case R_SUB: case R_MUL: case R_DIV: case R_MOD:
+    case R_LT: case R_GT: case R_EQ: case R_NE: case R_LE: case R_GE:
+        f[0] = 0; f[1] = 1; return 2;
+    case R_STOREG: case R_LOADA: case R_ARG: f[0] = 1; return 1;
+    case R_STOREA: f[0] = 1; f[1] = 2; return 2;
+    case R_STOREL: f[0] = 0; return 1;
+    case R_INC: case R_DEC:
+    case R_ADDI: case R_SUBI: case R_MULI:
+        f[0] = 0; return 1;
+    case R_JLT: case R_JGE: case R_JGT: case R_JLE: case R_JEQ: case R_JNE:
+        f[0] = 0; f[1] = 1; return 2;
+    case R_JLT_I: case R_JGE_I: case R_JGT_I: case R_JLE_I: case R_JEQ_I: case R_JNE_I:
+        f[0] = 0; return 1;
+    case R_STOREA_I: f[0] = 1; return 1;
+    case R_NATIVE: f[0] = 1; f[1] = 2; f[2] = 3; return 3;
+    case R_NATIVER: f[0] = 1; f[1] = 2; return 2;
+    case R_NATIVEC: return 0;   /* arguments come from ARG */
+    case R_LOADD: f[0] = 0; return 1;
+    case R_STORED: f[0] = 0; f[1] = 2; return 2;
+    case R_SHLI: case R_SHRI: f[0] = 0; return 1;
+    case R_FMUL: case R_FDIV: f[0] = 0; f[1] = 1; return 2;
+    case R_PRINTFIX: case R_PRINTFIXV: f[0] = 0; return 1;
+    case R_BOUNDS: case R_PRINTFIXN: f[0] = 0; return 1;
+    case R_STRLEN: case R_ATOI: case R_PRINTSTR:
+        f[0] = 0; return 1;
+    case R_LOADB:
+        f[0] = 1; return 1;
+    case R_STOREB: f[0] = 1; f[1] = 2; return 2;
+    case R_STRCMP:
+        f[0] = 0; f[1] = 1; return 2;
+    case R_STRCPY: case R_STRCAT:
+        f[0] = 0; f[1] = 1; f[2] = 2; return 3;
+    default: return 0;
+    }
+}
+
+/* Field index of the destination register, or -1. */
+static int ir_dest_field(int op)
+{
+    switch (op) {
+    case R_CONST: case R_MOV: case R_ADD: case R_SUB: case R_MUL: case R_DIV: case R_MOD:
+    case R_LT: case R_GT: case R_EQ: case R_NE: case R_LE: case R_GE:
+    case R_LOADG: case R_LOADA: case R_LOADL:
+    case R_INC: case R_DEC:
+    case R_ADDI: case R_SUBI: case R_MULI:
+        return 3;   /* d */
+    case R_CALL:
+        return 1;   /* return value goes to b */
+    case R_NATIVER:
+        return 3;   /* d */
+    case R_NATIVEC:
+        return 1;   /* b: dst, or -1 */
+    case R_LOADD:
+        return 3;   /* d */
+    case R_SHLI: case R_SHRI: case R_FMUL: case R_FDIV:
+    case R_LOADB: case R_STRCPY: case R_STRCAT:
+    case R_STRLEN: case R_STRCMP: case R_ATOI:
+        return 3;   /* d */
+    default:
+        return -1;
+    }
+}
+
+/* RIR registers a function can touch: every operand plus the argument slots
+ * its prologue writes (and main's argc slot).  The backend intersects this
+ * with the RIR registers that live in machine registers. */
+static uint16_t func_used_mask(int fid)
+{
+    uint16_t mask = 0;
+    int pc, i, n, vals[4], f[3], d;
+
+    for (pc = func_start[fid]; pc < func_end[fid]; pc++) {
+        int op = ir_op(pc);
+        vals[0] = ir_a(pc); vals[1] = ir_b(pc);
+        vals[2] = ir_c(pc); vals[3] = ir_d(pc);
+        n = ir_used_fields(op, f);
+        for (i = 0; i < n; i++) {
+            int v = vals[f[i]];
+            if (v >= 0 && v < 16)
+                mask |= (uint16_t)(1u << v);
+        }
+        d = ir_dest_field(op);
+        if (d >= 0) {
+            int v = vals[d];
+            if (v >= 0 && v < 16)
+                mask |= (uint16_t)(1u << v);
+        }
+    }
+    n = max_argc[fid];
+    if (n > 16) n = 16;
+    for (i = 0; i < n; i++)
+        mask |= (uint16_t)(1u << i);
+    if (fid == main_fid)
+        mask |= 1u;             /* prologue initializes RIR0 from argc */
+    return mask;
+}
+
 #if defined(__riscv) || defined(RCC_ARCH_RV32)
 #include "rv32.inc"
 #elif defined(RCC_ARCH_THUMB1)
