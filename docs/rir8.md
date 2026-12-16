@@ -1,4 +1,4 @@
-# RIR8: 8-byte instruction records (experiment)
+# RIR8: 8-byte instruction records (pure RIR8 branch)
 
 Status: experiment branch `rir8`.  This branch's `csc` emits 8-byte records by
 default and its `rvm` is an RIR8-only interpreter; there is no compile-time
@@ -10,76 +10,99 @@ source.c --csc--> RIR8 image --rvm--> run
 python tools/test.py             # 43 golden cases through RIR8 + rvm
 ```
 
-The header is the RIR2 28-byte header with magic `"RIR8"` and the same section
-order (`nir`, `gsize`, `entry`, `nfuncs`, `strsize`, `dsize`; records,
-function table, string pool, arena).  Only the record stride and encoding
-change.
+## Roadmap implemented
+
+1. **Normal fast layout + wide escape**: every record first tries four signed
+   12-bit fields (`w0 = op | a<<8 | b<<20`, `w1 = c | d<<12`).  Bit 7 of the
+   opcode byte is a wide-escape flag used only when an operand overflows the
+   normal range; `NATIVE/NATIVER/NATIVEC` now stay in the normal layout
+   (including their `-1` register sentinel).  Branch targets are PC-relative
+   to the next instruction in `[-2048, 2047]` (one function is `<= IR_MAX`),
+   so all branches also take the normal layout.
+2. **32-bit decode only**: normal records use branch-free shift/sign-extension;
+   the rare wide forms (32-bit immediates, 16-bit array lengths, `BOUNDS`) use
+   two-word bit extraction (`rir8_get_bits`) rather than 64-bit shifts, so
+   RV32 does not pay long-long helpers in the decoder.
+3. **Small decoded chunk cache**: the page cache still stores packed 8-byte
+   records (`2 x 256 x 8B = 4 KiB` on the board); a two-slot, 32-instruction
+   decoded `RIR` window (`1.28 KiB`) is filled on demand.  Hot loops and
+   straight-line code execute decoded instructions with no per-instruction
+   bit extraction, and loops across one chunk boundary fit both slots.
+4. **32-byte aligned header**: header is padded to 32 bytes so the 8-byte
+   record stream and page reads (`32 + base*8`) are 8/32-byte aligned for
+   flash/DMA-friendly I/O.
+5. **Compact function table**: function entry PCs are 16-bit (`2 B`/function,
+   validated against `nir`), halving the image table and rvm's `func_pc[]`;
+   `page_tag[]` is `int16_t`.
 
 ## Encoding
 
-Each instruction is one little-endian `uint64`: 8-bit opcode followed by
-four operands packed at opcode-specific widths.  `src/rir8.h` is shared by
-`csc` and `rvm` so encoder and decoder cannot drift.
+Header (32 bytes, same fields as RIR2 plus 4-byte alignment padding):
 
-Most opcodes use four unsigned 12-bit fields (56 bits used); the wider
-forms are:
+| offset | field | meaning |
+|---:|---|---|
+| 0 | magic | `"RIR8"` |
+| 4 | nir | total instruction records |
+| 8 | gsize | global data words |
+| 12 | entry | entry instruction (main) |
+| 16 | nfuncs | function table entries |
+| 20 | strsize | string pool bytes |
+| 24 | dsize | mutable string-arena bytes |
+| 28 | pad | zero |
+
+Layout: 32-byte header, `nir * 8` records, `nfuncs * 2` little-endian u16
+entry PCs, `strsize` string bytes, `dsize` arena bytes.
+
+Wide forms (`bit7 = 1`) exist only for:
 
 | op | layout |
 |---|---|
 | `CONST` | `a`=32-bit value (signed), `d`=5-bit dst |
 | `ADDI/SUBI/MULI` | `a`=5-bit src, `b`=32-bit imm, `d`=5-bit dst |
-| `JLT_I..JNE_I` | `a`=5-bit src, `b`=32-bit imm, `c`=17-bit target |
-| `JMP` | `a`=17-bit target |
-| `JZ` | `a`=5-bit value, `b`=17-bit target |
-| `JLT..JNE` (fused) | `a`=5-bit lhs, `b`=5-bit rhs, `c`=17-bit target |
+| `JLT_I..JNE_I` | `a`=5-bit src, `b`=32-bit imm, `c`=signed 12-bit rel target |
 | `LOADA` | `a`=12-bit offset, `b`=5-bit index, `c`=16-bit len, `d`=5-bit dst |
 | `STOREA` | `a`=12-bit offset, `b`=5-bit index, `c`=5-bit value, `d`=16-bit len |
 | `STOREA_I` | `a`=12-bit offset, `b`=5-bit index, `c`=signed 16-bit imm, `d`=16-bit len |
 | `BOUNDS` | `a`=5-bit index, `b`=16-bit len |
-| `NATIVE/NATIVER/NATIVEC` | 6-bit native id + signed 5-bit register/-1 fields |
 
-`STOREA_I` values outside signed 16 bits are lowered by `csc` to
-`CONST + STOREA`.  Branch targets are 17-bit (up to 131,071 instructions);
-`csc` reports an operand-range error rather than truncating a value that does
-not fit.
+Any opcode whose operands all fit signed 12 bits uses the normal layout even
+if it has a wide form, so common small constants, loop increments and small
+arrays stay on the fast path.  `STOREA_I` values outside signed 16 bits are
+lowered by `csc` to `CONST + STOREA`.
 
-## RIR8-only interpreter
+## Measurements (host, `gcc -O2 -fwrapv`)
 
-`rvm` on this branch loads only RIR8 images (`rvm: RIR8 image required` for
-other magic).  Page slots hold packed 8-byte records directly
-(`IR8 page[NSLOT][PAGE_IR]`), and the dispatch loop decodes the current record
-with an opcode-specialised `decode8fast()`; there is no 20-byte `RIR` page
-cache, no `recbuf`, and no legacy RIR2 loader.
+Image sizes after the 32-byte header/u16 function table:
 
-Removing the 20-byte compatibility path cuts the board VM window
-substantially:
-
-| build (`__riscv` target profile) | `.bss` | stack | RAM window / instance |
+| case | RIR2 (main) | RIR8 | ratio |
 |---|---:|---:|---:|
-| main RIR2 `rvm` (20B records) | ~19.8 KB | 8 KB | ~28 KB |
-| this branch RIR8 `rvm` | **~13.7 KB** | 8 KB | **~21.7 KB** |
-
-Host object size also drops from ~51 KB BSS (dual 20B+8B prototype) to
-**26,336 B** BSS / 8,328 B text for the pure RIR8 interpreter.  The 8-byte
-page slot means a board 2 × 256 page cache is 4 KiB instead of 10 KiB, and
-each page fault reads 2 KiB instead of 5 KiB from flash.
-
-## Measurements (host)
-
-Image sizes:
-
-| case | RIR2 | RIR8 | ratio |
-|---|---:|---:|---:|
-| `arith` | 532 | 232 | 43.6% |
+| `arith` | 532 | 234 | 44.0% |
 | `fib24` | 396 | 180 | 45.5% |
-| `bloop3` | 232 | 112 | 48.3% |
-| `bigir` | 28,864 | 11,632 | 40.3% |
-| `hugeir` | 59,112 | 23,736 | 40.2% |
+| `bloop3` | 232 | 114 | 49.1% |
+| `bigir` | 28,864 | 11,578 | 40.1% |
+| `hugeir` | 59,112 | 23,678 | 40.1% |
 
-`python tools/test.py` passes the same 43 deterministic cases with matching
-output.  Host `rvm` timings show the per-instruction decode cost: for example
-`bloop3` 5 reps is 43 ms vs 38 ms on main RIR2 (+13%) and `fib24` 15 ms vs
-11 ms (+36%); `hugeir` is unchanged.  On RV32 the decode penalty is expected
-to be larger (the 12-byte experiment measured +38..43% for per-instruction
-decode); the trade is explicitly RAM/flash window for CPU time.  `rcc` is
-not ported to RIR8 on this branch.
+Runtime speed is now at or slightly better than main RIR2 on these tests
+because the decoded chunk cache removes per-instruction unpacking, while page
+faults read 8B records instead of 20B:
+
+| case | main RIR2 `rvm` | RIR8 `rvm` |
+|---|---:|---:|
+| `fib24` x50 | 120 ms | 110 ms |
+| `bloop3` x20 | 155 ms | 145 ms |
+| `hugeir` x5 | ~0 ms | ~0 ms |
+
+Host object size of the pure RIR8 `rvm`: `.text 8,520`, `.data 16`,
+`.bss 27,136` (the BSS includes the 1.28KB decoded window; the packed page
+cache is 8 × 256 × 8B on the host).
+
+Board target estimate (`2 × 256 × 8B` page cache, 32 frames, one chunk cache):
+
+| | main RIR2 `rvm` | RIR8 `rvm` |
+|---|---:|---:|
+| board `.bss` | ~19.8 KB | **~14.5 KB** |
+| stack | 8 KB | 8 KB |
+| RAM window / instance | ~28 KB | **~22.5 KB** |
+
+`python tools/test.py` passes the 43 deterministic cases with matching output.
+`rcc` is not ported to RIR8 on this branch.

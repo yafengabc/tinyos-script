@@ -3318,7 +3318,7 @@ static void regalloc_one(int fi)
 
 /* ---- streaming output: RIR2 ------------------------------------------- */
 
-#define OUT_HDR 28
+#define OUT_HDR 32      /* RIR8: 8-byte record stream aligned after header */
 
 static int out_fd;
 static int out_nir;
@@ -3361,8 +3361,15 @@ static int out_finish(int mainid)
 {
     uint8_t h[OUT_HDR];
 
-    for (int i = 0; i < nfuncs; i++)
-        write_u32(out_fd, sigs[i].entry_pc);
+    for (int i = 0; i < nfuncs; i++) {
+        uint8_t b[2];
+        int pc = sigs[i].entry_pc;
+        if (pc < 0 || pc > 0xffff)
+            die("function entry pc out of range");
+        b[0] = (uint8_t)pc;
+        b[1] = (uint8_t)(pc >> 8);
+        write_all(out_fd, b, 2);
+    }
     if (strsize > 0)
         write_all(out_fd, strpool, strsize);
     if (arena_next > 0)
