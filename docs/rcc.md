@@ -133,14 +133,23 @@ register has to survive another call; non-canonical images fall back to
 - **Data alignment.**  `rcc_arch_data_align()` is 16 on RV32 and 32 on ARM; the
   ARM MPU's smallest region is 32 bytes, and a 16-aligned arena made the first
   words of the data segment land in the read-only code region.
-- **Division.**  RV32 uses `div/divu/rem/remu`; Thumb-2 uses `sdiv`+`mls`.
+- **Division.**  RV32 uses `div/divu/rem/remu` for variable divisors;
+  Thumb-2 uses `sdiv`+`mls`.  Inside loops, compile-time non-zero constant
+  divisors are strength-reduced: `/` and `%` by `?1`, power-of-two shifts,
+  and a 32-bit reciprocal multiply-high for other constants.  A canonical
+  non-negative `for` induction operand uses the ceil reciprocal directly,
+  skipping the abs/sign wrapper and quotient correction branch.  Straight-line
+  constant divisions stay one hardware instruction so `bigir`/`hugeir` code
+  size does not grow.
 - **RV32 instruction selection.**  Small `R_ADDI`/`R_SUBI` immediates become
   one `addi` instead of `li t3 + add/sub`; `R_ADDI`/`R_SUBI` 0 become moves,
   `R_MULI` by 0/1/-1/power-of-two becomes one instruction, and immediate
   branches against 0 compare with `x0` directly.  `R_DIV`/`R_MOD` skip their
   divide-by-zero guard when the divisor is a preceding non-zero `R_CONST` or a
   non-zero constant hoisted into an enclosing loop preheader and never rewritten
-  in the loop; internal calls use a single `jal` (the
+  in the loop, and loop-body constant divisors use the reciprocal machinery
+  above (reading a live hoisted divisor register instead of rematerialising
+  it); internal calls use a single `jal` (the
   image fits the ±1 MiB range) instead of `auipc+jalr`; and a final `R_RET`
   falls through into the epilogue.  All backends also save only the callee-saved
   registers a function actually uses: RV32 drops unused `sw`/`lw` prologue
@@ -169,7 +178,7 @@ its recursive tail produces the result directly in `a0`.  A same-board
 ESP32-C3 A/B measured `benchloop` 458 -> 327 ms and `fib(24)` 49 -> 28 ms
 (host-built images, same board session).  On TinyOS `bench/bench.c` on the
 same C3 the four kernels now measure `fib` 27-28, `loop` 15-16, `array` 37
-and `div` 48 ms.
+and `div` 19-20 ms; the `bench.c` native image is 1,524 B.
 
 ## Limits
 
@@ -204,7 +213,7 @@ tables are kept narrow: pass-2 `label_seen`/`label_used` are bitsets (2 KiB
 each instead of 16 KiB bytes), `pc_label` and label references are signed
 16-bit indices, and function PC/order/argc tables are 16-bit; `label_off` stays
 32-bit because board text can reach 128 KiB.  On the board `rcc.o` is now about
-`.text 24.4 KiB`, `.data 12`, `.bss 110,820 B` (up from 67,800 B for the
+`.text 24.7 KiB`, `.data 12`, `.bss 110,844 B` (up from 67,800 B for the
 8192-IR/16384-label tables, still well below the old 102,612 B at 4096/8192;
 the roughly 127 KiB span rounds to a 128 KiB window) with `PC_MAX=8192`/
 `LABEL_MAX=16384`.

@@ -63,6 +63,7 @@ static uint32_t enc_j(int32_t off, int rd)
 static void e_add(int rd, int rs1, int rs2) { e32(enc_r(0, rd, rs1, rs2, 0)); }
 static void e_sub(int rd, int rs1, int rs2) { e32(enc_r(0x20, rd, rs1, rs2, 0)); }
 static void e_mul(int rd, int rs1, int rs2) { e32(enc_r(1, rd, rs1, rs2, 0)); }
+static void e_mulhu(int rd, int rs1, int rs2) { e32(enc_r(1, rd, rs1, rs2, 3)); }
 static void e_div(int rd, int rs1, int rs2) { e32(enc_r(1, rd, rs1, rs2, 4)); }
 static void e_divu(int rd, int rs1, int rs2) { e32(enc_r(1, rd, rs1, rs2, 5)); }
 static void e_rem(int rd, int rs1, int rs2) { e32(enc_r(1, rd, rs1, rs2, 6)); }
@@ -536,10 +537,10 @@ static int pc_has_branch_target(int fid, int pc)
     return 0;
 }
 
-/* A loop-hoisted constant divisor: find an enclosing natural loop whose
- * preheader loads reg from a non-zero R_CONST and whose body never rewrites
- * reg.  No branch may enter the loop past the constant preheader. */
-static int rv32_loop_const_nonzero(int fid, int pc, int reg)
+/* Find a compile-time non-zero constant divisor: either the immediately
+ * preceding R_CONST in this basic block, or a constant hoisted into the
+ * preheader of an enclosing canonical loop. */
+static int rv32_loop_const_value(int fid, int pc, int reg, int *val_out)
 {
     int back, j;
 
@@ -567,7 +568,7 @@ static int rv32_loop_const_nonzero(int fid, int pc, int reg)
             if (ir_d(j) != reg)
                 continue;
             if (ir_a(j) == 0)
-                continue;
+                return 0;
             for (int k = func_start[fid]; k < func_end[fid]; k++) {
                 int op = ir_op(k), target = -1;
                 if (op == R_JMP) target = ir_a(k);
@@ -578,26 +579,44 @@ static int rv32_loop_const_nonzero(int fid, int pc, int reg)
                     break;
                 }
             }
-            if (!bad)
+            if (!bad) {
+                *val_out = ir_a(j);
                 return 1;
+            }
         }
     }
     return 0;
 }
 
-/* If the divisor was loaded by the immediately preceding R_CONST into the
- * same RIR register, it is a compile-time non-zero value unless some branch
- * can enter directly at this pc.  Skip the divide-by-zero guard in that case
- * (% 97 in bigir/hugeir was paying three extra instructions per modulo). */
-static int divisor_known_nonzero(int fid, int pc, int divisor)
+static int rv32_const_value(int fid, int pc, int reg, int *val_out)
 {
-    int prev;
-    if (pc <= func_start[fid])
-        return 0;
-    prev = pc - 1;
-    if (ir_op(prev) == R_CONST && ir_d(prev) == divisor && ir_a(prev) != 0)
-        return !pc_has_branch_target(fid, pc);
-    return rv32_loop_const_nonzero(fid, pc, divisor);
+    if (pc > func_start[fid]) {
+        int prev = pc - 1;
+        if (ir_op(prev) == R_CONST && ir_d(prev) == reg &&
+            !pc_has_branch_target(fid, pc)) {
+            *val_out = ir_a(prev);
+            return 1;
+        }
+    }
+    return rv32_loop_const_value(fid, pc, reg, val_out);
+}
+
+/* True when pc lies under a backward branch back-edge, i.e. in a loop
+ * body.  Constant-divisor strength reduction expands to several instructions
+ * per site, which pays off in hot loops but would bloat straight-line code
+ * such as % 97 chains in bigir/hugeir. */
+static int rv32_in_loop(int fid, int pc)
+{
+    int j;
+    for (j = pc + 1; j < func_end[fid]; j++) {
+        int op = ir_op(j), target = -1;
+        if (op == R_JMP) target = ir_a(j);
+        else if (op == R_JZ) target = ir_b(j);
+        else if (op >= R_JLT && op <= R_JNE_I) target = ir_c(j);
+        if (target > func_start[fid] && target <= pc)
+            return 1;
+    }
+    return 0;
 }
 
 /* A plain `for (i = 0; i < len; i = i + 1)` loop proves every array access
@@ -611,7 +630,8 @@ static int rv32_index_bounded(int fid, int pc, int idx, int lim)
     if (lim <= 0)
         return 0;
     for (h = func_start[fid]; h < pc; h++) {
-        int exit, bound, bad = 0;
+        int exit, bound, bad = 0, pre = h;
+        int found_init = 0, found_bound = 0;
         if (ir_op(h) != R_JGE || ir_a(h) != idx)
             continue;
         exit = ir_c(h);
@@ -623,13 +643,24 @@ static int rv32_index_bounded(int fid, int pc, int idx, int lim)
             ir_a(exit - 2) != idx || ir_d(exit - 2) != idx)
             continue;
         bound = ir_b(h);
-        if (idx == bound || h - 2 < func_start[fid])
+        if (idx == bound)
             continue;
-        if (ir_op(h - 2) != R_CONST || ir_a(h - 2) != 0 ||
-            ir_d(h - 2) != idx)
-            continue;
-        if (ir_op(h - 1) != R_CONST || ir_a(h - 1) != lim ||
-            ir_d(h - 1) != bound)
+        for (j = h - 1; j >= func_start[fid] && ir_op(j) == R_CONST; j--) {
+            int v = ir_a(j), dst = ir_d(j);
+            if (dst == idx) {
+                if (v == 0)
+                    found_init = 1;
+                else
+                    bad = 1;
+            } else if (dst == bound) {
+                if (found_bound || v != lim)
+                    bad = 1;
+                else
+                    found_bound = 1;
+            }
+            pre = j;
+        }
+        if (bad || !found_init || !found_bound)
             continue;
         /* No branch may enter the bound/header except the loop's own back
          * edge, nor enter the loop body from outside its range. */
@@ -638,7 +669,11 @@ static int rv32_index_bounded(int fid, int pc, int idx, int lim)
             if (op == R_JMP) target = ir_a(j);
             else if (op == R_JZ) target = ir_b(j);
             else if (op >= R_JLT && op <= R_JNE_I) target = ir_c(j);
-            if (target == h - 1 || (target == h && j != exit - 1)) {
+            if (target > pre && target < h) {
+                bad = 1;
+                break;
+            }
+            if (target == h && j != exit - 1) {
                 bad = 1;
                 break;
             }
@@ -669,6 +704,218 @@ static int rv32_index_bounded(int fid, int pc, int idx, int lim)
 
 static int rv32_ptr_active, rv32_ptr_idx, rv32_ptr_exit;
 
+/* unsigned magic M = ceil(2^(32+s) / d) with s = floor(log2 d), computed
+ * with 32-bit shifts/subtracts only so the board rcc pulls no 64-bit
+ * libgcc helpers.  d must be a non-power-of-two in [3, 0x7fffffff]. */
+static void rv32_udiv_magic(uint32_t d, uint32_t *magic, int *shift)
+{
+    int s = 0, i;
+    uint32_t rem = 1, q = 0;
+
+    while ((1u << (s + 1)) <= d)
+        s++;
+    for (i = 0; i < 32 + s; i++) {
+        rem <<= 1;
+        q <<= 1;
+        if (rem >= d) {
+            rem -= d;
+            q |= 1u;
+        }
+    }
+    if (rem)
+        q++;
+    *magic = q;
+    *shift = s;
+}
+
+/* True when reg is a canonical zero-based `for` induction variable at pc:
+ * initialized to 0 before the loop, incremented by 1 at the back edge, never
+ * rewritten in the body, and only entered through its preheader. */
+static int rv32_operand_nonnegative(int fid, int pc, int reg)
+{
+    int h, j;
+
+    for (h = func_start[fid]; h < pc; h++) {
+        int exit, bound = -1, bound_reg, bad = 0, pre = h;
+        int found_init = 0, found_bound = 0;
+        if (ir_op(h) != R_JGE || ir_a(h) != reg)
+            continue;
+        exit = ir_c(h);
+        if (exit <= pc || exit >= func_end[fid] || exit - 2 <= h)
+            continue;
+        if (ir_op(exit - 1) != R_JMP || ir_a(exit - 1) != h)
+            continue;
+        if (ir_op(exit - 2) != R_INC ||
+            ir_a(exit - 2) != reg || ir_d(exit - 2) != reg)
+            continue;
+        bound_reg = ir_b(h);
+        if (reg == bound_reg)
+            continue;
+        for (j = h - 1; j >= func_start[fid] && ir_op(j) == R_CONST; j--) {
+            int v = ir_a(j), dst = ir_d(j);
+            if (dst == reg) {
+                if (v == 0)
+                    found_init = 1;
+                else
+                    bad = 1;
+            } else if (dst == bound_reg) {
+                if (found_bound)
+                    bad = 1;
+                else {
+                    found_bound = 1;
+                    bound = v;
+                }
+            }
+            pre = j;
+        }
+        if (bad || !found_init || !found_bound || bound <= 0)
+            continue;
+        for (j = func_start[fid]; j < func_end[fid]; j++) {
+            int op = ir_op(j), target = -1;
+            if (op == R_JMP) target = ir_a(j);
+            else if (op == R_JZ) target = ir_b(j);
+            else if (op >= R_JLT && op <= R_JNE_I) target = ir_c(j);
+            if (target > pre && target < h) {
+                bad = 1;
+                break;
+            }
+            if (target == h && j != exit - 1) {
+                bad = 1;
+                break;
+            }
+            if ((j < h || j >= exit) && target > h && target < exit) {
+                bad = 1;
+                break;
+            }
+        }
+        if (bad)
+            continue;
+        for (j = h + 1; j < exit - 2; j++) {
+            int op = ir_op(j), df;
+            int vals[4];
+            vals[0] = ir_a(j); vals[1] = ir_b(j);
+            vals[2] = ir_c(j); vals[3] = ir_d(j);
+            df = ir_dest_field(op);
+            if (df >= 0 && (vals[df] == reg || vals[df] == bound_reg)) {
+                bad = 1;
+                break;
+            }
+        }
+        if (!bad)
+            return 1;
+    }
+    return 0;
+}
+
+/* Signed DIV/MOD by a compile-time non-zero constant: take abs(n), use an
+ * unsigned reciprocal multiply/remainder, then apply the result sign.  When
+ * nonneg is true the operand is in [0, INT_MAX], so the ceil reciprocal is
+ * exact without the quotient correction branch and the abs/sign wrapper is
+ * omitted.  dreg holds dval when the caller has it in a live register. */
+static void rv32_emit_divmod_const(int is_mod, int rd, int rn, int dval,
+                                   int nonneg, int dreg)
+{
+    uint32_t dabs = dval < 0 ? (0u - (uint32_t)dval) : (uint32_t)dval;
+    int negd = dval < 0;
+
+    if (dabs == 1) {
+        if (is_mod)
+            e_li(rd, 0);
+        else if (negd)
+            e_sub(rd, X_ZERO, rn);
+        else
+            e_mv(rd, rn);
+        return;
+    }
+    if ((dabs & (dabs - 1)) == 0) {
+        int k = 0;
+        while ((dabs >> k) != 1u)
+            k++;
+        if (nonneg) {
+            if (is_mod) {
+                e_srli(X_T6, rn, k);
+                e_slli(X_T6, X_T6, k);
+                e_sub(rd, rn, X_T6);
+            } else {
+                e_srli(X_T6, rn, k);
+                if (negd)
+                    e_sub(rd, X_ZERO, X_T6);
+                else
+                    e_mv(rd, X_T6);
+            }
+            return;
+        }
+        e_srai(X_T3, rn, 31);
+        e_xor(X_T5, rn, X_T3);
+        e_sub(X_T5, X_T5, X_T3);        /* absn */
+        if (is_mod) {
+            e_srli(X_T6, X_T5, k);
+            e_slli(X_T6, X_T6, k);
+            e_sub(X_T5, X_T5, X_T6);    /* rem */
+            e_srai(X_T3, rn, 31);
+            e_xor(X_T5, X_T5, X_T3);
+            e_sub(rd, X_T5, X_T3);
+        } else {
+            e_srli(X_T6, X_T5, k);
+            e_srai(X_T3, rn, 31);
+            if (negd)
+                e_xori(X_T3, X_T3, -1);
+            e_xor(X_T6, X_T6, X_T3);
+            e_sub(rd, X_T6, X_T3);
+        }
+        return;
+    }
+    {
+        uint32_t magic;
+        int sh, ok = new_label();
+        rv32_udiv_magic(dabs, &magic, &sh);
+        if (nonneg) {
+            e_li(X_T6, (int32_t)magic);
+            e_mulhu(X_T6, rn, X_T6);
+            if (sh)
+                e_srli(X_T6, X_T6, sh);
+            if (dreg >= 0 && !negd) {
+                e_mul(X_T3, X_T6, dreg);
+            } else {
+                e_li(X_A0, (int32_t)dabs);
+                e_mul(X_T3, X_T6, X_A0);
+            }
+            if (is_mod)
+                e_sub(rd, rn, X_T3);
+            else if (negd)
+                e_sub(rd, X_ZERO, X_T6);
+            else
+                e_mv(rd, X_T6);
+            return;
+        }
+        e_srai(X_T3, rn, 31);
+        e_xor(X_T5, rn, X_T3);
+        e_sub(X_T5, X_T5, X_T3);        /* absn */
+        e_li(X_T6, (int32_t)magic);
+        e_mulhu(X_T6, X_T5, X_T6);
+        if (sh)
+            e_srli(X_T6, X_T6, sh);     /* q approximate */
+        e_li(X_A0, (int32_t)dabs);
+        e_mul(X_T3, X_T6, X_A0);
+        e_sub(X_T5, X_T5, X_T3);        /* rem approximate */
+        e_branch_to(5, X_T5, X_ZERO, ok); /* bge rem, 0, ok */
+        e_addi(X_T6, X_T6, -1);
+        e_add(X_T5, X_T5, X_A0);
+        bind_label(ok);
+        if (is_mod) {
+            e_srai(X_T3, rn, 31);
+            e_xor(X_T5, X_T5, X_T3);
+            e_sub(rd, X_T5, X_T3);
+        } else {
+            e_srai(X_T3, rn, 31);
+            if (negd)
+                e_xori(X_T3, X_T3, -1);
+            e_xor(X_T6, X_T6, X_T3);
+            e_sub(rd, X_T6, X_T3);
+        }
+    }
+}
+
 static int rv32_mul_const(int rd, int rs, int c);
 
 static int rv32_ptr_preserves_t4(int op)
@@ -697,8 +944,8 @@ static int rv32_ptr_preserves_t4(int op)
  * LOADA/STOREA instructions use a direct lw/sw offset from t4. */
 static int rv32_ptr_loop_start(int fid, int h, int *exit_out, int *idx_out)
 {
-    int op = ir_op(h), exit, idx, bound, used = 0, j;
-
+    int op = ir_op(h), exit, idx, bound, used = 0, j, pre = h;
+    int found_init = 0, found_bound = 0;
     if (op != R_JGE)
         return 0;
     exit = ir_c(h);
@@ -711,11 +958,23 @@ static int rv32_ptr_loop_start(int fid, int h, int *exit_out, int *idx_out)
         ir_a(exit - 2) != idx || ir_d(exit - 2) != idx)
         return 0;
     bound = ir_b(h);
-    if (idx == bound || h - 2 < func_start[fid])
+    if (idx == bound)
         return 0;
-    if (ir_op(h - 2) != R_CONST || ir_a(h - 2) != 0 || ir_d(h - 2) != idx)
-        return 0;
-    if (ir_op(h - 1) != R_CONST || ir_d(h - 1) != bound)
+    for (j = h - 1; j >= func_start[fid] && ir_op(j) == R_CONST; j--) {
+        int v = ir_a(j), dst = ir_d(j);
+        if (dst == idx) {
+            if (v == 0)
+                found_init = 1;
+            else
+                return 0;
+        } else if (dst == bound) {
+            if (found_bound)
+                return 0;
+            found_bound = 1;
+        }
+        pre = j;
+    }
+    if (!found_init || !found_bound)
         return 0;
     /* No outside branch may skip initialization or pointer setup. */
     for (j = func_start[fid]; j < func_end[fid]; j++) {
@@ -723,7 +982,7 @@ static int rv32_ptr_loop_start(int fid, int h, int *exit_out, int *idx_out)
         if (o == R_JMP) target = ir_a(j);
         else if (o == R_JZ) target = ir_b(j);
         else if (o >= R_JLT && o <= R_JNE_I) target = ir_c(j);
-        if (target == h - 1)
+        if (target > pre && target < h)
             return 0;
         if ((j < h || j > exit - 1) && target >= h && target <= exit - 1)
             return 0;
@@ -761,13 +1020,21 @@ static void emit_insn(int fid, int pc)
     case R_SUB: e_sub(rreg(d), rreg(a), rreg(b)); break;
     case R_MUL: e_mul(rreg(d), rreg(a), rreg(b)); break;
     case R_DIV: {
+        int cval;
+        if (rv32_const_value(fid, pc, b, &cval)) {
+            if (cval == 0)
+                e_li(rreg(d), 0);
+            else if (rv32_in_loop(fid, pc))
+                rv32_emit_divmod_const(0, rreg(d), rreg(a), cval,
+                                       rv32_operand_nonnegative(fid, pc, a),
+                                       rreg(b));
+            else
+                e_div(rreg(d), rreg(a), rreg(b));
+            break;
+        }
         /* RV32's div raises no exception: x/0 gives -1, which disagrees with
          * rvm and the ARM backend.  Guard zero the same way R_MOD does.
          * INT_MIN / -1 already yields INT_MIN on RV32 hardware. */
-        if (divisor_known_nonzero(fid, pc, b)) {
-            e_div(rreg(d), rreg(a), rreg(b));
-            break;
-        }
         {
             int nz = new_label(), end = new_label();
             e_branch_to(1, rreg(b), X_ZERO, nz);
@@ -780,8 +1047,16 @@ static void emit_insn(int fid, int pc)
         break;
     }
     case R_MOD: {
-        if (divisor_known_nonzero(fid, pc, b)) {
-            e_rem(rreg(d), rreg(a), rreg(b));
+        int cval;
+        if (rv32_const_value(fid, pc, b, &cval)) {
+            if (cval == 0)
+                e_li(rreg(d), 0);
+            else if (rv32_in_loop(fid, pc))
+                rv32_emit_divmod_const(1, rreg(d), rreg(a), cval,
+                                       rv32_operand_nonnegative(fid, pc, a),
+                                       rreg(b));
+            else
+                e_rem(rreg(d), rreg(a), rreg(b));
             break;
         }
         {

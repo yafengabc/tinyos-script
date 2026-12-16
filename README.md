@@ -72,9 +72,9 @@ The C tests write extensionless images and let `rvm` detect them by the
   also folds single-argument setup and final return producers directly into
   `a0..a7`/`a0`, keeps tail call results in `a0` when the temp is dead, holds
   `data_g` in `tp` with one-instruction tp-relative data addresses, folds
-  constant-multiply/zero-branch peepholes, elides array bounds checks and keeps
-  `tp + i*4` in scratch `t4` for canonical indexed loops, and inlines the
-  epilogue at the early return of two-return functions.
+  constant-multiply/divide/zero-branch peepholes, elides array bounds checks
+  and keeps `tp + i*4` in scratch `t4` for canonical indexed loops, and
+  inlines the epilogue at the early return of two-return functions.
 - Strings: `char[]` byte arrays and `string` variables in a 1 KiB mutable
   arena, with `strlen`, `strcmp`, `strlcpy`, `strlcat`, `atoi`, `print` and
   `printf("%s")`.  String parameters and string returns are supported.
@@ -104,7 +104,7 @@ result in `a0`, omits the dead `main` argc load and leaf `ra` saves, and drops
 the unreachable default return after an explicit return.  A same-board A/B
 measured `benchloop` 458 -> 327 ms and `fib(24)` 49 -> 28 ms (host-built
 images).  On TinyOS `bench/bench.c` on the same C3 the four kernels now
-measure `fib` 27-28, `loop` 15-16, `array` 37 and `div` 48 ms.  The
+measure `fib` 27-28, `loop` 15-16, `array` 37 and `div` 19-20 ms.  The
 `rvm` figures include lazy-PC/chunk-local dispatch, decode-time branch-target
 precompute, single-pass fusion of hot loop/call/return sequences (including
 the field-packed full `JGE + ADD+INC+JMP` loop tail and `JGE_I+RET` base
