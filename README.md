@@ -81,12 +81,13 @@ Same source, timed with `uptime()` around the workload:
 
 | workload | csc + rvm | native rcc |
 |---|---:|---:|
-| recursive `fib(24)` | 242 ms | 48 ms |
-| 10,000,000-iteration loop | 8286 ms | 451 ms |
+| recursive `fib(24)` | 390 ms | 48 ms |
+| 10,000,000-iteration loop | 15647 ms | 451 ms |
 
 `tests/benchfib.c` and `tests/benchloop.c` are the manual benchmark sources.
-The recursive case is dominated by call/prologue traffic, while the tight-loop
-case now hoists its integer loop bound outside the loop.
+Native `rcc` is about 8.1x faster than `rvm` on recursion and 34.7x faster on
+the tight loop; the recursive case is dominated by call/prologue traffic, while
+the tight-loop case now hoists its integer loop bound outside the loop.
 
 ## Roadmap
 
