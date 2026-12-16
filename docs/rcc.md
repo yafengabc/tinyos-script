@@ -104,6 +104,13 @@ register allocator's spill slots, starting after the nine RIR slots.
   ARM MPU's smallest region is 32 bytes, and a 16-aligned arena made the first
   words of the data segment land in the read-only code region.
 - **Division.**  RV32 uses `div/divu/rem/remu`; Thumb-2 uses `sdiv`+`mls`.
+- **RV32 instruction selection.**  Small `R_ADDI`/`R_SUBI` immediates become
+  one `addi` instead of `li t3 + add/sub`; `R_DIV`/`R_MOD` skip their
+  divide-by-zero guard when the divisor came from a preceding non-zero
+  `R_CONST` in the same basic block; internal calls use a single `jal` (the
+  image fits the ±1 MiB range) instead of `auipc+jalr`; and a final `R_RET`
+  falls through into the epilogue.  This cuts `bigir`/`hugeir` native text by
+  about 26–32%.
 - **Float.**  Q16.16 only: `smull` for multiply, a 16-step shift/subtract loop
   for divide.  `print(float)` prints up to four decimals with trailing zeros
   removed; `printf("%.Nf")` keeps exactly N digits.
