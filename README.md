@@ -81,13 +81,17 @@ Same source, timed with `uptime()` around the workload:
 
 | workload | csc + rvm | native rcc |
 |---|---:|---:|
-| recursive `fib(24)` | 390 ms | 48 ms |
-| 10,000,000-iteration loop | 15647 ms | 451 ms |
+| recursive `fib(24)` | 306 ms | 48 ms |
+| 10,000,000-iteration loop | 9529 ms | 451 ms |
 
 `tests/benchfib.c` and `tests/benchloop.c` are the manual benchmark sources.
-Native `rcc` is about 8.1x faster than `rvm` on recursion and 34.7x faster on
+Native `rcc` is about 6.4x faster than `rvm` on recursion and 21.1x faster on
 the tight loop; the recursive case is dominated by call/prologue traffic, while
-the tight-loop case now hoists its integer loop bound outside the loop.
+the tight-loop case now hoists its integer loop bound outside the loop.  The
+`rvm` figures follow the 32-bit decoded-cache/dispatch cleanup (the
+one-past-the-end refill sentinel and chunk-local branch adjustment) with
+TinyOS building `rvm` at `-O2` via `user/rvm/opt`; before that cleanup the same
+board measured 390 ms and 15,647 ms.
 
 ## Roadmap
 
