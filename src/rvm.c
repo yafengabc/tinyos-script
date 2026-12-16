@@ -545,16 +545,19 @@ bad:
 }
 
 /* Relative branches stay inside the current decoded chunk in the common
- * case; move the instruction pointer by the same displacement and only go to
- * retarget when the target is outside the chunk. */
+ * case.  The hot loop keeps only ip; pc is reconstructed when a branch leaves
+ * the chunk (or on call/return/refill) instead of being incremented for every
+ * instruction.  The active chunk base and byte length are cached in locals so
+ * the fast path does not reload them from memory. */
 #define JUMP_REL(off) \
     { \
         int jump_t = (off); \
-        pc += jump_t; \
-        if ((unsigned)(pc - dcur_lo) < (unsigned)(dcur_hi - dcur_lo)) { \
-            ip += jump_t; \
+        uintptr_t target = (uintptr_t)ip + (uintptr_t)(intptr_t)jump_t * sizeof(RIR); \
+        if (target - (uintptr_t)chunk < chunk_bytes) { \
+            ip = (RIR *)target; \
             continue; \
         } \
+        pc = chunk_lo + jump_t + (int)(((uintptr_t)ip - (uintptr_t)chunk) / sizeof(RIR)); \
         goto retarget; \
     }
 
@@ -563,7 +566,7 @@ int main(int argc, char **argv)
     int m, pc, ret = 0, nframe = 0, rep, reps = 1, i;
     int summary = 0, quiet = 0, verbose;
     int t0, t1;
-    int *regs, *spillp;
+    int *spillp;
     const char *path = 0;
     int ai = 1;
     IR8 pagebuf[NSLOT][PAGE_IR];
@@ -646,9 +649,11 @@ int main(int argc, char **argv)
         }
         nframe = 0;
         frames[0].r[0] = prog_argc;   /* main(argc, ...) */
-        regs = frames[0].r;
         spillp = frames[0].spill;
-        RIR *ip;
+        RIR *ip, *chunk;
+        int chunk_lo, chunk_len;
+        uintptr_t chunk_bytes;
+        int *r = frames[0].r;
         pc = entry_pc;
         if ((unsigned)pc >= (unsigned)nir) {
             puts("rvm: pc out of range\n");
@@ -658,11 +663,13 @@ int main(int argc, char **argv)
             puts("rvm: image read failed\n");
             return 1;
         }
-        ip = cur_d + (pc - dcur_lo);
+        chunk = cur_d;
+        chunk_lo = dcur_lo;
+        chunk_len = dcur_hi - dcur_lo;
+        chunk_bytes = (uintptr_t)chunk_len * sizeof(RIR);
+        ip = chunk + (pc - chunk_lo);
         for (;;) {
             RIR q = *ip++;
-            int *r = regs;
-            pc++;
             switch (q.op) {
             case R_CONST: r[q.d] = q.a; break;
             case R_MOV: r[q.d] = r[q.a]; break;
@@ -731,7 +738,7 @@ int main(int argc, char **argv)
                     int rp = (int)frame_ret[nframe];
                     int dst = frame_dst[nframe];
                     nframe--;
-                    regs = frames[nframe].r;
+                    r = frames[nframe].r;
                     spillp = frames[nframe].spill;
                     frames[nframe].r[dst] = ret;
                     pc = rp;
@@ -761,9 +768,9 @@ int main(int argc, char **argv)
                 if (q.a < 0 || q.a >= nfunc) { puts("rvm: bad call\n"); return 1; }
                 if (nframe + 1 >= NFRAME) { puts("rvm: call depth\n"); return 1; }
                 nframe++;
-                regs = frames[nframe].r;
+                r = frames[nframe].r;
                 spillp = frames[nframe].spill;
-                frame_ret[nframe] = (uint32_t)pc;
+                frame_ret[nframe] = (uint32_t)(chunk_lo + (int)(((uintptr_t)ip - (uintptr_t)chunk) / sizeof(RIR)));
                 frame_dst[nframe] = (uint8_t)q.b;
                 for (int k = 0; k < q.c && k < 16; k++)
                     frames[nframe].r[k] = argbuf[k];
@@ -971,7 +978,7 @@ int main(int argc, char **argv)
             }
             default:
                 if (q.op == R_REFILL) {
-                    pc--;       /* the sentinel is not a PC step */
+                    pc = chunk_lo + (int)(((uintptr_t)ip - (uintptr_t)chunk) / sizeof(RIR)) - 1;
                     if ((unsigned)pc >= (unsigned)nir) {
                         puts("rvm: pc out of range\n");
                         return 1;
@@ -980,14 +987,18 @@ int main(int argc, char **argv)
                         puts("rvm: image read failed\n");
                         return 1;
                     }
-                    ip = cur_d + (pc - dcur_lo);
+                    chunk = cur_d;
+                    chunk_lo = dcur_lo;
+                    chunk_len = dcur_hi - dcur_lo;
+                    chunk_bytes = (uintptr_t)chunk_len * sizeof(RIR);
+                    ip = chunk + (pc - chunk_lo);
                     break;
                 }
                 puts("rvm: bad op\n"); return 1;
             }
             continue;
         retarget:
-            if ((unsigned)(pc - dcur_lo) >= (unsigned)(dcur_hi - dcur_lo)) {
+            if ((unsigned)(pc - chunk_lo) >= (unsigned)chunk_len) {
                 if ((unsigned)pc >= (unsigned)nir) {
                     puts("rvm: pc out of range\n");
                     return 1;
@@ -996,8 +1007,12 @@ int main(int argc, char **argv)
                     puts("rvm: image read failed\n");
                     return 1;
                 }
+                chunk = cur_d;
+                chunk_lo = dcur_lo;
+                chunk_len = dcur_hi - dcur_lo;
+                chunk_bytes = (uintptr_t)chunk_len * sizeof(RIR);
             }
-            ip = cur_d + (pc - dcur_lo);
+            ip = chunk + (pc - chunk_lo);
         }
 done:
         ;

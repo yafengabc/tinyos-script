@@ -53,6 +53,8 @@ existing 8 KiB stack frame (2 x 256 x 8 B on the board, 8 slots on the host).
 Each decoded window carries one extra slot with a refill sentinel, so sequential
 execution does not test a bounds check on every instruction; relative branches
 advance the instruction pointer directly when the target stays in the window.
+The hot loop keeps only `ip`; `pc` is reconstructed only when a branch leaves
+the active chunk, on call/return, or at a refill sentinel.
 RIR fields are 32-bit so the dispatcher does not sign-extend 16-bit operands per
 step.  TinyOS builds `rvm` at `-O2` (`user/rvm/opt`) for on-board speed.
 An image that exceeds a limit stops with the named diagnostic and points at
