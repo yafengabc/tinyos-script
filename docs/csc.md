@@ -80,6 +80,17 @@ and blocks/loops use `body`; `val` is only on literal/format/case nodes while
 layout, the board AST pool doubles from 256 to 512 nodes with about 6 KiB more
 BSS.
 
+The other board tables were compacted too (32-bit sizes): `Sig` 20 → 16 B
+(`name_off`/`entry_pc` are u16, and the function-entry range is checked before
+narrowing), `Sym` 96 → 48 B (u16 fields plus packed flags), `StructType`
+360 → 306 B (field offsets/sizes are already bounded by 64 words),
+`RIR` 20 → 16 B (op is u8, c/d are i16), `LoopCtx` 268 → 140 B,
+`SwitchCtx` 132 → 68 B, `BreakRef` 8 → 4 B, plus narrower register-allocator
+arrays.  Together those save about 10 KiB of BSS and ~1.3 KiB of optimizer
+stack, so the 512-node AST pool plus compact tables use about 3.8 KiB less
+BSS than the old 256-node layout did.  A compressed `Sym` also means
+`SYM_MAX` could double to 128 later in the same 6 KiB the old 64 symbols used.
+
 Identifiers are hashes; the symbol, function, struct and constant tables keep
 the real names, so a collision (equal hash, different spelling) is detected at
 insertion and reported instead of silently merging.  Declarations and dotted
