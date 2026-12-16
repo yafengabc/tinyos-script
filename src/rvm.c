@@ -286,11 +286,11 @@ static void print_fix_n(int v, int decimals)
 }
 
 typedef struct {
-    int r[NREG];
-    int spill[NSPILL];
-} Frame;
+    int r[NFRAME][NREG];
+    int spill[NFRAME][NSPILL];
+} FrameStore;
 
-static Frame frames[NFRAME];
+static FrameStore frames;
 static uint32_t frame_ret[NFRAME];
 static int argbuf[16];
 static int entry_pc;
@@ -735,7 +735,7 @@ int main(int argc, char **argv)
 
     t0 = uptime();
     for (rep = 0; rep < reps; rep++) {
-        memset(frames, 0, sizeof frames);
+        memset(&frames, 0, sizeof frames);
         memset(g, 0, sizeof g);
         arena_size = arena_img;
         if (rep > 0 && arena_img > 0) {
@@ -754,10 +754,10 @@ int main(int argc, char **argv)
             }
         }
         nframe = 0;
-        frames[0].r[0] = prog_argc;   /* main(argc, ...) */
+        frames.r[0][0] = prog_argc;   /* main(argc, ...) */
         RIR *ip, *chunk;
         int chunk_lo, chunk_len;
-        int *r = frames[0].r;
+        int *r = frames.r[0];
         pc = entry_pc;
         if ((unsigned)pc >= (unsigned)nir) {
             puts("rvm: pc out of range\n");
@@ -849,8 +849,8 @@ int main(int argc, char **argv)
                     unsigned off = code & 0xfffu;
                     int dst = (int)(code >> 28);
                     nframe--;
-                    r = frames[nframe].r;
-                    frames[nframe].r[dst] = ret;
+                    r = frames.r[nframe];
+                    frames.r[nframe][dst] = ret;
                     /* Same-chunk returns resume directly from the packed
                      * chunk-offset address; cross-chunk returns reconstruct
                      * pc and go through retarget. */
@@ -902,26 +902,26 @@ int main(int argc, char **argv)
                 if (q.a < 0 || q.a >= nfunc) { puts("rvm: bad call\n"); return 1; }
                 if (nframe + 1 >= NFRAME) { puts("rvm: call depth\n"); return 1; }
                 nframe++;
-                r = frames[nframe].r;
+                r = frames.r[nframe];
                 frame_ret[nframe] = (uint32_t)(((unsigned)chunk_lo << 12) |
                     (unsigned)((uintptr_t)ip - (uintptr_t)chunk) |
                     (((unsigned)q.b & 0xf) << 28));
                 if (nargs == 1) {
-                    frames[nframe].r[0] = argbuf[0];
+                    frames.r[nframe][0] = argbuf[0];
                 } else {
                     for (int k = 0; k < nargs && k < 16; k++)
-                        frames[nframe].r[k] = argbuf[k];
+                        frames.r[nframe][k] = argbuf[k];
                 }
                 pc = func_pc[q.a];
                 goto retarget;
             }
             case R_LOADL:
                 if ((unsigned)q.a >= NSPILL) { puts("spill load out of range\n"); return 1; }
-                r[q.d] = frames[nframe].spill[q.a];
+                r[q.d] = frames.spill[nframe][q.a];
                 break;
             case R_STOREL:
                 if ((unsigned)q.b >= NSPILL) { puts("spill store out of range\n"); return 1; }
-                frames[nframe].spill[q.b] = r[q.a];
+                frames.spill[nframe][q.b] = r[q.a];
                 break;
             case R_LOADD: r[q.d] = g[r[q.a] + q.b]; break;
             case R_STORED: g[r[q.a] + q.b] = r[q.c]; break;

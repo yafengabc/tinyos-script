@@ -84,6 +84,4 @@ the native `csc -> rcc` path.
 `rvm` is the golden model for `csc` and the native backends: for every
 interpreter-compatible program the RV32/Thumb image must print the same lines
 (minus the summary).  `tools/test.py` checks `rvm` first and then builds and
-validates the native images.  `tests/benchfib.c` remains the manual recursion
-call-speed benchmark; `tests/benchfibmemo.c` is a separate memoized
-algorithmic comparison and is not part of the golden runner.
+validates the native images.
