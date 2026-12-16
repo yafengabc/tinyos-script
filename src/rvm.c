@@ -63,7 +63,7 @@ static IR8 *cur8;
 /* Two decoded windows of 128 instructions (2 x 128 x 16B = 4 KiB): 128
  * covers one generated function (~98 IR in hugeir), so call/return sequences
  * reuse a chunk instead of forcing re-decodes.  The hot loop checks
- * [dcur_lo, dcur_hi) like RIR2's page check; map_chunk() is only entered when
+ * [dcur_lo, dcur_hi) like a paged image's page check; map_chunk() is only entered when
  * execution leaves the active chunk. */
 #ifndef DCHUNK
 #define DCHUNK 128
@@ -426,7 +426,7 @@ static int map_page(int pc)
 }
 
 /* rvm deliberately keeps a small window of globals, strings and frames so it
- * fits on a board.  An image that overflows the window is still valid RIR2
+ * fits on a board.  An image that overflows the window is still valid RIR8
  * (csc -> rcc can build it), so name the limit instead of reporting a generic
  * load failure. */
 static void limit_error(const char *what, int got, int max)

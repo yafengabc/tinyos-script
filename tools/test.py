@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build csc + rvm on the host and run the golden tests."""
+"""Build csc + rvm + rcc on the host and run the golden tests."""
 
 import os
 import subprocess
@@ -37,14 +37,6 @@ def main() -> int:
     print("building rcc (C native backend) ...")
     rcc = BUILD / ("rcc" + EXE)
     compile_one(ROOT / "src" / "rcc" / "rcc.c", rcc, ["-DRCC_ARCH_RV32"])
-    print("building py (legacy) ...")
-    py = BUILD / ("py" + EXE)
-    py_srcs = sorted(str(p) for p in (ROOT / "src" / "py").glob("*.c"))
-    subprocess.check_call([
-        CC, "-std=gnu11", "-O2", "-I", str(ROOT / "include"),
-        "-I", str(ROOT / "src" / "py"),
-        *py_srcs, str(ROOT / "tools" / "host_shim.c"), "-o", str(py),
-    ])
 
     cases = [
         ("bloop3", ["1783293664"]),

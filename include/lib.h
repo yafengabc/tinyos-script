@@ -20,10 +20,8 @@
 
 #define TOS_STACK(bytes)
 #define TOS_HEAP(bytes)
-#define sbrk(n) host_sbrk(n)
-void *host_sbrk(intptr_t bytes);
 
-/* Minimal TinyOS stat(): py only checks regular file and size.
+/* Minimal TinyOS stat type for the host isdir() syscall.
  *
  * The type is `tos_stat_t`, not `struct stat`: glibc's <fcntl.h> already owns
  * that tag.  The target build gets the same typedef from TinyOS user/lib.h

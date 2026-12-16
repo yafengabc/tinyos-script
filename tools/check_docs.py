@@ -10,9 +10,9 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCAL = ("src/", "include/", "tools/", "tests/", "docs/", "spec/", "port/")
+LOCAL = ("src/", "include/", "tools/", "tests/", "docs/", "port/")
 # Backticked relative paths ending in a file-ish extension.
-REF = re.compile(r"`((?:src|include|tools|tests|docs|spec|port)/[^`\s]+?\.(?:c|h|inc|md|py|conf|txt|json|S))`")
+REF = re.compile(r"`((?:src|include|tools|tests|docs|port)/[^`\s]+?\.(?:c|h|inc|md|py|conf|txt|json|S))`")
 STALE = (
     ("goc32/cmd/rcc", "use src/rcc/rcc.c"),
     ("spill not implemented", "spill slots exist"),
@@ -26,7 +26,6 @@ def main():
     failed = 0
     docs = [ROOT / "README.md"]
     docs += sorted((ROOT / "docs").glob("*.md"))
-    docs += sorted((ROOT / "spec").glob("*.md"))
     docs += sorted((ROOT / "port").rglob("*.md"))
     for path in docs:
         text = path.read_text(encoding="utf-8", errors="replace")

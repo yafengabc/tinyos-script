@@ -1,14 +1,14 @@
 # csc — C frontend
 
-`csc` compiles the TinyOS scripting subset of C into a RIR2 image:
+`csc` compiles the TinyOS scripting subset of C into an RIR8 image:
 
 ```text
-csc input.c output.rir
+csc input.c output.rir8
 ```
 
 The output is a register IR, not machine code.  `rvm` interprets it and `rcc`
-turns it into a native ELF.  The file format and opcode list live in
-[`../spec/rir2.md`](../spec/rir2.md); this page is about the compiler itself.
+turns it into a native ELF.  The format and opcode list are documented in
+[`rir8.md`](rir8.md); this page is about the compiler itself.
 
 ## Compilation model
 
@@ -126,11 +126,8 @@ returns -1 because it has no child processes; QEMU/boards exercise it.
 
 ## Output and diagnostics
 
-The output starts with the `RIR2` magic; no filename suffix is required.
+The output starts with the `RIR8` magic; no filename suffix is required.
 Parse and codegen errors name the source line, e.g. `csc: AST full at line 30`.
-
-`csc` must not be confused with `csa`, the older C→AMX compiler that is still
-in TinyOS as a comparison baseline.
 
 ## Testing
 
