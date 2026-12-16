@@ -18,8 +18,8 @@ TOS_STACK(16 * 1024);
 #if defined(__riscv) || defined(__arm__)
 #define RIR_MAX   (1 << 20)
 #define TEXT_MAX  (128 * 1024)
-#define LABEL_MAX 8192
-#define PC_MAX    4096
+#define LABEL_MAX 16384
+#define PC_MAX    8192
 #define FUNC_MAX  1024
 #else
 #define RIR_MAX   (1 << 20)

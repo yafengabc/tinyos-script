@@ -58,8 +58,8 @@ python tools/test.py              # 48 golden cases through RIR8 + rvm/rcc
    the absolute PCs the backends use, and reads the compact u16 function
    table.  Its input-side ceilings are intentionally larger than `rvm`'s
    (4096 B strings, 2048 B arena, 1024 functions, uncapped globals and
-   dynamically sized spill frames; host 65,536 IR / 1 MiB text, board 4096 IR
-   / 128 KiB text / 88 KiB compiler window).  `tools/test.py` runs all 48
+   dynamically sized spill frames; host 65,536 IR / 1 MiB text, board 8,192 IR
+   / 128 KiB text / 128 KiB compiler window).  `tools/test.py` runs all 48
    cases through `rcc` and validates the native `.tos` envelopes again.
 8. **Command-line arguments**: `rvm` options must precede the image; all
    arguments after the image belong to the IR program (`argv[0]` is the image

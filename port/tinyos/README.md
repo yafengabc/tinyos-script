@@ -62,12 +62,12 @@ Pinned TinyOS state: code `451fa4d`, acceptance `451fa4d`.
 |---|---:|---:|
 | `csc` | ~31.2 KiB | 92 KiB |
 | `rvm` | ~7.5 KiB | 28 KiB |
-| `rcc` | ~18.4 KiB | 120 KiB |
+| `rcc` | ~18.4 KiB | 128 KiB |
 
 `rvm` limits: 1024 global words, 2 KiB strings, 1 KiB arena, 32 spill slots,
 44 frames; instructions are paged from the image (header cap 65,536).  `rcc`
 reads RIR8 and keeps larger input-side limits than the portable VM (4 KiB
-strings, 2 KiB arena, 1024 functions, host 65,536 IR / board 4096 IR);
+strings, 2 KiB arena, 1024 functions, host 65,536 IR / board 8192 IR);
 larger programs use `csc -> rcc`.
 
 ## Legacy `py`

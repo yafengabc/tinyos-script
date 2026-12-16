@@ -113,13 +113,13 @@ register allocator's spill slots, starting after the nine RIR slots.
 | Limit | Host | Board (`__riscv` / `__arm__`) |
 |---|---:|---:|
 | RIR8 image (`RIR_MAX`) | 1 MiB | 1 MiB |
-| IR instructions (`PC_MAX`) | 65,536 | 4,096 |
-| Labels (`LABEL_MAX`) | 131,072 | 8,192 |
+| IR instructions (`PC_MAX`) | 65,536 | 8,192 |
+| Labels (`LABEL_MAX`) | 131,072 | 16,384 |
 | Text (`TEXT_MAX`) | 1 MiB | 128 KiB |
 | Functions (`FUNC_MAX`) | 1,024 | 1,024 |
 | String pool (`RCC_STR_MAX`) | 4,096 B | 4,096 B |
 | Arena (`RCC_ARENA_MAX`) | 2,048 B | 2,048 B |
-| Window (ESP32-C3 / rv32) | — | 120 KiB |
+| Window (ESP32-C3 / rv32) | — | 128 KiB |
 
 `rcc` compiles native code, so its output is not capped by `rvm`'s fixed
 global/string/arena/frame windows: input-side string/arena/function buffers
@@ -137,13 +137,14 @@ from PC-relative to absolute during decode.  If the image uses the `argc`/
 the arena for an argv offset table and argument strings.  Every backend (RV32,
 Thumb-2 and Thumb-1) fills that table at startup from the TinyOS initial stack,
 so the IR program sees ordinary arena string offsets.  The board label/PC
-tables are kept narrow: pass-2 `label_seen`/`label_used` are bitsets (1 KiB
-each instead of 8 KiB), `pc_label` and label references are signed 16-bit
-indices, and function PC/order/argc tables are 16-bit; `label_off` stays 32-bit
-because board text can reach 128 KiB.  On the board `rcc.o` is now about
-`.text 24.4 KiB`, `.data 12`, `.bss 67,800 B` (down from 102,612 B; the
-roughly 87 KiB span rounds to an 88 KiB window) with `PC_MAX=4096`/
-`LABEL_MAX=8192`, unchanged.
+tables are kept narrow: pass-2 `label_seen`/`label_used` are bitsets (2 KiB
+each instead of 16 KiB bytes), `pc_label` and label references are signed
+16-bit indices, and function PC/order/argc tables are 16-bit; `label_off` stays
+32-bit because board text can reach 128 KiB.  On the board `rcc.o` is now about
+`.text 24.4 KiB`, `.data 12`, `.bss 110,808 B` (up from 67,800 B for the
+8192-IR/16384-label tables, still well below the old 102,612 B at 4096/8192;
+the roughly 127 KiB span rounds to a 128 KiB window) with `PC_MAX=8192`/
+`LABEL_MAX=16384`.
 
 Capacity note: labels cost about 1.45 per IR instruction because `%` and
 `/` need sign fixups.  A program over a limit stops with a named diagnostic
