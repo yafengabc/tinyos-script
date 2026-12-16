@@ -29,20 +29,24 @@ enum {
     NAT_YIELD, NAT_READY
 };
 
-typedef struct { int op, a, b, c, d; } RIR;
+/* Decoded instruction: a/b stay 32-bit (CONST values, large immediates and
+ * global offsets); c/d only hold 16-bit operands and branch displacements.
+ * The 16-byte size keeps the two decoded chunks at 4 KiB.  Array lengths in
+ * LOADA/STOREA/STOREA_I are unsigned 16-bit, so those sites cast via uint16_t. */
+typedef struct { int a, b; int16_t c, d; uint8_t op; } RIR;
 typedef struct { uint32_t w0, w1; } IR8;
 #include "rir8.h"
 
 #define NREG    16
-#define NFRAME  48
+#define NFRAME  44
 #define NSPILL  32
 #define GMAX    1024
 #define SMAX    2048
 
 /* The instruction array is paged in from the file, so a program is limited by
- * the image, not by how many instructions fit in RAM.  A page is PAGE_IR fixed
- * 20-byte records: a fault is one read of at most 5120 bytes and no record can
- * straddle two pages.  Pages are immutable, so they survive across reps. */
+ * the image, not by how many instructions fit in RAM.  The packed page cache
+ * lives on the already-declared 8 KiB stack instead of the data window: its
+ * size is PAGE_IR packed 8-byte records per slot. */
 #define PAGE_IR 256
 #if defined(__riscv) || defined(__arm__)
 #define NSLOT   2
@@ -51,16 +55,13 @@ typedef struct { uint32_t w0, w1; } IR8;
 #endif
 #define IRMAX   (1 << 16)      /* header sanity cap, not a RAM budget */
 
-static int16_t page_tag[NSLOT];
 static uint32_t page_misses, chunk_misses;
-/* This branch's VM is a native RIR8 interpreter: page slots hold packed
- * 8-byte records directly and fetch decodes one instruction at a time. */
-static IR8 page[NSLOT][PAGE_IR];
+static int16_t page_tag[NSLOT];
+static IR8 *page_mem;
 static IR8 *cur8;
-/* Two decoded windows of 128 instructions (5 KiB): the packed page cache
- * stays 8-byte records, while each chunk is decoded on demand.  128 covers one
- * generated function (~98 IR in hugeir), so call/return sequences reuse a
- * chunk instead of re-decoding every 32 instructions.  The hot loop checks
+/* Two decoded windows of 128 instructions (2 x 128 x 16B = 4 KiB): 128
+ * covers one generated function (~98 IR in hugeir), so call/return sequences
+ * reuse a chunk instead of forcing re-decodes.  The hot loop checks
  * [dcur_lo, dcur_hi) like RIR2's page check; map_chunk() is only entered when
  * execution leaves the active chunk. */
 #ifndef DCHUNK
@@ -73,18 +74,13 @@ static RIR *cur_d;
 static int dcur_lo, dcur_hi;
 static int rir_fd = -1;
 static int nir;
-
-/* The page mapped into `cur`, as a pc range [cur_lo, cur_hi).  The dispatch
- * loop tests that range first: a sequential instruction is two subtractions
- * and one compare, and only a jump that leaves the page maps a new one. */
-static int cur_lo;
-static int cur_hi;
+static long arena_off;
+static int cur_lo, cur_hi;
 static int g[GMAX];
 static char strpool[SMAX];
 
 #define AMAX 1024
 static uint8_t arena[AMAX];
-static uint8_t arena_init[AMAX];
 static int arena_size;
 
 /* Bounded string helpers: q<0 is a null string, and reads stop at the arena
@@ -261,11 +257,11 @@ static void print_fix_n(int v, int decimals)
 typedef struct {
     int r[NREG];
     int spill[NSPILL];
-    int ret_pc;
-    int dst;
 } Frame;
 
 static Frame frames[NFRAME];
+static uint32_t frame_ret[NFRAME];
+static uint8_t frame_dst[NFRAME];
 static int argbuf[16];
 static int entry_pc;
 #define FUNCMAX 512
@@ -393,11 +389,13 @@ static int map_page(int pc)
         page_misses++;
         if (lseek(rir_fd, 32L + (long)base * 8L, 0) < 0)
             return 0;
-        if (read(rir_fd, page[slot], n * 8) != n * 8)
+        cur8 = page_mem + slot * PAGE_IR;
+        if (read(rir_fd, cur8, n * 8) != n * 8)
             return 0;
-        page_tag[slot] = pg;
+        page_tag[slot] = (int16_t)pg;
+    } else {
+        cur8 = page_mem + slot * PAGE_IR;
     }
-    cur8 = page[slot];
     cur_lo = base;
     cur_hi = base + n;
     return 1;
@@ -463,6 +461,7 @@ static int load_rir(const char *path)
     fsize = lseek(rir_fd, 0, 2);
     if (fsize < 32L + (long)m * 8 + (long)nfunc * 2 + ss + as)
         goto bad;
+    arena_off = 32L + (long)m * 8 + (long)nfunc * 2 + ss;
     if (lseek(rir_fd, 32L + (long)m * 8, 0) < 0)
         goto bad;
     for (i = 0; i < nfunc; i++) {
@@ -490,7 +489,7 @@ static int load_rir(const char *path)
     if (as > 0) {
         int agot = 0;
         while (agot < as) {
-            int n = read(rir_fd, arena_init + agot, as - agot);
+            int n = read(rir_fd, arena + agot, as - agot);
             if (n <= 0)
                 break;
             agot += n;
@@ -499,8 +498,6 @@ static int load_rir(const char *path)
             goto bad;
     }
     nir = m;
-    for (i = 0; i < NSLOT; i++)
-        page_tag[i] = -1;
     for (i = 0; i < 2; i++)
         dbase[i] = -1;
     dnext = 0;
@@ -517,9 +514,10 @@ bad:
 
 int main(int argc, char **argv)
 {
-    int m, pc, ret = 0, nframe = 0, rep, reps = 1, verbose;
+    int m, pc, ret = 0, nframe = 0, rep, reps = 1, verbose, i;
     int t0, t1;
     int *regs, *spillp;
+    IR8 pagebuf[NSLOT][PAGE_IR];
 
     if (argc < 2) { puts("usage: rvm file [reps]\n"); return 2; }
     if (argc > 2) {
@@ -533,14 +531,30 @@ int main(int argc, char **argv)
             puts("rvm: bad or missing image\n");
         return 1;
     }
+    page_mem = &pagebuf[0][0];
+    for (i = 0; i < NSLOT; i++)
+        page_tag[i] = -1;
+    cur_lo = cur_hi = 0;
 
     t0 = uptime();
     for (rep = 0; rep < reps; rep++) {
         memset(frames, 0, sizeof frames);
         memset(g, 0, sizeof g);
-        memset(arena, 0, sizeof arena);
-        if (arena_size > 0)
-            memcpy(arena, arena_init, (size_t)arena_size);
+        if (rep > 0 && arena_size > 0) {
+            int agot = 0;
+            if (lseek(rir_fd, arena_off, 0) < 0) {
+                puts("rvm: image read failed\n");
+                return 1;
+            }
+            while (agot < arena_size) {
+                int n = read(rir_fd, arena + agot, arena_size - agot);
+                if (n <= 0) {
+                    puts("rvm: image read failed\n");
+                    return 1;
+                }
+                agot += n;
+            }
+        }
         nframe = 0;
         regs = frames[0].r;
         spillp = frames[0].spill;
@@ -626,8 +640,8 @@ int main(int argc, char **argv)
                 ret = r[q.a];
                 if (nframe == 0) goto done;
                 {
-                    int rp = frames[nframe].ret_pc;
-                    int dst = frames[nframe].dst;
+                    int rp = (int)frame_ret[nframe];
+                    int dst = frame_dst[nframe];
                     nframe--;
                     regs = frames[nframe].r;
                     spillp = frames[nframe].spill;
@@ -640,13 +654,13 @@ int main(int argc, char **argv)
             case R_STOREG: g[q.a] = r[q.b]; break;
             case R_LOADA: {
                 int ix = r[q.b];
-                if (ix < 0 || ix >= q.c) { puts("bounds\n"); return 1; }
+                if (ix < 0 || ix >= (int)(uint16_t)q.c) { puts("bounds\n"); return 1; }
                 r[q.d] = g[q.a + ix];
                 break;
             }
             case R_STOREA: {
                 int ix = r[q.b];
-                if (ix < 0 || ix >= q.d) { puts("bounds\n"); return 1; }
+                if (ix < 0 || ix >= (int)(uint16_t)q.d) { puts("bounds\n"); return 1; }
                 g[q.a + ix] = r[q.c];
                 break;
             }
@@ -661,8 +675,8 @@ int main(int argc, char **argv)
                 nframe++;
                 regs = frames[nframe].r;
                 spillp = frames[nframe].spill;
-                frames[nframe].ret_pc = pc;
-                frames[nframe].dst = q.b;
+                frame_ret[nframe] = (uint32_t)pc;
+                frame_dst[nframe] = (uint8_t)q.b;
                 for (int k = 0; k < q.c && k < 16; k++)
                     frames[nframe].r[k] = argbuf[k];
                 pc = func_pc[q.a];
@@ -706,7 +720,7 @@ int main(int argc, char **argv)
             case R_JNE_I: if (r[q.a] != q.b) pc += q.c; break;
             case R_STOREA_I: {
                 int ix = r[q.b];
-                if (ix < 0 || ix >= q.d) { puts("bounds\n"); return 1; }
+                if (ix < 0 || ix >= (int)(uint16_t)q.d) { puts("bounds\n"); return 1; }
                 g[q.a + ix] = q.c;
                 break;
             }

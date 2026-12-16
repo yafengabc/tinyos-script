@@ -23,16 +23,21 @@ python tools/test.py             # 46 golden cases through RIR8 + rvm
    the rare wide forms (32-bit immediates, 16-bit array lengths, `BOUNDS`) use
    two-word bit extraction (`rir8_get_bits`) rather than 64-bit shifts, so
    RV32 does not pay long-long helpers in the decoder.
-3. **Decoded chunk cache**: the page cache still stores packed 8-byte
-   records (`2 x 256 x 8B = 4 KiB` on the board); two 128-instruction decoded
-   `RIR` slots (`2 x 128 x 20B = 5 KiB`) are filled on demand.  128 covers a
+3. **Decoded chunk cache + stack page cache**: two 128-instruction decoded
+   `RIR` slots (`2 x 128 x 16B = 4 KiB`) are filled on demand; 128 covers a
    whole generated function, so call/return sweeps reuse chunks instead of
-   re-decoding every 32 instructions.  The dispatch loop keeps the active
-   chunk pointer/range and checks `[dcur_lo, dcur_hi)` like RIR2's page
-   check; a chunk miss is resolved through the two-slot lookup in
-   `map_chunk()`.  This cut board `bigir`/`hugeir` chunk misses from ~73/~121
-   per pass to ~26/~35, and the loop bench (`bloop3`/`fib24`) from ~20-30%
-   behind RIR2 to parity.
+   re-decoding every 32 instructions.  The packed 8-byte page cache stays
+   `2 x 256 x 8B = 4 KiB` on the board, but lives in `main`'s existing 8 KiB
+   stack frame (`rvm.su` reports a 4,224-byte main frame) instead of window
+   BSS.  `RIR` packs c/d as 16-bit fields (with explicit uint16_t casts for
+   LOADA/STOREA lengths), cutting the decoded cache by 1 KiB; the initial
+   arena copy is re-read from the image on `reps > 1` instead of kept in RAM.
+   The dispatch loop keeps the active chunk pointer/range and checks
+   `[dcur_lo, dcur_hi)` like RIR2's page check; a chunk miss is resolved
+   through the two-slot lookup in `map_chunk()`.  Together this moved the C3
+   window from 36 KiB back down to **28 KiB** while keeping the decoded-chunk
+   hit rate (`bigir`/`hugeir` ~27/~35 chunk misses per pass, vs ~73/~121 with
+   32-instruction chunks).
 4. **32-byte aligned header**: header is padded to 32 bytes so the 8-byte
    record stream and page reads (`32 + base*8`) are 8/32-byte aligned for
    flash/DMA-friendly I/O.
@@ -40,12 +45,12 @@ python tools/test.py             # 46 golden cases through RIR8 + rvm
    validated against `nir`), halving the image table and rvm's `func_pc[]`;
    `page_tag[]` is `int16_t`.
 6. **Relaxed capacity limits**: the interpreter now keeps 1024 global words,
-   2048 string-pool bytes, 1024 arena bytes (plus the initial copy), 512
-   functions, 32 spill slots and 48 call frames (up from 512 / 1024 / 512 /
-   256 / 16 / 32).  `csc` raises its shared global/string/arena ceilings to
-   match and its board `VREG_MAX` to 96 so a 30-local function can still be
-   compiled on the C3.  The 65,536-instruction program cap is unchanged: RIR8
-   stores function entry PCs as u16, and code is paged from the image anyway.
+   2048 string-pool bytes, 1024 arena bytes, 512 functions, 32 spill slots
+   and 44 call frames (up from 512 / 1024 / 512 / 256 / 16 / 32).  `csc`
+   raises its shared global/string/arena ceilings to match and its board
+   `VREG_MAX` to 96 so a 30-local function can still be compiled on the C3.
+   The 65,536-instruction program cap is unchanged: RIR8 stores function
+   entry PCs as u16, and code is paged from the image anyway.
 
 ## Encoding
 
@@ -104,20 +109,26 @@ faults read 8B records instead of 20B:
 | `bloop3` x20 | 155 ms | 145 ms |
 | `hugeir` x5 | ~0 ms | ~0 ms |
 
-Host object size of the pure RIR8 `rvm`: `.text 8,744`, `.data 16`,
-`.bss 40,864` (the BSS includes the 5 KiB decoded windows, the 8×256×8B host
-page cache and the raised global/frame tables).
+Host object size of the pure RIR8 `rvm`: `.text 8,808`, `.data 16`,
+`.bss 21,536` (the BSS includes the 4 KiB decoded windows and the raised
+global/frame tables; the host page cache is on the stack).
 
 Board target size (`size` on TinyOS `build/user/rvm/rvm.o` for
 `esp32c3-rir.conf`, `-Oz`; RIR2 row from the earlier board estimate):
 
 | | main RIR2 `rvm` | RIR8 `rvm` |
 |---|---:|---:|
-| `.text` | — | 6,468 B |
+| `.text` | — | 6,664 B |
 | `.data` | — | 4 B |
-| board `.bss` | ~19.8 KB | **28,160 B (~27.5 KiB)** |
+| board `.bss` | ~19.8 KB | **21,092 B (~20.6 KiB)** |
 | stack | 8 KiB | 8 KiB |
-| BSS + stack / instance | ~28 KB | **~35.5 KiB** |
+| BSS + stack / instance | ~28 KB | **~28.6 KiB** |
+| task data window | ~28 KiB | **28 KiB** |
+
+The C3 ELF image span is 28,212 bytes, rounded by the 4 KiB grain to a
+**28 KiB** task window; the stack is a separate 8 KiB region.  `rvm.su` puts
+the `main` frame at 4,224 bytes (the stack page cache is the bulk of it), well
+inside the declared 8 KiB stack.
 
 `python tools/test.py` passes all 46 deterministic cases with matching output
 (including `bigarray` with 600 globals, `spillover` with 30 locals, and
@@ -129,14 +140,14 @@ Measured on the board at COM12 with host-compiled images sent by `tosput`.
 Each row is `rvm <image> <reps>` (160 MHz, 1 ms `uptime()` resolution);
 times are the board's `exec_ms`, with per-rep in parentheses.
 
-After the active-chunk range dispatch and `DCHUNK=128` changes:
+After the memory-diet build (16-byte `RIR`, stack page cache, 28 KiB window):
 
 | case | main RIR2 `rvm` | RIR8 `rvm` | speed ratio |
 |---|---:|---:|---:|
-| `bloop3` x1 / x5 | 1442 ms / 7203 ms (1441/rep) | 1469 ms / 7334 ms (1467/rep) | 0.98x |
-| `fib24` x1 / x5 | 368 ms / 1836 ms (367/rep) | 362 ms / 1808 ms (362/rep) | 1.01-1.02x |
-| `bigir` x1 / x20 | 43 ms / 825 ms (41.3/rep) | 9 ms / 182 ms (9.1/rep) | **4.5-4.8x** |
-| `hugeir` x1 / x20 | 68 ms / 1327 ms (66.4/rep) | 14 ms / 334 ms (16.7/rep) | **4.0-4.9x** |
+| `bloop3` x1 / x5 | 1442 ms / 7203 ms (1441/rep) | 1546 ms / 7727 ms (1545/rep) | 0.93x |
+| `fib24` x1 / x5 | 368 ms / 1836 ms (367/rep) | 392 ms / 1956 ms (391/rep) | 0.94x |
+| `bigir` x1 / x20 | 43 ms / 825 ms (41.3/rep) | 10 ms / 186 ms (9.3/rep) | **4.3-4.4x** |
+| `hugeir` x1 / x20 | 68 ms / 1327 ms (66.4/rep) | 15 ms / 339 ms (17.0/rep) | **4.0-4.5x** |
 
 RIR8 miss counters on the same runs (`page_miss` / `chunk_miss`):
 
@@ -150,12 +161,14 @@ RIR8 miss counters on the same runs (`page_miss` / `chunk_miss`):
 On the board's 2-slot page cache, `bigir`/`hugeir` refill pages on every
 call/return sweep; the earlier 32-instruction chunk build re-decoded ~72/~121
 chunks per repeated pass and was 20-30% slower than RIR2 on the loop cases.
-The 128-instruction window brings the loop cases to parity and, despite the
-remaining 2-slot page misses, makes the large multi-page cases 4-5x faster
-than mainline RIR2. A board build also caught a target-only issue: the
-encoder's wide width check used 64-bit shifts, which pulled in
-`__ashldi3`/`__lshrdi3` on RV32; `rir8_fits` is now pure 32-bit arithmetic so
-TinyOS links it with no libgcc helpers.
+The 128-instruction window keeps the large multi-page cases about 4x faster
+than mainline RIR2.  The 16-byte `RIR` layout costs roughly 5-7% on the tight
+loop cases compared with the old 20-byte `RIR` build, but saves 1 KiB of
+decoded cache and lets the window drop from 36 KiB to 28 KiB; big-program
+timings are back within ~1-2% of the pre-diet build.  A board build also
+caught a target-only issue: the encoder's wide width check used 64-bit
+shifts, which pulled in `__ashldi3`/`__lshrdi3` on RV32; `rir8_fits` is now
+pure 32-bit arithmetic so TinyOS links it with no libgcc helpers.
 
 ## Limits
 
@@ -167,14 +180,14 @@ TinyOS links it with no libgcc helpers.
 | Mutable arena | 512 B | **1024 B** |
 | Functions | 256 | **512** |
 | Spill slots per frame | 16 | **32** |
-| Call frames (main + nested calls) | 32 | **48** |
+| Call frames (main + nested calls) | 32 | **44** |
 
-The board C3 `rvm.o` grew from `18,304` to `28,160` bytes of `.bss` for these
-tables; the loop and `hugeir` board timings measured after the change are
-unchanged (`bloop3` x5 7334 ms, `fib24` x5 1831 ms, `hugeir` x20 335 ms).
-On-board `csc` compiled and `rvm` ran the new `bigarray`/`spillover` cases.
-Exceeding a ceiling still reports the named limit (`rvm: global words 1100
-exceeds rvm limit 1024`) instead of truncating.
+After the memory diet the board C3 `rvm.o` has `21,092` bytes of `.bss` and
+a 28,212-byte span (rounding to the 28 KiB window), versus `28,160` bytes /
+36 KiB window before the diet.  `deep40` still passes
+with 41 nested call frames, and on-board `csc` compiled and `rvm` ran the new
+`bigarray`/`spillover` cases.  Exceeding a ceiling still reports the named
+limit (`rvm: global words 1100 exceeds rvm limit 1024`) instead of truncating.
 
 ## Diagnostics on the summary line
 
@@ -184,7 +197,7 @@ exceeds rvm limit 1024`) instead of truncating.
 result=66 ir=2948 reps=1 exec_ms=0 page_miss=13 chunk_miss=35
 ```
 
-- `page_miss` counts packed 8-byte page loads from the image file;
+- `page_miss` counts packed 8-byte page loads into the stack page cache;
 - `chunk_miss` counts 128-instruction decoded-window fills.
 
 Small single-chunk programs show `page_miss=1 chunk_miss=1` (`bloop3` 10 IR,
