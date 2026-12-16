@@ -8,7 +8,7 @@ TOS_STACK(16 * 1024);
 
 #define SRC_MAX 8192
 #define NODE_MAX 4096
-#define SYM_MAX 64
+#define SYM_MAX 128
 #define IR_MAX 1024
 #define VREG_MAX 256
 

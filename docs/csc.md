@@ -45,7 +45,7 @@ After a function body is parsed:
 | AST nodes per function | 4096 | 512 |
 | IR instructions per function | 1024 | 256 |
 | Functions per program | 1024 | 256 |
-| Symbols | 64 | 64 |
+| Symbols | 128 | 128 |
 | Struct types / fields | 16 / 8 | 8 / 8 |
 | String pool | 2048 B | 2048 B |
 | Byte arena | 1024 B | 1024 B |
@@ -88,8 +88,9 @@ narrowing), `Sym` 96 → 48 B (u16 fields plus packed flags), `StructType`
 `SwitchCtx` 132 → 68 B, `BreakRef` 8 → 4 B, plus narrower register-allocator
 arrays.  Together those save about 10 KiB of BSS and ~1.3 KiB of optimizer
 stack, so the 512-node AST pool plus compact tables use about 3.8 KiB less
-BSS than the old 256-node layout did.  A compressed `Sym` also means
-`SYM_MAX` could double to 128 later in the same 6 KiB the old 64 symbols used.
+BSS than the old 256-node layout did.  With the 48-byte `Sym`, 128 symbols
+use the same 6 KiB that 64 symbols used at 96 bytes; the larger table shares
+all global names plus the current function's parameters and locals.
 
 Identifiers are hashes; the symbol, function, struct and constant tables keep
 the real names, so a collision (equal hash, different spelling) is detected at
