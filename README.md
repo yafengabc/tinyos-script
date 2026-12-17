@@ -61,8 +61,8 @@ The C tests write extensionless images and let `rvm` detect them by the
   propagation, unreachable-tail and fallthrough-branch cleanup, dead pure
   definitions, NOP compaction with branch remap, while/for-loop integer-bound
   hoisting, affine loop-induction strength reduction, loop-invariant
-  constant/immediate hoisting, and 2x unrolling of branch-free canonical loops
-  with even constant bounds.
+  constant/immediate hoisting, and 2x unrolling of canonical loops with even
+  constant bounds and no exits (internal body branches are retargeted).
 - `tests/benchfib.c` / `tests/benchloop.c` are manual on-board speed
   benchmarks (uptime-based), not part of the golden runner.
 - `src/rcc/rcc.c` compiles RIR8 to a TinyOS-loadable native ELF and a stored-
@@ -83,7 +83,7 @@ The C tests write extensionless images and let `rvm` detect them by the
   a fixed data base, elides canonical array bounds checks, rotates/aligns hot
   loops, fuses call-argument/return/call-result/load-consumer sequences and
   uses reciprocal `umull` magic for loop constant division, hoisting the magic
-  into `r0` when the loop body is scratch-safe.
+  and divisor into `r0`/`r1` when the loop body is scratch-safe.
 - Strings: `char[]` byte arrays and `string` variables in a 1 KiB mutable
   arena, with `strlen`, `strcmp`, `strlcpy`, `strlcat`, `atoi`, `print` and
   `printf("%s")`.  String parameters and string returns are supported.
@@ -133,10 +133,10 @@ Cortex-M33 and Hazard3 images (`configs/rpi-pico2-rir.conf` and
 
 | kernel | M33 Thumb-2 `rvm` | M33 Thumb-2 `rcc` | Hazard3 `rvm` | Hazard3 RV32 `rcc` |
 |---|---:|---:|---:|---:|
-| `fib(24)` | 168 | **15** | 167 | **14-15** |
-| `loop` (300k) | 232 | **18** | 230 | **15-16** |
-| `array` (256x1000x2) | 380 | **20-21** | 395 | **18-19** |
-| `div` (200k `% 7`) | 148 | **15** | 169 | **10-11** |
+| `fib(24)` | 168 | **15-16** | 167 | **15** |
+| `loop` (300k) | 232 | **15** | 230 | **12-13** |
+| `array` (256x1000x2) | 380 | **19** | 395 | **19** |
+| `div` (200k `% 7`) | 148 | **14** | 169 | **11** |
 
 ## Roadmap
 

@@ -3634,10 +3634,17 @@ static void unroll_loops(void)
                 continue;
             for (j = h + 1; j < back - 1; j++) {
                 int op = ir[j].op;
-                if (op == R_JMP || op == R_JZ || op == R_RET ||
-                    op == R_HALT || branch_is_fused(op)) {
+                if (op == R_RET || op == R_HALT) {
                     bad = 1;
                     break;
+                }
+                if (op == R_JMP || op == R_JZ || branch_is_fused(op)) {
+                    int tf = branch_target_field(op);
+                    int t = rir_get(&ir[j], tf);
+                    if (t < h + 1 || t > back - 1) {
+                        bad = 1;
+                        break;
+                    }
                 }
                 if (op == R_INC && ir[j].a == idx && ir[j].d == idx) {
                     bad = 1;
@@ -3710,6 +3717,15 @@ static void unroll_loops(void)
                 }
                 if (!insert_ir_before(pos, ir[back - 1]))
                     die("RIR overflow in loop unroll");
+                for (j = 0; j < body_count; j++) {
+                    RIR *q = &ir[back + j];
+                    int tf = branch_target_field(q->op), t;
+                    if (tf < 0)
+                        continue;
+                    t = rir_get(q, tf);
+                    if (t >= h + 1 && t <= back - 1)
+                        rir_put(q, tf, t + (back - (h + 1)));
+                }
             }
             changed = 1;
             break;

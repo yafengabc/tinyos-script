@@ -881,7 +881,7 @@ static int t2_const_value(int fid, int pc, int reg, int *val_out)
 static void t2_udiv_magic(uint32_t d, uint32_t *magic, int *shift);
 static int t2_operand_nonnegative(int fid, int pc, int reg);
 static int t2_magic_ok, t2_magic_header = -1, t2_magic_back;
-static uint32_t t2_magic_value;
+static uint32_t t2_magic_value, t2_magic_div;
 
 static void emit_insn(int fid, int pc)
 {
@@ -985,13 +985,15 @@ static void emit_insn(int fid, int pc)
                     if (t2_magic_ok && magic == t2_magic_value &&
                         pc >= t2_magic_header && pc <= t2_magic_back) {
                         e_umull(2, 3, ra, 0);
+                        if (sh)
+                            e_lsr_imm(3, 3, sh);
                     } else {
                         t2_li(1, magic);
                         e_umull(2, 3, ra, 1);
+                        if (sh)
+                            e_lsr_imm(3, 3, sh);
+                        t2_li(1, dabs);
                     }
-                    if (sh)
-                        e_lsr_imm(3, 3, sh);
-                    t2_li(1, dabs);
                     e_mul(2, 3, 1);
                     e_sub_reg(rd, ra, 2);
                 } else {
@@ -1937,7 +1939,7 @@ static int t2_magic_loop_safe(int fid, int h, int exit)
             break;
         case R_JLT_I: case R_JGE_I: case R_JGT_I: case R_JLE_I:
         case R_JEQ_I: case R_JNE_I:
-            if (a >= VREG_IN_REG) return 0;
+            if (a >= VREG_IN_REG || b < 0 || b > 255) return 0;
             break;
         case R_MOV:
             if (a >= VREG_IN_REG || d >= VREG_IN_REG) return 0;
@@ -1956,9 +1958,17 @@ static int t2_magic_loop_safe(int fid, int h, int exit)
         case R_LT: case R_GT: case R_EQ: case R_NE: case R_LE: case R_GE:
             if (a >= VREG_IN_REG || b >= VREG_IN_REG) return 0;
             break;
-        case R_INC: case R_DEC: case R_ADDI: case R_SUBI: case R_MULI:
-        case R_SHLI: case R_SHRI:
+        case R_INC: case R_DEC: case R_SHLI: case R_SHRI:
             if (a >= VREG_IN_REG) return 0;
+            break;
+        case R_ADDI: case R_SUBI:
+            if (a >= VREG_IN_REG || b < -4095 || b > 4095) return 0;
+            break;
+        case R_MULI:
+            if (a >= VREG_IN_REG) return 0;
+            if (b != 0 && b != 1 &&
+                !(b > 0 && (((uint32_t)b) & (((uint32_t)b) - 1u)) == 0))
+                return 0;
             break;
         case R_LOADG:
             if (d >= VREG_IN_REG) return 0;
@@ -2093,25 +2103,42 @@ static void t2_magic_plan(int fid)
             if (bad || !iv || bv < 2)
                 continue;
         }
-        for (j = h; j < exit - 1; j++) {
-            int op = ir_op(j), cval;
-            uint32_t magic, dabs;
-            int sh;
-            if (op != R_MOD && op != R_DIV)
-                continue;
-            if (!t2_const_value(fid, j, ir_b(j), &cval) || cval == 0)
-                continue;
-            dabs = cval < 0 ? (0u - (uint32_t)cval) : (uint32_t)cval;
-            if ((dabs & (dabs - 1u)) == 0)
-                continue;
-            if (!t2_operand_nonnegative(fid, j, ir_a(j)))
-                continue;
-            t2_udiv_magic(dabs, &magic, &sh);
-            t2_magic_ok = 1;
-            t2_magic_value = magic;
-            t2_magic_header = h;
-            t2_magic_back = back;
-            return;
+        {
+            uint32_t want_dabs = 0, want_magic = 0;
+            int sh, found = 0, badsite = 0;
+            for (j = h; j < exit - 1 && !badsite; j++) {
+                int op = ir_op(j), cval;
+                uint32_t dabs, magic;
+                if (op != R_MOD && op != R_DIV)
+                    continue;
+                if (!t2_const_value(fid, j, ir_b(j), &cval) || cval == 0) {
+                    badsite = 1;
+                    break;
+                }
+                dabs = cval < 0 ? (0u - (uint32_t)cval) : (uint32_t)cval;
+                if ((dabs & (dabs - 1u)) == 0 ||
+                    !t2_operand_nonnegative(fid, j, ir_a(j))) {
+                    badsite = 1;
+                    break;
+                }
+                t2_udiv_magic(dabs, &magic, &sh);
+                if (!found) {
+                    found = 1;
+                    want_dabs = dabs;
+                    want_magic = magic;
+                } else if (dabs != want_dabs) {
+                    badsite = 1;
+                    break;
+                }
+            }
+            if (!badsite && found) {
+                t2_magic_ok = 1;
+                t2_magic_value = want_magic;
+                t2_magic_div = want_dabs;
+                t2_magic_header = h;
+                t2_magic_back = back;
+                return;
+            }
         }
     }
 }
@@ -2154,8 +2181,10 @@ static void emit_function(int fid)
     emit_prologue(fid, max_argc[fid], frame, save);
     for (pc = func_start[fid]; pc < func_end[fid]; pc++) {
         int l = pc_label_for(pc);
-        if (t2_magic_ok && pc == t2_magic_header)
+        if (t2_magic_ok && pc == t2_magic_header) {
             t2_li(0, t2_magic_value);
+            t2_li(1, t2_magic_div);
+        }
         if ((text_len & 2) &&
             (t2_is_loop_header(fid, pc) ||
              (t2_rot_active && pc == t2_rot_header + 1)))

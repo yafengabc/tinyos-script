@@ -46,9 +46,10 @@ After a function body is parsed:
 7. loop-invariant constants and immediate operands are hoisted to the loop
    preheader (`hoist_loop_consts`) and converted to register forms where that
    removes per-iteration immediate materialisation;
-8. branch-free canonical loops with a positive even constant bound are
+8. canonical loops with no exits and a positive even constant bound are
    unrolled 2x (`unroll_loops`), duplicating the body around the induction
-   increment while sharing the hoisted preheader constants;
+   increment (internal body branches are allowed and retargeted within the
+   copy) while sharing the hoisted preheader constants;
 9. NOP compaction with branch remap (`compact`);
 10. register allocation (`regalloc_one`) with spill slots through
     `LOADL`/`STOREL`.
