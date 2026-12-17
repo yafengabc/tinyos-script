@@ -784,9 +784,15 @@ static int t2_index_bounded(int fid, int pc, int idx, int lim)
             vals[0] = ir_a(j); vals[1] = ir_b(j);
             vals[2] = ir_c(j); vals[3] = ir_d(j);
             df = ir_dest_field(op);
-            if (df >= 0 && (vals[df] == idx || vals[df] == bound)) {
-                bad = 1;
-                break;
+            if (df >= 0) {
+                int v = vals[df];
+                if (v == bound)
+                    bad = 1;
+                else if (v == idx &&
+                         !(op == R_INC && ir_a(j) == idx && ir_d(j) == idx))
+                    bad = 1;
+                if (bad)
+                    break;
             }
         }
         if (!bad)
@@ -874,6 +880,8 @@ static int t2_const_value(int fid, int pc, int reg, int *val_out)
 
 static void t2_udiv_magic(uint32_t d, uint32_t *magic, int *shift);
 static int t2_operand_nonnegative(int fid, int pc, int reg);
+static int t2_magic_ok, t2_magic_header = -1, t2_magic_back;
+static uint32_t t2_magic_value;
 
 static void emit_insn(int fid, int pc)
 {
@@ -933,8 +941,13 @@ static void emit_insn(int fid, int pc)
                     uint32_t magic;
                     int sh;
                     t2_udiv_magic(dabs, &magic, &sh);
-                    t2_li(1, magic);
-                    e_umull(2, 3, ra, 1);
+                    if (t2_magic_ok && magic == t2_magic_value &&
+                        pc >= t2_magic_header && pc <= t2_magic_back) {
+                        e_umull(2, 3, ra, 0);
+                    } else {
+                        t2_li(1, magic);
+                        e_umull(2, 3, ra, 1);
+                    }
                     if (sh)
                         e_lsr_imm(3, 3, sh);
                     if (cval < 0) {
@@ -969,8 +982,13 @@ static void emit_insn(int fid, int pc)
                     uint32_t magic;
                     int sh;
                     t2_udiv_magic(dabs, &magic, &sh);
-                    t2_li(1, magic);
-                    e_umull(2, 3, ra, 1);
+                    if (t2_magic_ok && magic == t2_magic_value &&
+                        pc >= t2_magic_header && pc <= t2_magic_back) {
+                        e_umull(2, 3, ra, 0);
+                    } else {
+                        t2_li(1, magic);
+                        e_umull(2, 3, ra, 1);
+                    }
                     if (sh)
                         e_lsr_imm(3, 3, sh);
                     t2_li(1, dabs);
@@ -1473,9 +1491,15 @@ static int t2_operand_nonnegative(int fid, int pc, int reg)
             vals[0] = ir_a(j); vals[1] = ir_b(j);
             vals[2] = ir_c(j); vals[3] = ir_d(j);
             df = ir_dest_field(op);
-            if (df >= 0 && (vals[df] == reg || vals[df] == bound_reg)) {
-                bad = 1;
-                break;
+            if (df >= 0) {
+                int v = vals[df];
+                if (v == bound_reg)
+                    bad = 1;
+                else if (v == reg &&
+                         !(op == R_INC && ir_a(j) == reg && ir_d(j) == reg))
+                    bad = 1;
+                if (bad)
+                    break;
             }
         }
         if (!bad)
@@ -1891,6 +1915,101 @@ static int t2_is_loop_header(int fid, int pc)
     return 0;
 }
 
+/* Check that every instruction in a canonical loop can be emitted without
+ * clobbering scratch r0, so r0 can hold a hoisted reciprocal magic across
+ * iterations.  Conservative: only direct-register arithmetic/branches. */
+static int t2_magic_loop_safe(int fid, int h, int exit)
+{
+    int j;
+    for (j = h; j < exit - 1; j++) {
+        int op = ir_op(j), a = ir_a(j), b = ir_b(j), d = ir_d(j);
+        int cval;
+        switch (op) {
+        case R_JMP:
+        case R_NOP:
+            break;
+        case R_JZ:
+            if (a >= VREG_IN_REG) return 0;
+            break;
+        case R_JLT: case R_JGE: case R_JGT: case R_JLE:
+        case R_JEQ: case R_JNE:
+            if (a >= VREG_IN_REG || b >= VREG_IN_REG) return 0;
+            break;
+        case R_JLT_I: case R_JGE_I: case R_JGT_I: case R_JLE_I:
+        case R_JEQ_I: case R_JNE_I:
+            if (a >= VREG_IN_REG) return 0;
+            break;
+        case R_MOV:
+            if (a >= VREG_IN_REG || d >= VREG_IN_REG) return 0;
+            break;
+        case R_CONST:
+            if (d >= VREG_IN_REG) return 0;
+            break;
+        case R_ADD: case R_SUB: case R_MUL:
+            if (a >= VREG_IN_REG || b >= VREG_IN_REG) return 0;
+            break;
+        case R_DIV: case R_MOD:
+            if (a < 0 || a >= VREG_IN_REG) return 0;
+            if (!t2_const_value(fid, j, b, &cval) && b >= VREG_IN_REG)
+                return 0;
+            break;
+        case R_LT: case R_GT: case R_EQ: case R_NE: case R_LE: case R_GE:
+            if (a >= VREG_IN_REG || b >= VREG_IN_REG) return 0;
+            break;
+        case R_INC: case R_DEC: case R_ADDI: case R_SUBI: case R_MULI:
+        case R_SHLI: case R_SHRI:
+            if (a >= VREG_IN_REG) return 0;
+            break;
+        case R_LOADG:
+            if (d >= VREG_IN_REG) return 0;
+            break;
+        case R_STOREG:
+            if (b >= VREG_IN_REG) return 0;
+            break;
+        default:
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Try to fuse R_CALL result consumption by the following simple instruction
+ * (and possibly the final return producer), keeping the result in r0. */
+static int t2_try_fused_call_result(int fid, int pc, int tail_pc, int *skip_out)
+{
+    int op = ir_op(pc), d, op2, n, f[3], k, uses = 0, d2, target;
+
+    if (op != R_CALL || pc + 1 >= func_end[fid])
+        return 0;
+    if (t2_pc_has_branch_target(fid, pc + 1))
+        return 0;
+    d = ir_b(pc);
+    op2 = ir_op(pc + 1);
+    if (!t2_into_supported(op2))
+        return 0;
+    n = ir_used_fields(op2, f);
+    for (k = 0; k < n; k++) {
+        int vals[4];
+        vals[0] = ir_a(pc + 1); vals[1] = ir_b(pc + 1);
+        vals[2] = ir_c(pc + 1); vals[3] = ir_d(pc + 1);
+        if (vals[f[k]] == d)
+            uses++;
+    }
+    if (uses == 0)
+        return 0;
+    if (t2_reg_live_at(fid, pc + 2, d))
+        return 0;
+    d2 = ir_d(pc + 1);
+    target = (pc + 1 == tail_pc) ? 0 : t2_dst_reg(d2, 2);
+    e_bl(func_label_for(ir_a(pc)));
+    if (!t2_emit_into_reg(pc + 1, target, d, 0))
+        return 0;
+    if (pc + 1 != tail_pc)
+        t2_store_dst(d2, target);
+    *skip_out = pc + 1;
+    return 1;
+}
+
 static int t2_rot_active, t2_rot_header, t2_rot_exit;
 static int t2_rot_idx, t2_rot_bound;
 
@@ -1943,12 +2062,67 @@ static int t2_rot_loop_start(int fid, int h, int *exit_out,
     return 1;
 }
 
+static void t2_magic_plan(int fid)
+{
+    int back, h, exit, idx, bound, j;
+
+    t2_magic_ok = 0;
+    t2_magic_header = -1;
+    for (back = func_start[fid]; back < func_end[fid]; back++) {
+        if (ir_op(back) != R_JMP)
+            continue;
+        h = ir_a(back);
+        if (h < func_start[fid] || h >= back)
+            continue;
+        if (!t2_rot_loop_start(fid, h, &exit, &idx, &bound))
+            continue;
+        if (exit - 1 != back)
+            continue;
+        if (!t2_magic_loop_safe(fid, h, exit))
+            continue;
+        {
+            int iv = -1, bv = -1, bad = 0;
+            for (j = h - 1; j >= func_start[fid] && ir_op(j) == R_CONST; j--) {
+                int dst = ir_d(j), v = ir_a(j);
+                if (dst == idx) {
+                    if (v == 0) iv = 1; else bad = 1;
+                } else if (dst == bound && bv < 0) {
+                    bv = v;
+                }
+            }
+            if (bad || !iv || bv < 2)
+                continue;
+        }
+        for (j = h; j < exit - 1; j++) {
+            int op = ir_op(j), cval;
+            uint32_t magic, dabs;
+            int sh;
+            if (op != R_MOD && op != R_DIV)
+                continue;
+            if (!t2_const_value(fid, j, ir_b(j), &cval) || cval == 0)
+                continue;
+            dabs = cval < 0 ? (0u - (uint32_t)cval) : (uint32_t)cval;
+            if ((dabs & (dabs - 1u)) == 0)
+                continue;
+            if (!t2_operand_nonnegative(fid, j, ir_a(j)))
+                continue;
+            t2_udiv_magic(dabs, &magic, &sh);
+            t2_magic_ok = 1;
+            t2_magic_value = magic;
+            t2_magic_header = h;
+            t2_magic_back = back;
+            return;
+        }
+    }
+}
+
 static void emit_function(int fid)
 {
-    int pc, skip_arg = -1, skip_load = -1, tail_d = -1;
+    int pc, skip_arg = -1, skip_load = -1, skip_call = -1, tail_d = -1;
     uint16_t save = (uint16_t)(func_used_mask(fid) & 0xff);
     int epi = new_label();
     int tail_pc = t2_tail_ret_fuse(fid, &tail_d);
+    t2_magic_plan(fid);
     int frame, fast;
     if (tail_pc >= 0 && tail_d >= 0 && tail_d < VREG_IN_REG)
         save &= (uint16_t)~(1u << tail_d);
@@ -1980,6 +2154,8 @@ static void emit_function(int fid)
     emit_prologue(fid, max_argc[fid], frame, save);
     for (pc = func_start[fid]; pc < func_end[fid]; pc++) {
         int l = pc_label_for(pc);
+        if (t2_magic_ok && pc == t2_magic_header)
+            t2_li(0, t2_magic_value);
         if ((text_len & 2) &&
             (t2_is_loop_header(fid, pc) ||
              (t2_rot_active && pc == t2_rot_header + 1)))
@@ -1988,7 +2164,7 @@ static void emit_function(int fid)
             bind_label(l);
         if (fast >= 0 && pc <= fast + 1)
             continue;
-        if (pc == skip_arg || pc == skip_load)
+        if (pc == skip_arg || pc == skip_load || pc == skip_call)
             continue;
         if (t2_rot_active && pc == t2_rot_exit - 1) {
             int ra = t2_reg(t2_rot_idx, 0), rb = t2_reg(t2_rot_bound, 1);
@@ -2017,6 +2193,8 @@ static void emit_function(int fid)
             skip_arg = pc + 1;
             continue;
         }
+        if (t2_try_fused_call_result(fid, pc, tail_pc, &skip_call))
+            continue;
         if (t2_try_fused_load(fid, pc, tail_pc)) {
             skip_load = pc + 1;
             continue;

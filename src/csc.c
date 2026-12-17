@@ -3601,6 +3601,122 @@ static void strength_reduce_loops(void)
     }
 }
 
+/* 2x unroll branch-free canonical loops whose bound is a positive even
+ * constant.  Pairs of iterations stay in range because the index increments
+ * by exactly one and the loop always starts at zero. */
+static void unroll_loops(void)
+{
+    int changed = 1;
+
+    while (changed) {
+        changed = 0;
+        for (int back = 0; back < nir; back++) {
+            int h, idx, bound, exit, body_count, init_pc = -1;
+            int bound_val = 0, bad = 0, j;
+
+            if (ir[back].op != R_JMP)
+                continue;
+            h = ir[back].a;
+            if (h < 0 || h >= back || ir[h].op != R_JGE)
+                continue;
+            idx = ir[h].a;
+            bound = ir[h].b;
+            exit = ir[h].c;
+            if (exit != back + 1 || back - 1 <= h)
+                continue;
+            if (ir[back - 1].op != R_INC ||
+                ir[back - 1].a != idx || ir[back - 1].d != idx)
+                continue;
+            if (loop_has_outside_entry(h, back))
+                continue;
+            body_count = back - h - 2;
+            if (body_count <= 0)
+                continue;
+            for (j = h + 1; j < back - 1; j++) {
+                int op = ir[j].op;
+                if (op == R_JMP || op == R_JZ || op == R_RET ||
+                    op == R_HALT || branch_is_fused(op)) {
+                    bad = 1;
+                    break;
+                }
+                if (op == R_INC && ir[j].a == idx && ir[j].d == idx) {
+                    bad = 1;
+                    break;
+                }
+            }
+            if (bad)
+                continue;
+            for (j = h; j <= back; j++) {
+                int df = rir_dest_field(&ir[j]);
+                if (df < 0)
+                    continue;
+                {
+                    int v = rir_get(&ir[j], df);
+                    if (v == bound) {
+                        bad = 1;
+                        break;
+                    }
+                    if (v == idx && j != back - 1) {
+                        bad = 1;
+                        break;
+                    }
+                }
+            }
+            if (bad)
+                continue;
+            {
+                int found_idx = 0, found_bound = 0;
+                for (j = h - 1; j >= 0 && ir[j].op == R_CONST; j--) {
+                    int v = ir[j].a, dst = ir[j].d;
+                    if (dst == idx) {
+                        if (v == 0) {
+                            found_idx = 1;
+                            init_pc = j;
+                        } else {
+                            bad = 1;
+                        }
+                    } else if (dst == bound && !found_bound) {
+                        found_bound = 1;
+                        bound_val = v;
+                    }
+                }
+                if (bad || !found_idx || !found_bound ||
+                    bound_val < 2 || (bound_val & 1))
+                    continue;
+            }
+            for (j = 0; j < nir; j++) {
+                int tf = branch_target_field(ir[j].op), t;
+                if (tf < 0)
+                    continue;
+                t = rir_get(&ir[j], tf);
+                if (t > init_pc && t <= h) {
+                    if (j == back && t == h)
+                        continue;
+                    bad = 1;
+                    break;
+                }
+            }
+            if (bad)
+                continue;
+            if (nir + body_count + 1 > IR_MAX)
+                continue;
+            {
+                int pos = back;
+                for (j = 0; j < body_count; j++) {
+                    RIR q = ir[h + 1 + j];
+                    if (!insert_ir_before(pos, q))
+                        die("RIR overflow in loop unroll");
+                    pos++;
+                }
+                if (!insert_ir_before(pos, ir[back - 1]))
+                    die("RIR overflow in loop unroll");
+            }
+            changed = 1;
+            break;
+        }
+    }
+}
+
 static void hoist_loop_consts(void)
 {
     int maxv = -1, nextv, changed = 1;
@@ -4121,6 +4237,7 @@ static void parse_function(int pass, int rtype, int rstruct, const char *name, i
     dce();
     strength_reduce_loops();
     hoist_loop_consts();
+    unroll_loops();
     compact();
     regalloc_one(*fi);
     if (out_nir > 0xffff)

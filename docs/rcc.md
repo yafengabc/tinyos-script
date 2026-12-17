@@ -175,7 +175,10 @@ register has to survive another call; non-canonical images fall back to
   inner loops preferred, aligns function entries and loop headers to 4 bytes,
   sizes 8-byte-aligned frames only for touched stack slots/spills, returns
   simple argument guards from `r0` before the prologue, and fuses simple
-  single-argument producers, final return producers and `LOADA`+consumer pairs.
+  single-argument producers, final return producers, call-result consumers and
+  `LOADA`+consumer pairs.  Constant reciprocal magic is hoisted to `r0` for
+  simple arithmetic loops, while `csc`'s 2x loop unroll halves the per-iteration
+  compare/branch overhead on both backends.
 - **Global addressing and bounds checks.**  RV32 reserves `tp` as the fixed
   `data_g` base instead of materialising it at every access, and reaches the
   arena, argument buffer, stat buffer and argc slot via fixed `tp`-relative
@@ -197,7 +200,7 @@ register has to survive another call; non-canonical images fall back to
 
 With `csc`'s unreachable-tail cleanup, RV32 near-branch relaxation, register
 argument passing, prologue trimming and fused call/return producers,
-`benchloop` native text is 360 B (was 388 B) and `benchfib` is 404 B (was
+`benchloop` native text is 368 B (was 388 B) and `benchfib` is 404 B (was
 516 B); the hoisted loop condition executes one `bge` per iteration instead of
 `blt` + `j`, `fib` passes its argument in `a0` instead of `data_argbuf`, its
 base guard returns before the prologue, and its recursive tail produces the
@@ -205,11 +208,12 @@ result directly in `a0`.  A same-board ESP32-C3 A/B measured `benchloop`
 458 -> 327 ms; recursive `fib(24)` is now 18 ms (host-built images, same board
 session).  On TinyOS `bench/bench.c` on the same C3 the four kernels now
 measure `fib` 18, `loop` 15-16, `array` 32 and `div` 17 ms; the `bench.c`
-native image is 1,500 B.  On RP2350 (Raspberry Pi Pico 2, 150 MHz) the
-same `bench/bench.c` with the current toolchain measures: Cortex-M33 Thumb-2
-`rcc` `fib` 16, `loop` 17-18, `array` 25-26, `div` 20 ms; Hazard3 RV32 `rcc`
-`fib` 15, `loop` 16, `array` 24-26, `div` 13 ms.  The Thumb-2 backend started
-at 37 / 43-44 / 111 / 43-44 ms before this round.
+native image is 1,548 B (C3 figures above predate the 2x loop-unroll pass).
+On RP2350 (Raspberry Pi Pico 2, 150 MHz) the same `bench/bench.c` with the
+current toolchain measures: Cortex-M33 Thumb-2 `rcc` `fib` 15, `loop` 18,
+`array` 20-21, `div` 15 ms; Hazard3 RV32 `rcc` `fib` 14-15, `loop` 15-16,
+`array` 18-19, `div` 10-11 ms.  The Thumb-2 backend started at
+37 / 43-44 / 111 / 43-44 ms before this optimization sequence.
 
 ## Limits
 

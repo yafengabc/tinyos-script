@@ -60,8 +60,9 @@ The C tests write extensionless images and let `rvm` detect them by the
 - Optimizer: integer and Q16.16 constant folding, straight-line copy
   propagation, unreachable-tail and fallthrough-branch cleanup, dead pure
   definitions, NOP compaction with branch remap, while/for-loop integer-bound
-  hoisting, affine loop-induction strength reduction, and loop-invariant
-  constant/immediate hoisting.
+  hoisting, affine loop-induction strength reduction, loop-invariant
+  constant/immediate hoisting, and 2x unrolling of branch-free canonical loops
+  with even constant bounds.
 - `tests/benchfib.c` / `tests/benchloop.c` are manual on-board speed
   benchmarks (uptime-based), not part of the golden runner.
 - `src/rcc/rcc.c` compiles RIR8 to a TinyOS-loadable native ELF and a stored-
@@ -80,8 +81,9 @@ The C tests write extensionless images and let `rvm` detect them by the
   prologue, and inlines the epilogue at the early return of two-return
   functions.  The Thumb-2 backend uses `r4..r10`/`r12` directly with `r11` as
   a fixed data base, elides canonical array bounds checks, rotates/aligns hot
-  loops, fuses call-argument/return/load-consumer sequences and uses
-  reciprocal `umull` magic for loop constant division.
+  loops, fuses call-argument/return/call-result/load-consumer sequences and
+  uses reciprocal `umull` magic for loop constant division, hoisting the magic
+  into `r0` when the loop body is scratch-safe.
 - Strings: `char[]` byte arrays and `string` variables in a 1 KiB mutable
   arena, with `strlen`, `strcmp`, `strlcpy`, `strlcat`, `atoi`, `print` and
   `printf("%s")`.  String parameters and string returns are supported.
@@ -110,8 +112,9 @@ argument/return producers directly into `a0`, keeps the second recursive call's
 result in `a0`, omits the dead `main` argc load and leaf `ra` saves, and drops
 the unreachable default return after an explicit return.  A same-board A/B
 measured `benchloop` 458 -> 327 ms and `fib(24)` 49 -> 18 ms (host-built
-images).  On TinyOS `bench/bench.c` on the same C3 the four kernels now
-measure `fib` 18, `loop` 15-16, `array` 32 and `div` 17 ms.  The
+images).  On TinyOS `bench/bench.c` on the same C3 the four kernels measured
+`fib` 18, `loop` 15-16, `array` 32 and `div` 17 ms before the 2x loop-unroll
+pass.  The
 `rvm` figures include lazy-PC/chunk-local dispatch, decode-time branch-target
 precompute, single-pass fusion of hot loop/call/return sequences (including
 the field-packed full `JGE + ADD+INC+JMP` loop tail and `JGE_I+RET` base
@@ -130,10 +133,10 @@ Cortex-M33 and Hazard3 images (`configs/rpi-pico2-rir.conf` and
 
 | kernel | M33 Thumb-2 `rvm` | M33 Thumb-2 `rcc` | Hazard3 `rvm` | Hazard3 RV32 `rcc` |
 |---|---:|---:|---:|---:|
-| `fib(24)` | 168 | **16** | 167 | **15** |
-| `loop` (300k) | 232 | **17-18** | 230 | **16** |
-| `array` (256x1000x2) | 380 | **25-26** | 395 | **24-26** |
-| `div` (200k `% 7`) | 148 | **20** | 169 | **13** |
+| `fib(24)` | 168 | **15** | 167 | **14-15** |
+| `loop` (300k) | 232 | **18** | 230 | **15-16** |
+| `array` (256x1000x2) | 380 | **20-21** | 395 | **18-19** |
+| `div` (200k `% 7`) | 148 | **15** | 169 | **10-11** |
 
 ## Roadmap
 

@@ -749,9 +749,15 @@ static int rv32_index_bounded(int fid, int pc, int idx, int lim)
             vals[0] = ir_a(j); vals[1] = ir_b(j);
             vals[2] = ir_c(j); vals[3] = ir_d(j);
             df = ir_dest_field(op);
-            if (df >= 0 && (vals[df] == idx || vals[df] == bound)) {
-                bad = 1;
-                break;
+            if (df >= 0) {
+                int v = vals[df];
+                if (v == bound)
+                    bad = 1;
+                else if (v == idx &&
+                         !(op == R_INC && ir_a(j) == idx && ir_d(j) == idx))
+                    bad = 1;
+                if (bad)
+                    break;
             }
         }
         if (!bad)
@@ -858,9 +864,15 @@ static int rv32_operand_nonnegative(int fid, int pc, int reg)
             vals[0] = ir_a(j); vals[1] = ir_b(j);
             vals[2] = ir_c(j); vals[3] = ir_d(j);
             df = ir_dest_field(op);
-            if (df >= 0 && (vals[df] == reg || vals[df] == bound_reg)) {
-                bad = 1;
-                break;
+            if (df >= 0) {
+                int v = vals[df];
+                if (v == bound_reg)
+                    bad = 1;
+                else if (v == reg &&
+                         !(op == R_INC && ir_a(j) == reg && ir_d(j) == reg))
+                    bad = 1;
+                if (bad)
+                    break;
             }
         }
         if (!bad)
@@ -1151,7 +1163,8 @@ static int rv32_ptr_loop_start(int fid, int h, int *exit_out, int *idx_out,
         vals[0] = ir_a(j); vals[1] = ir_b(j);
         vals[2] = ir_c(j); vals[3] = ir_d(j);
         df = ir_dest_field(o);
-        if (df >= 0 && vals[df] == idx && j != exit - 2)
+        if (df >= 0 && vals[df] == idx &&
+            !(o == R_INC && ir_a(j) == idx && ir_d(j) == idx))
             return 0;
         if ((o == R_LOADA || o == R_STOREA || o == R_STOREA_I) &&
             ir_b(j) == idx)
@@ -1171,7 +1184,8 @@ static int rv32_ptr_loop_start(int fid, int h, int *exit_out, int *idx_out,
                 continue;
             if (j == h && o == R_JGE && f[k] == 0)
                 continue;
-            if (j == exit - 2 && o == R_INC && (f[k] == 0 || f[k] == 3))
+            if (o == R_INC && ir_a(j) == idx && ir_d(j) == idx &&
+                (f[k] == 0 || f[k] == 3))
                 continue;
             if ((o == R_LOADA || o == R_STOREA || o == R_STOREA_I) &&
                 f[k] == 1) {
@@ -2147,13 +2161,16 @@ static void emit_function(int fid)
             skip_arg = pc + 1;
             continue;
         }
-        if (rv32_ptr_active && rv32_ptr_bound &&
-            pc == rv32_ptr_exit - 2) {
-            e_addi(X_T4, X_T4, 4);   /* pointer-end loop: index is dead */
-            continue;
+        if (rv32_ptr_active && ir_op(pc) == R_INC &&
+            ir_a(pc) == rv32_ptr_idx && ir_d(pc) == rv32_ptr_idx) {
+            if (rv32_ptr_bound) {
+                e_addi(X_T4, X_T4, 4); /* pointer-end loop: index is dead */
+                continue;
+            }
         }
         emit_insn(fid, pc);
-        if (rv32_ptr_active && pc == rv32_ptr_exit - 2)
+        if (rv32_ptr_active && ir_op(pc) == R_INC &&
+            ir_a(pc) == rv32_ptr_idx && ir_d(pc) == rv32_ptr_idx)
             e_addi(X_T4, X_T4, 4);
         if (rv32_ptr_active && pc == rv32_ptr_exit - 1)
             rv32_ptr_active = 0;
