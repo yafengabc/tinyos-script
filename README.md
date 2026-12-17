@@ -70,8 +70,8 @@ The C tests write extensionless images and let `rvm` detect them by the
   propagation, unreachable-tail and fallthrough-branch cleanup, dead pure
   definitions, NOP compaction with branch remap, while/for-loop integer-bound
   hoisting, affine loop-induction strength reduction, loop-invariant
-  constant/immediate hoisting, and 2x unrolling of canonical loops with even
-  constant bounds and no exits (internal body branches are retargeted).
+  constant/immediate hoisting, and 2x/4x unrolling of canonical loops with
+  even constant bounds and no exits (internal body branches are retargeted).
 - `tests/benchfib.c` / `tests/benchloop.c` are manual on-board speed
   benchmarks (uptime-based), not part of the golden runner.
 - `src/rcc/rcc.c` compiles RIR8 to a TinyOS-loadable native ELF and a stored-
@@ -123,7 +123,7 @@ result in `a0`, omits the dead `main` argc load and leaf `ra` saves, and drops
 the unreachable default return after an explicit return.  A same-board A/B
 measured `benchloop` 458 -> 327 ms and `fib(24)` 49 -> 18 ms (host-built
 images).  On TinyOS `bench/bench.c` on the same C3 the four kernels measured
-`fib` 18, `loop` 15-16, `array` 32 and `div` 17 ms before the 2x loop-unroll
+`fib` 18, `loop` 15-16, `array` 32 and `div` 17 ms before the loop-unroll
 pass.  The
 `rvm` figures include lazy-PC/chunk-local dispatch, decode-time branch-target
 precompute, single-pass fusion of hot loop/call/return sequences (including
@@ -143,10 +143,10 @@ Cortex-M33 and Hazard3 images (`configs/rpi-pico2-rir.conf` and
 
 | kernel | M33 Thumb-2 `rvm` | M33 Thumb-2 `rcc` | Hazard3 `rvm` | Hazard3 RV32 `rcc` |
 |---|---:|---:|---:|---:|
-| `fib(24)` | 168 | **15-16** | 167 | **15** |
-| `loop` (300k) | 232 | **15** | 230 | **12-13** |
-| `array` (256x1000x2) | 380 | **19** | 395 | **19** |
-| `div` (200k `% 7`) | 148 | **11-12** | 169 | **11** |
+| `fib(24)` | 168 | **15-16** | 167 | **14-15** |
+| `loop` (300k) | 232 | **13** | 230 | **10-11** |
+| `array` (256x1000x2) | 380 | **16-17** | 395 | **15-16** |
+| `div` (200k `% 7`) | 148 | **10-11** | 169 | **10** |
 
 ## Roadmap
 

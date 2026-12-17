@@ -3705,26 +3705,35 @@ static void unroll_loops(void)
             }
             if (bad)
                 continue;
-            if (nir + body_count + 1 > IR_MAX)
-                continue;
             {
-                int pos = back;
-                for (j = 0; j < body_count; j++) {
-                    RIR q = ir[h + 1 + j];
-                    if (!insert_ir_before(pos, q))
-                        die("RIR overflow in loop unroll");
-                    pos++;
-                }
-                if (!insert_ir_before(pos, ir[back - 1]))
-                    die("RIR overflow in loop unroll");
-                for (j = 0; j < body_count; j++) {
-                    RIR *q = &ir[back + j];
-                    int tf = branch_target_field(q->op), t;
-                    if (tf < 0)
-                        continue;
-                    t = rir_get(q, tf);
-                    if (t >= h + 1 && t <= back - 1)
-                        rir_put(q, tf, t + (back - (h + 1)));
+                int factor = 2, k;
+                if ((bound_val & 3) == 0 && body_count <= 12)
+                    factor = 4;
+                if (nir + (factor - 1) * (body_count + 1) > IR_MAX)
+                    continue;
+                {
+                    int pos = back;
+                    for (k = 1; k < factor; k++) {
+                        int copy_start = pos;
+                        for (j = 0; j < body_count; j++) {
+                            RIR q = ir[h + 1 + j];
+                            if (!insert_ir_before(pos, q))
+                                die("RIR overflow in loop unroll");
+                            pos++;
+                        }
+                        if (!insert_ir_before(pos, ir[back - 1]))
+                            die("RIR overflow in loop unroll");
+                        pos++;
+                        for (j = 0; j < body_count; j++) {
+                            RIR *q = &ir[copy_start + j];
+                            int tf = branch_target_field(q->op), t;
+                            if (tf < 0)
+                                continue;
+                            t = rir_get(q, tf);
+                            if (t >= h + 1 && t <= back - 1)
+                                rir_put(q, tf, t + (copy_start - (h + 1)));
+                        }
+                    }
                 }
             }
             changed = 1;

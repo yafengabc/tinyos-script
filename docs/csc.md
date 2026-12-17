@@ -47,9 +47,10 @@ After a function body is parsed:
    preheader (`hoist_loop_consts`) and converted to register forms where that
    removes per-iteration immediate materialisation;
 8. canonical loops with no exits and a positive even constant bound are
-   unrolled 2x (`unroll_loops`), duplicating the body around the induction
-   increment (internal body branches are allowed and retargeted within the
-   copy) while sharing the hoisted preheader constants;
+   unrolled 2x, or 4x for small bodies (<= 12 instructions) whose bound is
+   divisible by four (`unroll_loops`), duplicating the body around the
+   induction increment (internal body branches are allowed and retargeted
+   within each copy) while sharing the hoisted preheader constants;
 9. NOP compaction with branch remap (`compact`);
 10. register allocation (`regalloc_one`) with spill slots through
     `LOADL`/`STOREL`.
