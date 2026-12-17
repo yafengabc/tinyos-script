@@ -100,7 +100,25 @@ static int dsize_img;
 #define RCC_ARG_MAX  16
 #define RCC_ARG_AREA (RCC_ARG_MAX * 4 + 256)
 
-static int label_off[LABEL_MAX];
+/* Offsets are packed into 24 bits so 16,384 labels cost 48 KiB instead of
+ * 64 KiB; board text can reach 128 KiB, which does not fit 16 bits. */
+#define LABEL_OFF_NONE 0xFFFFFFu
+static uint8_t label_off[LABEL_MAX * 3];
+static int label_off_get(int l)
+{
+    const uint8_t *p = label_off + (unsigned)l * 3;
+    uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+                 ((uint32_t)p[2] << 16);
+    return v == LABEL_OFF_NONE ? -1 : (int)v;
+}
+static void label_off_set(int l, int v)
+{
+    uint8_t *p = label_off + (unsigned)l * 3;
+    uint32_t u = v < 0 ? LABEL_OFF_NONE : (uint32_t)v;
+    p[0] = (uint8_t)u;
+    p[1] = (uint8_t)(u >> 8);
+    p[2] = (uint8_t)(u >> 16);
+}
 /* Per-label pass-2 flags used to be a byte each; bit-packing cuts 16 KiB to
  * 2 KiB on the board.  Labels are always < LABEL_MAX. */
 #define LABEL_BITSET_BYTES ((LABEL_MAX + 7) / 8)
@@ -288,7 +306,7 @@ static int alloc_label(void)
     if ((emit_pass == 2 || rcc_repass) && l >= label_total)
         die("label order mismatch");
     if (l >= label_total) {
-        label_off[l] = -1;
+        label_off_set(l, -1);
         label_total = l + 1;
     }
     return l;
@@ -301,7 +319,7 @@ static int new_label(void)
 
 static void bind_label(int l)
 {
-    label_off[l] = text_len;
+    label_off_set(l, text_len);
     if (emit_pass == 2 || rcc_repass)
         LABEL_SET(label_seen, l);
 }
@@ -848,12 +866,12 @@ static void generate(void)
     pwm_off = argbuf_off + 64;
     bss = pwm_off + 12 + 8 + 4;
 
-    label_off[data_arena] = data_va;
-    label_off[data_g] = data_va + arena_bytes;
-    label_off[data_argbuf] = data_va + arena_bytes + argbuf_off;
-    label_off[data_pwmreq] = data_va + arena_bytes + pwm_off;
-    label_off[data_statbuf] = data_va + arena_bytes + pwm_off + 12;
-    label_off[data_rir_argc] = data_va + arena_bytes + pwm_off + 20;
+    label_off_set(data_arena, data_va);
+    label_off_set(data_g, data_va + arena_bytes);
+    label_off_set(data_argbuf, data_va + arena_bytes + argbuf_off);
+    label_off_set(data_pwmreq, data_va + arena_bytes + pwm_off);
+    label_off_set(data_statbuf, data_va + arena_bytes + pwm_off + 12);
+    label_off_set(data_rir_argc, data_va + arena_bytes + pwm_off + 20);
     data_bss_size = bss;
 
     out_len = data_off + data_filesz;

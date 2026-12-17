@@ -304,7 +304,7 @@ static void e_b_self(void) { e16(0xE7FE); }
 /* Branch offset: label_off is a link-time address, PC reads as insn+4. */
 static int32_t br_off(int label)
 {
-    return (int32_t)label_off[label] - (int32_t)(text_len + 4);
+    return (int32_t)label_off_get(label) - (int32_t)(text_len + 4);
 }
 
 static void e_b(int label)
@@ -341,7 +341,7 @@ static void e_bcond(int cond, int label)
 static void e_la(int rd, int label)
 {
     uint32_t here = (uint32_t)(text_len + 4);
-    int32_t delta = (int32_t)label_off[label] - (int32_t)here;
+    int32_t delta = (int32_t)label_off_get(label) - (int32_t)here;
     e32h(0xF000, 0xF800);            /* bl .+4  -> lr = here */
     e_bic_imm(rd, ARM_LR, 1);
     e_movw(ARM_LR, (uint32_t)delta);
@@ -2250,7 +2250,7 @@ static void emit_function(int fid)
             (t2_is_loop_header(fid, pc) ||
              (t2_rot_active && pc == t2_rot_header + 1)))
             e16(0xBF00);
-        if (label_off[l] < 0)
+        if (label_off_get(l) < 0)
             bind_label(l);
         if (fast >= 0 && pc <= fast + 1)
             continue;

@@ -499,7 +499,7 @@ static int32_t br_off(int label)
 {
     if (emit_pass == 2)
         LABEL_SET(label_used, label);
-    return (int32_t)label_off[label] - (int32_t)(text_len + 4);
+    return (int32_t)label_off_get(label) - (int32_t)(text_len + 4);
 }
 
 /* Unconditional transfer: BL has a 16 MB range and writes LR, which every
@@ -524,9 +524,9 @@ static void e_b(int label)
 static void e_bb(int label)
 {
     int32_t d;
-    if (label_off[label] < 0)
+    if (label_off_get(label) < 0)
         die("thumb1: forward short branch");
-    d = (int32_t)label_off[label] - (int32_t)(text_len + 4);
+    d = (int32_t)label_off_get(label) - (int32_t)(text_len + 4);
     if ((d & 1) || d < -2048 || d > 2046)
         die("thumb1: short branch out of range");
     e16((uint16_t)(0xE000 | ((d >> 1) & 0x7FF)));
@@ -569,7 +569,7 @@ static void e_la(int rd, int label)
 
     e16((uint16_t)(0xB400 | (1 << t)));      /* push {rt} */
     here = (uint32_t)(text_len + 4);
-    delta = (int32_t)label_off[label] - (int32_t)here;
+    delta = (int32_t)label_off_get(label) - (int32_t)here;
     e_mov_w(rd, ARM_PC);
     e_li32(t, (uint32_t)delta);
     e_add_reg(rd, rd, t);                    /* high form: any rd */
@@ -1216,7 +1216,7 @@ static void emit_function(int fid)
     emit_prologue(fid, max_argc[fid], frame, save);
     for (pc = func_start[fid]; pc < func_end[fid]; pc++) {
         int l = pc_label_for(pc);
-        if (label_off[l] < 0)
+        if (label_off_get(l) < 0)
             bind_label(l);
         emit_insn(fid, pc);
     }

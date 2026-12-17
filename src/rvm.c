@@ -55,11 +55,14 @@ typedef struct { uint32_t w0, w1; } IR8;
 /* The instruction array is paged in from the file, so a program is limited by
  * the image, not by how many instructions fit in RAM.  The packed page cache
  * lives on the already-declared 8 KiB stack instead of the data window: its
- * size is PAGE_IR packed 8-byte records per slot. */
-#define PAGE_IR 256
+ * size is PAGE_IR packed 8-byte records per slot.  On the boards each slot is
+ * one decoded chunk (128 records = 1 KiB), so 2 slots cost 2 KiB of stack
+ * instead of 4 KiB; the host keeps its larger multi-page cache. */
 #if defined(__riscv) || defined(__arm__)
+#define PAGE_IR 128
 #define NSLOT   2
 #else
+#define PAGE_IR 256
 #define NSLOT   8
 #endif
 #define IRMAX   (1 << 16)      /* header sanity cap, not a RAM budget */
@@ -71,12 +74,15 @@ static IR8 *cur8;
 /* Two decoded windows of 128 instructions (2 x 129 x 20B, about 5 KiB): 128
  * covers one generated function (~98 IR in hugeir), so call/return sequences
  * reuse a chunk instead of forcing re-decodes.  The extra slot holds R_REFILL;
- * map_chunk() is only entered when execution leaves the active chunk. */
+ * map_chunk() is only entered when execution leaves the active chunk.  One
+ * window lives in .bss and the other on main's 8 KiB stack so the Thumb-1
+ * image stays inside its 32 KiB data window. */
 #ifndef DCHUNK
 #define DCHUNK 128
 #endif
 /* One extra slot per chunk holds the refill sentinel (see R_REFILL). */
-static RIR dcache[2][DCHUNK + 1];
+static RIR dcache0[DCHUNK + 1];
+static RIR *dcache[2];
 static int dbase[2];
 static int dnext;
 static RIR *cur_d;
@@ -86,7 +92,7 @@ static int nir;
 static long arena_off;
 static int cur_lo, cur_hi;
 static int g[GMAX];
-static char strpool[SMAX];
+static char *strpool;
 
 #define AMAX 1024
 static uint8_t arena[AMAX];
@@ -396,13 +402,14 @@ static int map_chunk(int pc)
         }
         slot = dnext;
         dnext ^= 1;
+        RIR *dc = dcache[slot];
         src = cur8 + (cbase - cur_lo);
         for (int j = 0; j < cnt; j++) {
             IR8 r8 = src[j];
-            dcache[slot][j] = decode8fast(r8.w0, r8.w1);
+            dc[j] = decode8fast(r8.w0, r8.w1);
         }
         for (int j = 0; j < cnt; j++) {
-            RIR *q = &dcache[slot][j];
+            RIR *q = &dc[j];
             int op = q->op;
             if (op == R_JZ || op == R_JMP ||
                 (op >= R_JLT && op <= R_JNE_I)) {
@@ -417,12 +424,12 @@ static int map_chunk(int pc)
         /* Fuse hot sequences in one pass.  Interior records stay in place,
          * so branches targeting an interior instruction still execute it. */
         for (int j = 0; j + 1 < cnt; j++) {
-            RIR *q = &dcache[slot][j];
-            RIR *next = &dcache[slot][j + 1];
+            RIR *q = &dc[j];
+            RIR *next = &dc[j + 1];
             if (q->op == R_ADD) {
                 if (j + 2 < cnt && next->op == R_INC &&
-                    dcache[slot][j + 2].op == R_JMP) {
-                    RIR *jmp = &dcache[slot][j + 2];
+                    dc[j + 2].op == R_JMP) {
+                    RIR *jmp = &dc[j + 2];
                     unsigned target = jmp->d >= 0 ? (unsigned)jmp->d : 0xffffu;
                     q->c = (int)(((unsigned)next->a << 24) |
                                  ((unsigned)next->d << 16) | target);
@@ -443,9 +450,9 @@ static int map_chunk(int pc)
                 q->op = R_CALL;
             } else if (q->op == R_DEC && j + 2 < cnt &&
                        next->op == R_ARG &&
-                       dcache[slot][j + 2].op == R_CALL) {
+                       dc[j + 2].op == R_CALL) {
                 RIR *arg = next;
-                RIR *c = &dcache[slot][j + 2];
+                RIR *c = &dc[j + 2];
                 q->d = (int)(0x40000000u |
                              (((unsigned)q->a & 0xf) << 16) |
                              (((unsigned)q->d & 0xf) << 12) |
@@ -458,9 +465,9 @@ static int map_chunk(int pc)
             } else if (q->op == R_SUBI && q->b >= -32768 &&
                        q->b <= 32767 && j + 2 < cnt &&
                        next->op == R_ARG &&
-                       dcache[slot][j + 2].op == R_CALL) {
+                       dc[j + 2].op == R_CALL) {
                 RIR *arg = next;
-                RIR *c = &dcache[slot][j + 2];
+                RIR *c = &dc[j + 2];
                 unsigned packed = (((unsigned)q->a & 0xf) << 24) |
                                   (((unsigned)q->d & 0xf) << 28) |
                                   (((unsigned)q->b & 0xffff) << 8) |
@@ -477,10 +484,10 @@ static int map_chunk(int pc)
                 q->op = R_JGEI_RET;
             } else if (q->op == R_JGE && j + 3 < cnt &&
                        next->op == R_ADD &&
-                       dcache[slot][j + 2].op == R_INC &&
-                       dcache[slot][j + 3].op == R_JMP) {
-                RIR *inc = &dcache[slot][j + 2];
-                RIR *jmp = &dcache[slot][j + 3];
+                       dc[j + 2].op == R_INC &&
+                       dc[j + 3].op == R_JMP) {
+                RIR *inc = &dc[j + 2];
+                RIR *jmp = &dc[j + 3];
                 int exit_target = q->d;
                 int exit_rel = q->c;
                 unsigned tail = jmp->d >= 0 ? (unsigned)jmp->d : 0xfffu;
@@ -498,9 +505,9 @@ static int map_chunk(int pc)
         /* Sequential execution runs off the end of the decoded chunk into
          * this sentinel; the R_REFILL case maps the next chunk.  That keeps
          * a bounds check out of every instruction fetch. */
-        dcache[slot][cnt].op = R_REFILL;
+        dc[cnt].op = R_REFILL;
         dbase[slot] = cbase;
-        cur_d = dcache[slot];
+        cur_d = dc;
     }
     dcur_lo = cbase;
     dcur_hi = cbase + cnt;
@@ -668,6 +675,12 @@ int main(int argc, char **argv)
     const char *path = 0;
     int ai = 1;
     IR8 pagebuf[NSLOT][PAGE_IR];
+    RIR dcache1[DCHUNK + 1];
+    char strpool_buf[SMAX];
+
+    dcache[0] = dcache0;
+    dcache[1] = dcache1;
+    strpool = strpool_buf;
 
     while (ai < argc) {
         const char *a = argv[ai];

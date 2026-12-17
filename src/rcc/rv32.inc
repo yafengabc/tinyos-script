@@ -137,7 +137,7 @@ static void e_la(int rd, int label)
         return;
     }
     {
-        int32_t d = label_off[label] - text_len;
+        int32_t d = label_off_get(label) - text_len;
         int32_t hi = (d + 0x800) >> 12;
         int32_t lo = d - (hi << 12);
         e32(((uint32_t)hi & 0xfffff) << 12 | ((uint32_t)rd << 7) | 0x17);
@@ -184,7 +184,7 @@ static void e_call(int label)
     /* TEXT_MAX is 128 KiB on the board and <=1 MiB on the host, so the
      * ±1 MiB JAL range covers the whole image; no auipc/jalr pair is
      * needed for an internal call. */
-    e32(enc_j(label_off[label] - text_len, X_RA));
+    e32(enc_j(label_off_get(label) - text_len, X_RA));
 }
 
 static void e_j(int label)
@@ -194,7 +194,7 @@ static void e_j(int label)
         return;
     }
     LABEL_SET(label_used, label);
-    e32(enc_j(label_off[label] - text_len, X_ZERO));
+    e32(enc_j(label_off_get(label) - text_len, X_ZERO));
 }
 
 static void e_branch_to(int f3, int rs1, int rs2, int label)
@@ -204,7 +204,7 @@ static void e_branch_to(int f3, int rs1, int rs2, int label)
         return;
     }
     LABEL_SET(label_used, label);
-    e32(enc_b(label_off[label] - text_len, rs1, rs2, (uint32_t)f3));
+    e32(enc_b(label_off_get(label) - text_len, rs1, rs2, (uint32_t)f3));
 }
 
 /* Branch when the condition is true, using an inverted near branch over a
@@ -2140,7 +2140,7 @@ static void emit_function(int fid)
             }
         }
         l = pc_label_for(pc);
-        if (rcc_repass || label_off[l] < 0)
+        if (rcc_repass || label_off_get(l) < 0)
             bind_label(l);
         if (fast_entry >= 0 && pc <= fast_entry + 1)
             continue;
@@ -2984,9 +2984,9 @@ static void rcc_arch_relax_branches(void)
             int sl = PC_LABEL_GET(pc);
             int tl = PC_LABEL_GET(target);
             int off;
-            if (label_off[sl] < 0 || label_off[tl] < 0)
+            if (label_off_get(sl) < 0 || label_off_get(tl) < 0)
                 continue;
-            off = label_off[tl] - label_off[sl];
+            off = label_off_get(tl) - label_off_get(sl);
             if (off >= -4096 && off <= 4094)
                 pc_label[pc] = (label_ref_t)((unsigned)pc_label[pc] |
                                              PC_LABEL_SHORT_BIT);
