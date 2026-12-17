@@ -130,16 +130,19 @@ register has to survive another call; non-canonical images fall back to
   When a `CALL` result feeds that final producer and is unused elsewhere, it
   stays in `a0` and its temporary is elided too.  Branch-targeted or
   unsupported patterns stay on the normal path.
-- **Address materialisation.**  RV32 uses `auipc`+`addi`.  Thumb-2 has no
-  cheap PC-relative 32-bit address, so `e_la` does `bl .+4` (LR := next
-  instruction), clears the Thumb bit, and adds the link-time delta with
-  `movw/movt`.  That costs five instructions per address but keeps the image
-  relocation-free.
+- **Address materialisation.**  RV32 uses `auipc`+`addi` (and `tp`-relative
+  short offsets).  Thumb-2 reserves `r11` as the fixed `data_g` base, so
+  globals, arrays and most data buffers use direct `r11`-relative or scaled
+  index addressing; PC-relative labels use `e_la` (`bl .+4`, `bic`, `movw`/
+  `movt` delta in LR) and keep the image relocation-free.
 - **Data alignment.**  `rcc_arch_data_align()` is 16 on RV32 and 32 on ARM; the
   ARM MPU's smallest region is 32 bytes, and a 16-aligned arena made the first
   words of the data segment land in the read-only code region.
 - **Division.**  RV32 uses `div/divu/rem/remu` for variable divisors;
-  Thumb-2 uses `sdiv`+`mls`.  Inside loops, compile-time non-zero constant
+  Thumb-2 uses `sdiv`+`mls`, or an unsigned `umull` reciprocal for a
+  non-negative loop induction operand with a non-power-of-two constant
+  divisor.  Thumb-2 also skips the `sdiv` zero guard when a compile-time
+  constant divisor is known.  Inside loops, compile-time non-zero constant
   divisors are strength-reduced: `/` and `%` by `?1`, power-of-two shifts,
   and a 32-bit reciprocal multiply-high for other constants.  A canonical
   non-negative `for` induction operand uses the ceil reciprocal directly,
@@ -163,6 +166,16 @@ register has to survive another call; non-canonical images fall back to
   registers a function actually uses: RV32 drops unused `sw`/`lw` prologue
   entries, while Thumb pushes/pops a subset (using the 16-bit form when only
   `r4..r7` are live).  This cuts `bigir`/`hugeir` native text by about 26–40%.
+- **Thumb-2 backend.**  RIR 0..7 live in callee-saved `r4..r10` and `r12`
+  (`r11` holds `data_g`; helpers preserve `r12`).  Operands and destinations
+  use those registers directly, immediates fold into add/sub/compare forms,
+  and global/array accesses use `r11` or scaled-index `ldr`/`str` instead of
+  repeated PC-relative address materialisation.  It shares the canonical-loop
+  bounds-check elision, rotates simple `for` loops to bottom-tested form with
+  inner loops preferred, aligns function entries and loop headers to 4 bytes,
+  sizes 8-byte-aligned frames only for touched stack slots/spills, returns
+  simple argument guards from `r0` before the prologue, and fuses simple
+  single-argument producers, final return producers and `LOADA`+consumer pairs.
 - **Global addressing and bounds checks.**  RV32 reserves `tp` as the fixed
   `data_g` base instead of materialising it at every access, and reaches the
   arena, argument buffer, stat buffer and argc slot via fixed `tp`-relative
@@ -192,7 +205,11 @@ result directly in `a0`.  A same-board ESP32-C3 A/B measured `benchloop`
 458 -> 327 ms; recursive `fib(24)` is now 18 ms (host-built images, same board
 session).  On TinyOS `bench/bench.c` on the same C3 the four kernels now
 measure `fib` 18, `loop` 15-16, `array` 32 and `div` 17 ms; the `bench.c`
-native image is 1,500 B.
+native image is 1,500 B.  On RP2350 (Raspberry Pi Pico 2, 150 MHz) the
+same `bench/bench.c` with the current toolchain measures: Cortex-M33 Thumb-2
+`rcc` `fib` 16, `loop` 17-18, `array` 25-26, `div` 20 ms; Hazard3 RV32 `rcc`
+`fib` 15, `loop` 16, `array` 24-26, `div` 13 ms.  The Thumb-2 backend started
+at 37 / 43-44 / 111 / 43-44 ms before this round.
 
 ## Limits
 

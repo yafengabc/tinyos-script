@@ -78,7 +78,10 @@ The C tests write extensionless images and let `rvm` detect them by the
   end-pointer condition, hoists loop-constant reciprocal magic out of loops,
   packs minimal stack frames, returns simple argument guards before the
   prologue, and inlines the epilogue at the early return of two-return
-  functions.
+  functions.  The Thumb-2 backend uses `r4..r10`/`r12` directly with `r11` as
+  a fixed data base, elides canonical array bounds checks, rotates/aligns hot
+  loops, fuses call-argument/return/load-consumer sequences and uses
+  reciprocal `umull` magic for loop constant division.
 - Strings: `char[]` byte arrays and `string` variables in a 1 KiB mutable
   arena, with `strlen`, `strcmp`, `strlcpy`, `strlcat`, `atoi`, `print` and
   `printf("%s")`.  String parameters and string returns are supported.
@@ -117,6 +120,20 @@ with TinyOS building `rvm` at `-O2` via `user/rvm/opt`; the previous lazy-PC
 commit measured 309 ms and 8576 ms, the remote `335cb8e` cleanup measured
 306 ms and 9529 ms, and before that the same board measured 390 ms and
 15,647 ms.
+
+### RP2350 dual-architecture baseline (Raspberry Pi Pico 2, 150 MHz)
+
+Same `bench/bench.c` compiled on-board with the current `csc/rcc`; values are
+ms for the single-threaded kernels.  The board can be reflashed between the
+Cortex-M33 and Hazard3 images (`configs/rpi-pico2-rir.conf` and
+`configs/rpi-pico2-rv32-rir.conf`).
+
+| kernel | M33 Thumb-2 `rvm` | M33 Thumb-2 `rcc` | Hazard3 `rvm` | Hazard3 RV32 `rcc` |
+|---|---:|---:|---:|---:|
+| `fib(24)` | 168 | **16** | 167 | **15** |
+| `loop` (300k) | 232 | **17-18** | 230 | **16** |
+| `array` (256x1000x2) | 380 | **25-26** | 395 | **24-26** |
+| `div` (200k `% 7`) | 148 | **20** | 169 | **13** |
 
 ## Roadmap
 
