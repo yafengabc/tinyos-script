@@ -1776,6 +1776,67 @@ static int t2_try_fused_load(int fid, int pc, int tail_pc)
     return 1;
 }
 
+/* Fuse a hoisted-magic constant modulo feeding an immediate ADD:
+ *   d = a % C; dst = other + d
+ * becomes
+ *   q = high32(a * magic) >> sh
+ *   dst = other + a; dst = dst - q*C   (using MLS)
+ * which removes the separate multiply/subtract/add sequence. */
+static int t2_try_fused_mod_add(int fid, int pc, int tail_pc, int *skip_out)
+{
+    int op = ir_op(pc), a, b, d, cval, a2, b2, d2, other, ra, rs, target;
+    uint32_t dabs, magic;
+    int sh;
+
+    if (op != R_MOD || pc + 1 >= func_end[fid] || pc + 1 == tail_pc)
+        return 0;
+    if (!t2_magic_ok || !t2_const_value(fid, pc, ir_b(pc), &cval) ||
+        cval == 0)
+        return 0;
+    dabs = cval < 0 ? (0u - (uint32_t)cval) : (uint32_t)cval;
+    if ((dabs & (dabs - 1u)) == 0)
+        return 0;
+    t2_udiv_magic(dabs, &magic, &sh);
+    if (magic != t2_magic_value ||
+        pc < t2_magic_header || pc > t2_magic_back)
+        return 0;
+    a = ir_a(pc);
+    if (!t2_operand_nonnegative(fid, pc, a))
+        return 0;
+    if (ir_op(pc + 1) != R_ADD || t2_pc_has_branch_target(fid, pc + 1))
+        return 0;
+    a2 = ir_a(pc + 1);
+    b2 = ir_b(pc + 1);
+    d2 = ir_d(pc + 1);
+    d = ir_d(pc);
+    if (a2 == d)
+        other = b2;
+    else if (b2 == d)
+        other = a2;
+    else
+        return 0;
+    if (other == d || !t2_into_supported(R_ADD))
+        return 0;
+    if (t2_reg_live_at(fid, pc + 2, d))
+        return 0;
+    ra = t2_reg(a, 0);
+    e_umull(2, 3, ra, 0);
+    if (sh)
+        e_lsr_imm(3, 3, sh);
+    if (other >= VREG_IN_REG) {
+        e_ldr_imm(2, ARM_SP, 4 * (other - VREG_IN_REG));
+        rs = 2;
+    } else {
+        rs = vreg_phys(other);
+    }
+    target = t2_dst_reg(d2, 2);
+    e_add_reg(target, rs, ra);
+    e_mls(target, 3, 1, target);       /* r1 still holds hoisted divisor */
+    t2_store_dst(d2, target);
+    *skip_out = pc + 1;
+    return 1;
+}
+
 static int t2_try_fused_arg(int fid, int pc)
 {
     int op = ir_op(pc), df, d, a, i, vals[4];
@@ -2145,7 +2206,7 @@ static void t2_magic_plan(int fid)
 
 static void emit_function(int fid)
 {
-    int pc, skip_arg = -1, skip_load = -1, skip_call = -1, tail_d = -1;
+    int pc, skip_arg = -1, skip_load = -1, skip_call = -1, skip_mod = -1, tail_d = -1;
     uint16_t save = (uint16_t)(func_used_mask(fid) & 0xff);
     int epi = new_label();
     int tail_pc = t2_tail_ret_fuse(fid, &tail_d);
@@ -2193,7 +2254,8 @@ static void emit_function(int fid)
             bind_label(l);
         if (fast >= 0 && pc <= fast + 1)
             continue;
-        if (pc == skip_arg || pc == skip_load || pc == skip_call)
+        if (pc == skip_arg || pc == skip_load || pc == skip_call ||
+            pc == skip_mod)
             continue;
         if (t2_rot_active && pc == t2_rot_exit - 1) {
             int ra = t2_reg(t2_rot_idx, 0), rb = t2_reg(t2_rot_bound, 1);
@@ -2228,6 +2290,8 @@ static void emit_function(int fid)
             skip_load = pc + 1;
             continue;
         }
+        if (t2_try_fused_mod_add(fid, pc, tail_pc, &skip_mod))
+            continue;
         emit_insn(fid, pc);
     }
     emit_epilogue(fid, frame, save);

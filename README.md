@@ -85,7 +85,8 @@ The C tests write extensionless images and let `rvm` detect them by the
   a fixed data base, elides canonical array bounds checks, rotates/aligns hot
   loops, fuses call-argument/return/call-result/load-consumer sequences and
   uses reciprocal `umull` magic for loop constant division, hoisting the magic
-  and divisor into `r0`/`r1` when the loop body is scratch-safe.
+  and divisor into `r0`/`r1` when the loop body is scratch-safe, and folds a
+  modulo feeding an `ADD` into `add + mls`.
 - Strings: `char[]` byte arrays and `string` variables in a 1 KiB mutable
   arena, with `strlen`, `strcmp`, `strlcpy`, `strlcat`, `atoi`, `print` and
   `printf("%s")`.  String parameters and string returns are supported.
@@ -138,7 +139,7 @@ Cortex-M33 and Hazard3 images (`configs/rpi-pico2-rir.conf` and
 | `fib(24)` | 168 | **15-16** | 167 | **15** |
 | `loop` (300k) | 232 | **15** | 230 | **12-13** |
 | `array` (256x1000x2) | 380 | **19** | 395 | **19** |
-| `div` (200k `% 7`) | 148 | **14** | 169 | **11** |
+| `div` (200k `% 7`) | 148 | **11-12** | 169 | **11** |
 
 ## Roadmap
 

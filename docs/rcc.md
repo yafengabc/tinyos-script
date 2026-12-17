@@ -176,7 +176,9 @@ register has to survive another call; non-canonical images fall back to
   sizes 8-byte-aligned frames only for touched stack slots/spills, returns
   simple argument guards from `r0` before the prologue, and fuses simple
   single-argument producers, final return producers, call-result consumers and
-  `LOADA`+consumer pairs.  For scratch-safe arithmetic loops, constant
+  `LOADA`+consumer pairs.  A hoisted-magic constant `%` feeding an immediate
+  `ADD` uses `add + mls` to fold the quotient multiply/subtract into the
+  accumulation.  For scratch-safe arithmetic loops, constant
   reciprocal magic and the divisor are hoisted to `r0`/`r1`, while `csc`'s 2x
   loop unroll halves the per-iteration compare/branch overhead on both
   backends.
@@ -212,7 +214,7 @@ measure `fib` 18, `loop` 15-16, `array` 32 and `div` 17 ms; the `bench.c`
 native image is 1,668 B (C3 figures above predate the 2x loop-unroll pass).
 On RP2350 (Raspberry Pi Pico 2, 150 MHz) the same `bench/bench.c` with the
 current toolchain measures: Cortex-M33 Thumb-2 `rcc` `fib` 15-16, `loop` 15,
-`array` 19, `div` 14 ms; Hazard3 RV32 `rcc` `fib` 15, `loop` 12-13,
+`array` 19, `div` 11-12 ms; Hazard3 RV32 `rcc` `fib` 15, `loop` 12-13,
 `array` 19, `div` 11 ms.  The Thumb-2 backend started at
 37 / 43-44 / 111 / 43-44 ms before this optimization sequence.
 
