@@ -2,6 +2,8 @@
 
 Standalone RIR8 compiler/VM toolchain for TinyOS scripting:
 
+What is RIR8? It is a register-based intermediate representation (IR). It was originally named RIR, then renamed RIR2. Later, the naming convention switched to instruction length: for example, RIR8 refers to 8-byte fixed-length instructions (the old RIR2/RIR3 were 20 bytes).
+
 ```text
 source.c --csc--> RIR8 image --rvm--> run (small, portable VM)
                               \--rcc--> native ELF/LZ4TOS (RV32 / Thumb-2 / Thumb-1)
