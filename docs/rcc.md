@@ -209,13 +209,26 @@ argument passing, prologue trimming and fused call/return producers,
 base guard returns before the prologue, and its recursive tail produces the
 result directly in `a0`.  A same-board ESP32-C3 A/B measured `benchloop`
 458 -> 327 ms; recursive `fib(24)` is now 18 ms (host-built images, same board
-session).  On TinyOS `bench/bench.c` on the same C3 the four kernels now
-measure `fib` 18, `loop` 15-16, `array` 32 and `div` 17 ms; the `bench.c`
-native image is 1,844 B (C3 figures above predate the loop-unroll pass).
-On RP2350 (Raspberry Pi Pico 2, 150 MHz) the same `bench/bench.c` with the
-current toolchain measures: Cortex-M33 Thumb-2 `rcc` `fib` 15-16, `loop` 13,
-`array` 16-17, `div` 10-11 ms; Hazard3 RV32 `rcc` `fib` 14-15, `loop` 10-11,
-`array` 15-16, `div` 10 ms.  The Thumb-2 backend started at
+session).  On TinyOS `bench/bench.c` on the same C3 the four kernels measured
+`fib` 18, `loop` 15-16, `array` 32 and `div` 17 ms at that point; the
+`bench.c` native image is 1,844 B (the C3 figures above predate the
+loop-unroll pass).  On RP2350 (Raspberry Pi Pico 2, 150 MHz), the current
+calibrated means from `bench/bench.c` (7 runs, all four checksums verified;
+device timebases calibrated against the host wall clock to within 0.06%) are:
+
+| kernel | M33 Thumb-2 `rcc` | M33 `clang -O2` | Hazard3 RV32 `rcc` | Hazard3 `clang -O2` |
+|---|---:|---:|---:|---:|
+| `fib(24)` | 15.0 | 13.0 | 14.6 | 14.6 |
+| `loop` (300,000) | 13.0 | 9.0 | 10.7 | 15.3 |
+| `array` (256x1000x2) | 16.6 | 9.7 | 16.1 | 15.3 |
+| `div` (200,000 `% 7`) | 10.0 | 33.0 | 9.9 | 20.3 |
+
+TinyGo 0.42 (`-target=pico2`, default `-opt=z`) measured
+12.0 / 14.0 / 24.0 / 18.0 ms on M33 and 11.0 / 8.0 / 7.0 / 26.0 ms with
+`-opt=2`.  MicroPython 1.29.0 measured 1096.9 / 1219.9 / 2014.7 / 695.0 ms
+bytecode and 634.8 / 530.1 / 1148.5 / 367.3 ms with `@micropython.native`
+on M33.  The full bilingual comparison and time-base calibration method are
+in the repository README.  The Thumb-2 backend started at
 37 / 43-44 / 111 / 43-44 ms before this optimization sequence.
 
 ## Limits

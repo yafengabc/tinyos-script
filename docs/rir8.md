@@ -179,21 +179,44 @@ end-to-end through RV32 QEMU (`csc -> rvm` and `csc -> rcc -> native` with
 and Thumb-2 native outputs for both argv forms were checked against `rvm` for
 the same argument vector.
 
-## Board measurements (ESP32-C3, `esp32c3-rir.conf`)
+## Board measurements (RP2350, 150 MHz)
 
-Measured on the board with host-compiled images sent by `tosput`; `rvm` is
-built at `-O2` (`user/rvm/opt`).  Each row uses `rvm -r <reps> <image>`
+Current `main` calibrated means from `bench/bench.c` (7 runs, all four
+checksums verified; device timebases calibrated against the host wall clock
+to within 0.06%):
+
+| kernel | M33 `rvm` | M33 Thumb-2 `rcc` | Hazard3 `rvm` | Hazard3 RV32 `rcc` |
+|---|---:|---:|---:|---:|
+| `fib(24)` | 167.3 | 15.0 | 166.9 | 14.6 |
+| `loop` (300,000) | 187.6 | 13.0 | 188.3 | 10.7 |
+| `array` (256x1000x2) | 378.7 | 16.6 | 387.0 | 16.1 |
+| `div` (200,000 `% 7`) | 133.3 | 10.0 | 151.0 | 9.9 |
+
+For context on the same board, `clang -O2` measured 13.0 / 9.0 / 9.7 / 33.0 ms
+on M33 and 14.6 / 15.3 / 15.3 / 20.3 ms on RV32; TinyGo 0.42 default
+`-opt=z` measured 12.0 / 14.0 / 24.0 / 18.0 ms on M33 (`-opt=2`:
+11.0 / 8.0 / 7.0 / 26.0 ms); MicroPython 1.29.0 measured
+1096.9 / 1219.9 / 2014.7 / 695.0 ms bytecode and 634.8 / 530.1 / 1148.5 /
+367.3 ms with `@micropython.native` on M33.  The full bilingual comparison
+and calibration notes are in the repository README.
+
+## Historical ESP32-C3 measurements (`esp32c3-rir.conf`)
+
+These earlier C3 measurements are retained as historical context; they were
+not re-run for the current RP2350 comparison.  They were taken on the board
+with host-compiled images sent by `tosput`; `rvm` is built at `-O2`
+(`user/rvm/opt`).  Each row uses `rvm -r <reps> <image>`
 (160 MHz, 1 ms `uptime()` resolution); times are the board's `exec_ms`, with
 per-rep in parentheses.
 
-| case | `335cb8e` dispatch cleanup | current |
+| case | `335cb8e` dispatch cleanup | later C3 build |
 |---|---:|---:|
 | recursive `fib(24)` | 306 ms | 205 ms (~33% faster) |
 | 10,000,000-iteration `benchloop` | 9529 ms | 4256 ms (~55% faster) |
 
-The current `fib(24)` and `benchloop` runs both report
+The later build's `fib(24)` and `benchloop` runs both report
 `page_miss=1 chunk_miss=1`.  A same-board re-measure of `335cb8e` gave
-311 ms and 9690 ms per rep; the current path removes the per-instruction
+311 ms and 9690 ms per rep; that build removes the per-instruction
 `pc++` and opcode-range branch, precomputes in-chunk branch offsets, folds
 hot loop/call/return sequences into single decoded records, and resumes
 same-chunk returns from packed chunk-offset return addresses.  The recursive
@@ -205,7 +228,7 @@ frame indexing is a single shift.  The board also matched host output on
 `fib24` (205 ms), `bloop3` (427 ms), `bigir` (9 ms, `page_miss=12
 chunk_miss=27`) and `hugeir` (14 ms, `page_miss=17 chunk_miss=35`), covering
 cross-chunk branches, calls and refills.  The
-decoded-chunk cache still keeps large multi-page cases about 4x faster than
+decoded-chunk cache still kept large multi-page cases about 4x faster than
 mainline RIR2, and the 20-byte decoded `RIR` layout is why the window is now
 32 KiB instead of the earlier 28 KiB; only about 196 bytes remain before the
 next 4 KiB window step.  A board build also caught a target-only issue: the

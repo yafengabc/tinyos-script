@@ -13,6 +13,8 @@ source.c --csc--> RIR8 image --rvm--> run
   codes, role as the golden model.
 - [`rcc.md`](rcc.md) — the native backend: backend selection, ELF/LZ4TOS
   layout, RV32 and Thumb-2/Thumb-1 ABIs, code generation, limits and testing.
+- [`../README.md`](../README.md) — project overview and calibrated RP2350
+  benchmark comparisons (Cortex-M33 and Hazard3; clang, TinyGo, MicroPython).
 - [`rir8.md`](rir8.md) — RIR8 encoding, wide records, chunk/page cache,
   limits, measurements and command-line arguments.
 
