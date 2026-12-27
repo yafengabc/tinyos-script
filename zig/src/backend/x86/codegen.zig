@@ -3018,8 +3018,21 @@ fn emitInst(e: *Asm, prog: *const ir.Program, f: *const ir.Function, fi: u32, ii
             // Already written by the producing instruction (see `dl`).
             if (ii < e.inl.len and (e.inl[ii] & 8) != 0) return;
             if (locOf(e, ins.a)) |r| {
+                const home = loc_pool32[r];
+                // Name the source instead of staging it through the value slot
+                // and eax: `t = 0` was `mov [slot],0` + `mov eax,[slot]` +
+                // `mov r12d,eax` -- three instructions for one literal, once per
+                // loop-body declaration in b_sw/b_swp.
+                if (constI32(e, f, ins.b)) |c| {
+                    e.emit("  mov {s}, {d}\n", .{ home, c });
+                    return;
+                }
+                if (aluRegOf(e, f, ins.b)) |rb| {
+                    if (!std.mem.eql(u8, home, rb)) e.emit("  mov {s}, {s}\n", .{ home, rb });
+                    return;
+                }
                 vload(e, "eax", ins.b);
-                e.emit("  mov {s}, eax\n", .{loc_pool32[r]});
+                e.emit("  mov {s}, eax\n", .{home});
                 return;
             }
             var membuf: [48]u8 = undefined;
