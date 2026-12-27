@@ -25,6 +25,7 @@ const peep = @import("peep.zig");
 const licm = @import("licm.zig");
 const reassoc = @import("reassoc.zig");
 const fwd = @import("fwd.zig");
+const fmtfold = @import("fmtfold.zig");
 const asmz = @import("asmz.zig");
 const coff = @import("coff.zig");
 const pe = @import("pe.zig");
@@ -130,6 +131,7 @@ fn compileInto(io: Io, arena: std.mem.Allocator, prog: *ir.Program, paths: []con
         }
     }
     if (!licm.disabled) for (prog.funcs[0..prog.nfuncs]) |*f| licm.run(f);
+    if (!fmtfold.disabled) fmtfold.run(prog);
     return true;
 }
 
@@ -404,6 +406,8 @@ pub fn main(init: std.process.Init) !void {
             pe.gc_enabled = false;
         } else if (std.mem.eql(u8, a, "--reloc")) {
             pe.emit_reloc = true;
+        } else if (std.mem.eql(u8, a, "--no-fmtfold")) {
+            fmtfold.disabled = true;
         } else if (std.mem.eql(u8, a, "--gc-report")) {
             pe.gc_verbose = true;
         } else if (std.mem.eql(u8, a, "--float-fmt")) {
