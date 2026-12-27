@@ -3743,3 +3743,61 @@ b_fn 五次全慢 2.3%、b_sort 快 1.6% —— 又是**代码落点彩票**，�
 以后以 HEAD 产物为准（本轮生成 `out-cmp\h_*.exe`）。体积仍逐项相同。
 
 四关（HEAD 状态）：cmp_flow ALL MATCH、e2e 92/92、e2e -Separate 92/92、verify_bench 21/21。
+
+
+### 8.49 换路子：先建 LLVM 那套分析层（CFG / 支配树 / 支配深度）
+
+§8.48 证明"少 1–2 条指令"这条线到顶了。继续走就得按 LLVM 的分层来：
+
+| 层次 | LLVM | 我们现在 |
+|---|---|---|
+| 分析 | `DominatorTree` / `PostDominatorTree` / `LoopInfo` / `MemorySSA` | **无**（后端直接按 `.s` 文本猜活跃性） |
+| 中端 | `PromoteMemoryToRegister`(mem2reg) → SSA → `InstCombine`/`GVN`/`LICM` | 只有 `fwd`/`reassoc`/`licm`（有，但默关注销）等零散 pass |
+| 寄存器分配 | SSA 上做 live interval + greedy | `prepLocals` 在 asm 文本上按"槽"贪心发 7 个 callee-saved |
+| 机器层 | `MachineSink` / `MachineBlockPlacement` / `AlignLoops` | 只有循环头对齐（`align_loops=5`，32 B，已有） |
+
+`b_fn` 的 join 槽问题就在第一行：**没有支配关系，就分不清"这是 phi 还是单前驱直通"**，
+只能一律落到内存。所以先把分析层补上。
+
+#### 8.49.1 新增 `zig/src/ir/dom.zig`
+
+- `Cfg.build(alloc, f)`：从终结符（`br` 的 `target`、`brcond` 的 `target`/`target2`）建
+  `succs`/`preds`（含不可达块指向的边），显式栈 DFS 出逆后序 `rpo` + `rpo_num`，
+  再用 Cooper–Harvey–Kennedy 迭代求 `idom`，最后一趟 RPO 算 `depth`。
+- `Cfg.dominates(a, b)`、`Cfg.intersect`；`Cfg.deinit()` 释放全部切片。
+- 新命令 `zsc cfg file.c`：逐函数打印块、rpo 号、idom、depth、preds、succs，汇合点标 `<- join`，
+  并统计 `N blocks, M joins`。
+
+#### 8.49.2 验证
+
+- **不变量检查**（定义式：`idom[b]` 必须支配 `b` 的每个可达前驱；`depth[idom]+1 == depth[b]`；
+  `rpo[idom] < rpo[b]`）：7 个基准共 **145 块 / 22 个汇合点 / 3 个不可达块，0 违例**。
+- 代码生成完全没动：7 个 exe 与 HEAD 产物**逐字节相同**（`out-cmp\dm_*.exe` vs `h_*.exe`）。
+- `cmp_flow` ALL MATCH。
+
+#### 8.49.3 顺手量出来的两个事实（决定了 mem2reg 怎么写）
+
+`zsc cfg ..\bench\b_fn.c`：
+
+```
+func main: 30 blocks, 4 joins
+  bb5  idom bb4 depth 3 preds 4 16            <- join
+  bb8  idom bb6 depth 5 preds 6 23            <- join
+  bb16 idom bb6 depth 5 preds 8 10 11 13 14 24 26 28  <- join
+  bb23 unreachable
+```
+
+1. **switch 汇合点 bb16 有 8 个前驱、idom 是 bb6（循环体头）** —— 这是货真价实的 phi，
+   `.L1_29` 那 4 次存载就在这里。之前猜"可能单前驱"被否掉：必须上 phi 才能收掉。
+2. **bb23 不可达**（lowering 留下的死块）。mem2reg 前必须先做 `removeUnreachableBlocks`
+   （LLVM 的 `-simplifycfg` 同款前置），否则 phi 会多出一条来自死块的入边。
+
+#### 8.49.4 下一步（按 LLVM 的层次顺序）
+
+1. `removeUnreachableBlocks`（用 `rpo_num == NO_BLOCK` 判）。
+2. **mem2reg**：`alloca` 只被 `load/store` 用（无 `gep`/`store` 取地址逃逸）→ 按 `idom` 重命名，
+   汇合点按支配边界插 `phi`；IR 加 `Op.phi`，入边值按前驱顺序存（`Inst.args` + 前驱数组）。
+3. **phi 感知的寄存器分配**：phi 的并行拷贝落点优先给 bhome 寄存器，实现"边上一个 mov"
+   而不是"一个槽两次访存"。
+4. 之后再谈 GVN / 向量化。
+

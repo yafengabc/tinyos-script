@@ -18,6 +18,7 @@ const astm = @import("c/ast.zig");
 const pp_mod = @import("c/pp.zig");
 const parser_mod = @import("c/parser.zig");
 const ir = @import("ir/ir.zig");
+const dom = @import("ir/dom.zig");
 const lower_mod = @import("ir/lower.zig");
 const interp = @import("ir/interp.zig");
 const x64 = @import("backend/x86/codegen.zig");
@@ -77,6 +78,7 @@ pub fn main(init: std.process.Init) !void {
     // ---- legacy subcommands -------------------------------------------
     const cmd = args[1];
     if (std.mem.eql(u8, cmd, "pp") or std.mem.eql(u8, cmd, "ir") or
+        std.mem.eql(u8, cmd, "cfg") or
         std.mem.eql(u8, cmd, "interp") or std.mem.eql(u8, cmd, "asm"))
     {
         return legacy(io, arena, args);
@@ -424,6 +426,14 @@ fn legacy(io: Io, arena: std.mem.Allocator, args: []const []const u8) !void {
         for (g_prog.funcs[0..g_prog.nfuncs]) |f| total_inst += f.ninst;
         const buf = try arena.alloc(u8, @max(@as(usize, 4 << 20), total_inst * 80 + (1 << 20)));
         const text = ir.dump(&g_prog, buf);
+        Io.File.stdout().writeStreamingAll(io, text) catch {};
+        return;
+    }
+    if (std.mem.eql(u8, cmd, "cfg")) {
+        var total_inst: usize = 0;
+        for (g_prog.funcs[0..g_prog.nfuncs]) |f| total_inst += f.ninst;
+        const buf = try arena.alloc(u8, @max(@as(usize, 8 << 20), total_inst * 160 + (1 << 20)));
+        const text = dom.dumpCfg(&g_prog, buf);
         Io.File.stdout().writeStreamingAll(io, text) catch {};
         return;
     }
