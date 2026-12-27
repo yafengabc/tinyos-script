@@ -6,7 +6,7 @@
 //! be linked later without any binutils.
 
 const std = @import("std");
-const asmz = @import("../backend/x86/asm.zig");
+const om = @import("module.zig");
 
 pub const REL32: u16 = 0x0004;
 pub const ADDR64: u16 = 0x0001;
@@ -26,7 +26,7 @@ fn alignUp(v: usize, a: usize) usize {
     return (v + a - 1) & ~(a - 1);
 }
 
-pub fn build(alloc: std.mem.Allocator, obj: *const asmz.Object) ![]u8 {
+pub fn build(alloc: std.mem.Allocator, obj: *const om.Object) ![]u8 {
     var ntext_rel: usize = 0;
     var ndata_rel: usize = 0;
     var i: usize = 0;
@@ -152,13 +152,13 @@ fn rd32(buf: []const u8, at: usize) u32 {
 
 pub const ReadError = error{ BadCoff, OutOfMemory, Unsupported };
 
-pub fn read(alloc: std.mem.Allocator, data: []const u8, name: []const u8) ReadError!asmz.Object {
+pub fn read(alloc: std.mem.Allocator, data: []const u8, name: []const u8) ReadError!om.Object {
     if (data.len < HDR or rd16(data, 0) != 0x8664) return error.BadCoff;
     const nsec = rd16(data, 2);
     const sym_off = rd32(data, 8);
     const nsyms = rd32(data, 12);
-    var obj = asmz.Object{ .name = name };
-    obj.syms = try alloc.alloc(asmz.Sym, nsyms);
+    var obj = om.Object{ .name = name };
+    obj.syms = try alloc.alloc(om.Sym, nsyms);
     obj.nsyms = 0;
 
     // symbols (their order defines relocation indices)
@@ -186,7 +186,7 @@ pub fn read(alloc: std.mem.Allocator, data: []const u8, name: []const u8) ReadEr
             nm = data[p..e];
         }
         const secno: i16 = @bitCast(rd16(data, p + 12));
-        const kind: asmz.SymKind = if (secno == 0) .undef else if (secno == 1) .text else .data;
+        const kind: om.SymKind = if (secno == 0) .undef else if (secno == 1) .text else .data;
         obj.syms[si] = .{ .name = nm, .kind = kind, .off = rd32(data, p + 8), .global = data[p + 16] == C_EXT };
         si += data[p + 17]; // skip aux records
     }
@@ -221,7 +221,7 @@ pub fn read(alloc: std.mem.Allocator, data: []const u8, name: []const u8) ReadEr
                 const off = rd32(data, rp);
                 const symi = rd32(data, rp + 4);
                 const ty = rd16(data, rp + 8);
-                const kind: asmz.RelKind = if (ty == REL32) .rel32 else if (ty == ADDR64) .abs64 else return error.Unsupported;
+                const kind: om.RelKind = if (ty == REL32) .rel32 else if (ty == ADDR64) .abs64 else return error.Unsupported;
                 var add: i64 = 0;
                 if (kind == .rel32) {
                     add = @as(i64, @as(i32, @bitCast(rd32(data, raw_off + off))));

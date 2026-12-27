@@ -7,58 +7,15 @@
 const std = @import("std");
 const pool = @import("../../util/pool.zig");
 
-pub const Sec = enum(u8) { text, data };
-pub const RelKind = enum(u8) { rel32, abs64 };
-pub const SymKind = enum(u8) { undef, text, data };
-
-pub const Sym = struct {
-    name: []const u8,
-    kind: SymKind = .undef,
-    off: u32 = 0,
-    global: bool = false,
-};
-
-pub const Rel = struct {
-    sec: Sec,
-    off: u32,
-    kind: RelKind,
-    sym: u32,
-    addend: i64 = 0,
-};
-
-pub const Object = struct {
-    name: []const u8 = "",
-    text: []u8 = &.{},
-    ntext: usize = 0,
-    data: []u8 = &.{},
-    ndata: usize = 0,
-    syms: []Sym = &.{},
-    nsyms: usize = 0,
-    rels: []Rel = &.{},
-    nrels: usize = 0,
-
-    pub fn addSym(self: *Object, alloc: std.mem.Allocator, s: Sym) ?u32 {
-        if (!pool.ensure(Sym, alloc, &self.syms, self.nsyms, self.nsyms + 1)) return null;
-        self.syms[self.nsyms] = s;
-        self.nsyms += 1;
-        return @intCast(self.nsyms - 1);
-    }
-
-    pub fn findSym(self: *Object, name: []const u8) ?u32 {
-        var i: u32 = 0;
-        while (i < self.nsyms) : (i += 1) {
-            if (std.mem.eql(u8, self.syms[i].name, name)) return i;
-        }
-        return null;
-    }
-
-    pub fn addRel(self: *Object, alloc: std.mem.Allocator, r: Rel) bool {
-        if (!pool.ensure(Rel, alloc, &self.rels, self.nrels, self.nrels + 1)) return false;
-        self.rels[self.nrels] = r;
-        self.nrels += 1;
-        return true;
-    }
-};
+// The section/symbol/reloc model is shared with the object writers; see
+// `obj/module.zig`.  Re-exported so existing callers keep working.
+const objmod = @import("../../obj/module.zig");
+pub const Sec = objmod.Sec;
+pub const RelKind = objmod.RelKind;
+pub const SymKind = objmod.SymKind;
+pub const Sym = objmod.Sym;
+pub const Rel = objmod.Rel;
+pub const Object = objmod.Object;
 
 const Size = enum(u8) { none = 0, b8 = 1, b16 = 2, b32 = 4, b64 = 8 };
 

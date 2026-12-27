@@ -28,10 +28,15 @@ const fwd = @import("ir/pass/fwd.zig");
 const fmtfold = @import("ir/pass/fmtfold.zig");
 const inl = @import("ir/pass/inl.zig");
 const asmz = @import("backend/x86/asm.zig");
+const backend = @import("backend/mod.zig");
 const coff = @import("obj/coff.zig");
 const pe = @import("obj/pe.zig");
 
 var g_prog: ir.Program = undefined;
+
+/// Selected backend.  Only `x86_64-windows` exists today; `--target=` picks one
+/// through `backend/mod.zig`, so the rest of the driver never names an ISA.
+var target: backend.Target = .x86_64_windows;
 
 const runtime_src = @embedFile("runtime/runtime.c");
 
@@ -190,7 +195,7 @@ fn emitAsm(arena: std.mem.Allocator, prog: *const ir.Program, out: *[]const u8) 
     var total_inst: usize = 0;
     for (prog.funcs[0..prog.nfuncs]) |f| total_inst += f.ninst;
     const buf = arena.alloc(u8, @max(@as(usize, 8 << 20), total_inst * 128 + (4 << 20))) catch return false;
-    const r = x64.emitProgram(prog, buf);
+    const r = backend.get(target).emitText(prog, buf);
     if (!r.ok) {
         diag("zsc", 0, "asm output buffer overflow");
         return false;
@@ -200,16 +205,7 @@ fn emitAsm(arena: std.mem.Allocator, prog: *const ir.Program, out: *[]const u8) 
 }
 
 fn assembleText(arena: std.mem.Allocator, name: []const u8, text: []const u8, out: *asmz.Object) bool {
-    var a = asmz.Asm.init(arena);
-    if (!a.assemble(name, text)) {
-        if (a.err_note.len != 0)
-            std.debug.print("zsc: {s}:{d}: assembler: {s} [{s}]\n", .{ name, a.err_line, a.err_msg, a.err_note })
-        else
-            std.debug.print("zsc: {s}:{d}: assembler: {s}\n", .{ name, a.err_line, a.err_msg });
-        return false;
-    }
-    out.* = a.obj;
-    return true;
+    return backend.get(target).assemble(arena, name, text, out);
 }
 
 fn objectFromProgram(arena: std.mem.Allocator, prog: *const ir.Program, name: []const u8) ?asmz.Object {
@@ -401,6 +397,12 @@ pub fn main(init: std.process.Init) !void {
             // Debug: write the link-mode assembly (one Program for all TUs)
             // somewhere, since -S compiles each TU on its own.
             dump_asm = a["--dump-asm=".len..];
+        } else if (std.mem.startsWith(u8, a, "--target=")) {
+            const want = a["--target=".len..];
+            target = backend.parseTarget(want) orelse {
+                std.debug.print("zsc: unsupported target '{s}' (have: x86_64-windows)\n", .{want});
+                std.process.exit(2);
+            };
         } else if (std.mem.eql(u8, a, "--no-inl")) {
             inl.disabled = true;
         } else if (std.mem.eql(u8, a, "--no-inl-prune")) {

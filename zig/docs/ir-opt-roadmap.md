@@ -14,7 +14,7 @@
 
 ## 1. 现状基线（代码事实）
 
-### 1.1 IR 形态（`src/ir.zig`）
+### 1.1 IR 形态（`src/ir/ir.zig`）
 
 | 项 | 事实 |
 |---|---|
@@ -25,7 +25,7 @@
 | **缺** | **`Block` 没有 params（无 phi）**；局部变量全是 `alloca` + `load`/`store` |
 | 聚合 | 无 struct/array 类型，走 `gep` + 字节偏移 |
 
-### 1.2 后端形态（`src/x64.zig`）
+### 1.2 后端形态（`src/backend/x86/codegen.zig`）
 
 | 项 | 事实 |
 |---|---|
@@ -385,7 +385,7 @@ pwsh -File .\zb_three_way_bench.ps1
 
 | # | 交付物 | 验收 |
 |---|---|---|
-| 1 | `src/ir.zig` 加 `Block.params/nparams` + 注释 + dump 支持（`zsc ir` 能打出参数） | `zsc ir` 输出含 `bb1(v20, v21):` |
+| 1 | `src/ir/ir.zig` 加 `Block.params/nparams` + 注释 + dump 支持（`zsc ir` 能打出参数） | `zsc ir` 输出含 `bb1(v20, v21):` |
 | 2 | `src/mem2reg.zig`（新文件）：`preds`、`idom`、`DF`、`rename`、边拷贝 | 单测 + 91 用例 |
 | 3 | `src/avail.zig`（P0，可并入 mem2reg.zig） | 同上 |
 | 4 | `x64.zig` 的 `prepLocals` → 值级 RA | 基准达标 |

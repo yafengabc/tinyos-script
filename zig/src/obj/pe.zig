@@ -6,7 +6,7 @@
 //! relocations, emits a `.reloc` section and writes a runnable `.exe`.
 
 const std = @import("std");
-const asmz = @import("../backend/x86/asm.zig");
+const om = @import("module.zig");
 
 pub const Error = error{ OutOfMemory, UndefinedSymbol, DuplicateSymbol, NoMain, TooBig, BadReloc };
 
@@ -121,7 +121,7 @@ fn hasFloatConv(buf: []const u8) bool {
 
 /// Does any translation unit other than the runtime mention a float conversion?
 /// Literal format strings live in `.data`, so this is a plain byte scan.
-fn scanNeedsFloat(objs: []const asmz.Object) bool {
+fn scanNeedsFloat(objs: []const om.Object) bool {
     if (float_fmt_force) |v| return v;
     for (objs) |o| {
         if (std.mem.eql(u8, o.name, "runtime.c")) continue;
@@ -138,7 +138,7 @@ fn alignUp(v: u32, a: u32) u32 {
     return (v + a - 1) & ~(a - 1);
 }
 
-fn collectFns(alloc: std.mem.Allocator, o: asmz.Object) Error![]FnInfo {
+fn collectFns(alloc: std.mem.Allocator, o: om.Object) Error![]FnInfo {
     var list: std.ArrayListUnmanaged(FnInfo) = .empty;
     var si: usize = 0;
     while (si < o.nsyms) : (si += 1) {
@@ -189,12 +189,12 @@ fn mapOff(fns: []const FnInfo, keep: []const bool, newstart: []const u32, off: u
 /// Returns freshly packed objects with remapped symbol and relocation offsets.
 fn gcObjects(
     alloc: std.mem.Allocator,
-    objs: []const asmz.Object,
+    objs: []const om.Object,
     gnames: []const []const u8,
     gdefs: []const Def,
     err_out: *[]const u8,
     need_float: bool,
-) Error![]asmz.Object {
+) Error![]om.Object {
     const nof = objs.len;
     const fns = try alloc.alloc([]FnInfo, nof);
     for (objs, 0..) |o, i| fns[i] = try collectFns(alloc, o);
@@ -209,7 +209,7 @@ fn gcObjects(
     var qf: std.ArrayListUnmanaged(usize) = .empty;
 
     const Resolve = struct {
-        fn get(ob: []const asmz.Object, nm: []const []const u8, df: []const Def, oi: usize, si: usize) ?Def {
+        fn get(ob: []const om.Object, nm: []const []const u8, df: []const Def, oi: usize, si: usize) ?Def {
             const s = ob[oi].syms[si];
             if (s.kind != .undef) return Def{ .obj = oi, .sym = si };
             return lookupGlobal(nm, df, s.name);
@@ -290,7 +290,7 @@ fn gcObjects(
     }
 
     // ---- rebuild --------------------------------------------------------
-    const out = try alloc.alloc(asmz.Object, nof);
+    const out = try alloc.alloc(om.Object, nof);
     last_gc_kept = 0;
     last_gc_dropped = 0;
     last_gc_bytes = 0;
@@ -318,7 +318,7 @@ fn gcObjects(
         }
 
         const symmap = try alloc.alloc(?u32, o.nsyms);
-        var outsyms: std.ArrayListUnmanaged(asmz.Sym) = .empty;
+        var outsyms: std.ArrayListUnmanaged(om.Sym) = .empty;
         for (o.syms[0..o.nsyms], 0..) |s, si| {
             if (s.kind == .text) {
                 if (mapOff(fns[oi], keep[oi], newstart, s.off)) |noff| {
@@ -356,7 +356,7 @@ fn gcObjects(
             }
         }
 
-        var outrels: std.ArrayListUnmanaged(asmz.Rel) = .empty;
+        var outrels: std.ArrayListUnmanaged(om.Rel) = .empty;
         for (o.rels[0..o.nrels], 0..) |r, ri2| {
             var nr = r;
             if (r.sec == .text) {
@@ -389,7 +389,7 @@ fn gcObjects(
 
 const Globals = struct { names: [][]const u8 = &.{}, defs: []Def = &.{}, n: usize = 0 };
 
-fn collectGlobals(alloc: std.mem.Allocator, objs: []const asmz.Object, err_out: *[]const u8) Error!Globals {
+fn collectGlobals(alloc: std.mem.Allocator, objs: []const om.Object, err_out: *[]const u8) Error!Globals {
     var g: Globals = .{};
     for (objs, 0..) |o, oi| {
         var si: usize = 0;
@@ -418,7 +418,7 @@ fn collectGlobals(alloc: std.mem.Allocator, objs: []const asmz.Object, err_out: 
 
 pub fn link(
     alloc: std.mem.Allocator,
-    objs_in: []const asmz.Object,
+    objs_in: []const om.Object,
     err_out: *[]const u8,
 ) Error![]u8 {
     if (!gc_enabled) {
@@ -735,7 +735,7 @@ pub fn link(
     return img;
 }
 
-fn symVA(s: asmz.Sym, text_off: u32, data_off: u32, text_va: u64, data_va: u64) u64 {
+fn symVA(s: om.Sym, text_off: u32, data_off: u32, text_va: u64, data_va: u64) u64 {
     return switch (s.kind) {
         .text => text_va + text_off + s.off,
         .data => data_va + data_off + s.off,
