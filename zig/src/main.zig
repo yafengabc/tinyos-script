@@ -370,6 +370,8 @@ pub fn main(init: std.process.Init) !void {
             x64.jumptable = true;
         } else if (std.mem.eql(u8, a, "--no-chaincmp")) {
             x64.chaincmp = false;
+        } else if (std.mem.eql(u8, a, "--no-shift-imm")) {
+            x64.no_shift_imm = true;
         } else if (std.mem.eql(u8, a, "--jt-trace")) {
             x64.jt_trace = true;
         } else if (std.mem.eql(u8, a, "--debug-pad-fold")) {

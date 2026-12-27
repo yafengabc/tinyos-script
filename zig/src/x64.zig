@@ -249,6 +249,9 @@ pub var jumptable: bool = false;
 /// Fold a `switch` compare chain into one `%val` load plus `cmp`/`je` pairs
 /// (the chain stays a chain: no indirect jump).
 pub var chaincmp: bool = true;
+/// `--no-shift-imm`: keep staging a literal shift count through `ecx`
+/// instead of emitting `shl r32, imm8` (results.md 8.43).
+pub var no_shift_imm: bool = false;
 pub var jt_trace: bool = false;
 /// `--no-bhome-reuse`: keep stage-1 mem2reg but never let a dying left operand
 /// hand its register to the result (A/B knob for the in-place chaining).
@@ -2093,6 +2096,11 @@ fn emitBin(e: *Asm, prog: *const ir.Program, f: *const ir.Function, ii: u32, ins
         null;
     const rA: []const u8 = if (w64) "rax" else if (bhome) |r| bhome_pool32[r] else if (dloc) |r| loc_pool32[r] else "eax";
     var rB: []const u8 = if (w64) "rcx" else if (inl_b) "r10d" else "ecx";
+    // `shl r32, imm8` when the count is a literal: no `cl` staging at all.
+    const shift_imm: ?i32 = if (!w64 and !no_shift_imm and (ins.op == .shl or ins.op == .lshr or ins.op == .ashr))
+        constI32(e, f, ins.b)
+    else
+        null;
     // NOTE: reading the right operand straight out of its slot
     // (`add eax, dword ptr [rbp - N]`) was tried and measured: it cost
     // b_loop 180 → 313 ms and b_sort 151 → 189 ms, because it defeats peep's
@@ -2186,7 +2194,12 @@ fn emitBin(e: *Asm, prog: *const ir.Program, f: *const ir.Function, ii: u32, ins
                     }
                 }
             }
-            if (!named) vload(e, "ecx", ins.b);
+            if (!named) {
+                // A literal shift count used to go through its own slot
+                // (`mov [slot], 8` + `mov ecx, [slot]`); `shl r32, imm8`
+                // carries the count directly.
+                if (shift_imm == null) vload(e, "ecx", ins.b);
+            }
         }
     }
     switch (ins.op) {
@@ -2196,9 +2209,9 @@ fn emitBin(e: *Asm, prog: *const ir.Program, f: *const ir.Function, ii: u32, ins
         .b_and => e.emit("  and {s}, {s}\n", .{ rA, rB }),
         .b_or => e.emit("  or {s}, {s}\n", .{ rA, rB }),
         .b_xor => e.emit("  xor {s}, {s}\n", .{ rA, rB }),
-        .shl => e.emit("  shl {s}, cl\n", .{rA}),
-        .lshr => e.emit("  shr {s}, cl\n", .{rA}),
-        .ashr => e.emit("  sar {s}, cl\n", .{rA}),
+        .shl => if (shift_imm) |c| e.emit("  shl {s}, {d}\n", .{ rA, @as(u5, @intCast(@as(u32, @bitCast(c)) & 31)) }) else e.emit("  shl {s}, cl\n", .{rA}),
+        .lshr => if (shift_imm) |c| e.emit("  shr {s}, {d}\n", .{ rA, @as(u5, @intCast(@as(u32, @bitCast(c)) & 31)) }) else e.emit("  shr {s}, cl\n", .{rA}),
+        .ashr => if (shift_imm) |c| e.emit("  sar {s}, {d}\n", .{ rA, @as(u5, @intCast(@as(u32, @bitCast(c)) & 31)) }) else e.emit("  sar {s}, cl\n", .{rA}),
         .sdiv, .srem => {
             if (w64) {
                 e.emit("  cqo\n  idiv rcx\n", .{});
