@@ -410,6 +410,8 @@ pub fn main(init: std.process.Init) !void {
             pe.emit_reloc = true;
         } else if (std.mem.eql(u8, a, "--no-fmtfold")) {
             fmtfold.disabled = true;
+        } else if (std.mem.eql(u8, a, "--no-fmtsimple")) {
+            fmtfold.simple_disabled = true;
         } else if (std.mem.eql(u8, a, "--gc-report")) {
             pe.gc_verbose = true;
         } else if (std.mem.eql(u8, a, "--float-fmt")) {
@@ -517,6 +519,10 @@ pub fn main(init: std.process.Init) !void {
         // one file resolve to the definition in another (single .Lglobals image),
         // which is what the IR/PE link model expects.
         if (!compileInto(io, arena, &g_prog, sources[0..nsrc], true, true)) std.process.exit(1);
+        // One printf core for the whole image: the reduced one only when every
+        // format literal here stays inside its subset and no object file (whose
+        // `printf` calls we cannot see) is linked in alongside.
+        x64.fmt_simple = nobj == 0 and !fmtfold.simple_disabled and fmtfold.simpleOk(&g_prog);
         const obj = objectFromProgram(arena, &g_prog, sources[0]) orelse std.process.exit(1);
         objs = try appendObj(arena, objs, n, obj);
         n += 1;

@@ -217,6 +217,11 @@ pub var no_gbase: bool = true;
 pub var no_align: bool = true;
 /// log2 of the loop-header alignment: 4 = 16 B, 6 = 64 B (`--align=N`).
 pub var align_loops: u5 = 4;
+/// Call the reduced printf core (`zsc_printf_simple`/`zsc_sprintf_simple`)
+/// instead of `printf`/`sprintf`.  Set by main once it has seen every format
+/// literal in the program; the full parser then never enters the image
+/// (printf("%d\n", 42): 10 240 -> 6 144 bytes).  `--no-fmtsimple` forces off.
+pub var fmt_simple: bool = false;
 /// Debug knob (`--pad-fn=N`): N nop bytes at the top of every function, so the
 /// caller can shift all of its code by 0..31 bytes and measure how much of an
 /// effect is real and how much is where the linker landed the hot loop.
@@ -2738,7 +2743,7 @@ fn emitInst(e: *Asm, prog: *const ir.Program, f: *const ir.Function, fi: u32, ii
                     }
                 }
             }
-            e.emit("  xor eax, eax\n  call printf\n", .{});
+            if (fmt_simple) e.emit("  xor eax, eax\n  call zsc_printf_simple\n", .{}) else e.emit("  xor eax, eax\n  call printf\n", .{});
             if (ins.dst != ir.NO_VAL) vstore(e, ins.dst, "eax");
         },
         .puts => {
@@ -2809,7 +2814,7 @@ fn emitInst(e: *Asm, prog: *const ir.Program, f: *const ir.Function, fi: u32, ii
                     }
                 }
             }
-            e.emit("  xor eax, eax\n  call sprintf\n", .{});
+            if (fmt_simple) e.emit("  xor eax, eax\n  call zsc_sprintf_simple\n", .{}) else e.emit("  xor eax, eax\n  call sprintf\n", .{});
             if (ins.dst != ir.NO_VAL) vstore(e, ins.dst, "eax");
         },
         .va_start => {

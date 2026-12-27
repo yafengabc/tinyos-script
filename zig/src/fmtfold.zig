@@ -30,6 +30,10 @@ const ir = @import("ir.zig");
 /// `--no-fmtfold`
 pub var disabled: bool = false;
 
+/// `--no-fmtsimple`: always link the full printf core (the differential check
+/// for `bareFormat` compiles each test both ways).
+pub var simple_disabled: bool = false;
+
 /// Call sites rewritten by the last `run`, for `--fmtfold-report` style output.
 pub var folded_sites: usize = 0;
 
@@ -216,4 +220,60 @@ pub fn run(prog: *ir.Program) void {
         inst.nargs = 0;
         folded_sites += 1;
     }
+}
+
+/// Conversions the reduced runtime formatter understands: `%d %i %u %x %X %s
+/// %c %%` with no flags, no field width, no precision and no length modifier.
+fn bareFormat(buf: []const u8) bool {
+    var i: usize = 0;
+    while (i < buf.len) : (i += 1) {
+        if (buf[i] != '%') continue;
+        i += 1;
+        if (i >= buf.len) return true; // trailing '%': both cores print nothing
+        if (std.mem.indexOfScalar(u8, "diuxXsc%", buf[i]) == null) return false;
+    }
+    return true;
+}
+
+/// May the linker point the printf core at the reduced formatter?
+///
+/// Yes only when every `printf`/`sprintf` site in the program passes a string
+/// literal whose conversions `bareFormat` accepts, and the address of either
+/// function is never taken.  A call through a pointer, a parameter, or any
+/// format that needs width/precision/flags/length keeps the full parser.
+pub fn simpleOk(prog: *const ir.Program) bool {
+    var fi: u32 = 0;
+    while (fi < prog.nfuncs) : (fi += 1) {
+        const f = &prog.funcs[fi];
+        var b: u32 = 0;
+        while (b < f.nblocks) : (b += 1) {
+            var i = f.blocks[b].first;
+            while (i != ir.NO_INST) : (i = f.insts[i].next) {
+                const ins = f.insts[i];
+                switch (ins.op) {
+                    .faddr => {
+                        const nm = prog.funcs[@intCast(ins.imm)].name;
+                        if (isCore(nm)) return false;
+                        continue;
+                    },
+                    .gsym => {
+                        if (isCore(prog.exts[@intCast(ins.imm)])) return false;
+                        continue;
+                    },
+                    .printf, .sprintf => {},
+                    else => continue,
+                }
+                const fmtv: u32 = if (ins.op == .printf) ins.a else ins.b;
+                const d = gaddrDef(f, fmtv) orelse return false;
+                const off: u32 = @intCast(d.imm);
+                const len = cstrLen(prog, off, 4096) orelse return false;
+                if (!bareFormat(prog.global_bytes[off .. off + len])) return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn isCore(name: []const u8) bool {
+    return std.mem.eql(u8, name, "printf") or std.mem.eql(u8, name, "sprintf");
 }
