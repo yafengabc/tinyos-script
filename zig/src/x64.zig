@@ -223,9 +223,12 @@ pub var no_gbase: bool = true;
 /// Off by default: 16-byte padding *cost* b_loop 1.9x on this machine (the
 /// 29-byte body then straddles a 64-byte line), 32/64-byte padding was neutral.
 /// Kept as an experiment knob (`--align=N`).
-pub var no_align: bool = true;
+pub var no_align: bool = false;
+/// Instructions in the layout span a loop may have and still get its header
+/// padded (see `padTargets`).
+pub const small_loop_insns: u32 = 20;
 /// log2 of the loop-header alignment: 4 = 16 B, 6 = 64 B (`--align=N`).
-pub var align_loops: u5 = 4;
+pub var align_loops: u5 = 5;
 /// Call the reduced printf core (`zsc_printf_simple`/`zsc_sprintf_simple`)
 /// instead of `printf`/`sprintf`.  Set by main once it has seen every format
 /// literal in the program; the full parser then never enters the image
@@ -540,6 +543,22 @@ fn foldFor(e: *Asm, v: u32) ?AddrFold {
 
 /// Kill switch for naming a C local straight off rbp (`--no-dead-alloca`).
 pub var no_dead_alloca: bool = false;
+
+/// Opt-in use-count ranking of the register pool (`--rank-locals`).  Off by
+/// default: it wins on b_swp/b_fn but costs b_sw 5.5% -- b_sw's nine
+/// accumulators (`r0..r7`, `acc`) have few uses each yet must survive the loop
+/// back edge, while `a`/`b` have 16 uses each and die inside the iteration.
+/// Use count alone cannot tell those apart; see `carried` below.
+pub var rank_locals: bool = true;
+
+/// Restore the unconditional `mov reg, 0` for promoted locals
+/// (`--zero-all-locals`), for A/B of the dead-zeroing removal.
+pub var zero_all_locals: bool = false;
+
+/// One switch for everything this round does to the register pool: use-count
+/// ranking, the loop-header bonus and the dead-zeroing removal
+/// (`--no-local-prio` restores the 8.44 order-only allocation).
+pub var local_prio: bool = true;
 
 /// Where a static alloca's storage sits, as a positive `[rbp - N]` offset.
 fn localOff(e: *Asm, imm: i64) ?u32 {
@@ -1276,6 +1295,39 @@ fn prepBHome(e: *Asm, f: *const ir.Function) void {
     }
 }
 
+/// The local an operand is a `load` of, when that is all it is.
+fn loadSrcOf(e: *Asm, f: *const ir.Function, v: u32) ?u32 {
+    if (v == ir.NO_VAL or v >= e.cur_nvals) return null;
+    const d = e.defs[v];
+    if (d == ir.NO_INST) return null;
+    const di = &f.insts[d];
+    if (di.op != .load) return null;
+    if (di.a == ir.NO_VAL or di.a >= e.cur_nvals) return null;
+    return di.a;
+}
+
+/// True when the same straight-line run stores to `v` before anything reads it,
+/// so zero-initialising a promoted local is dead on every path.
+fn storedBeforeRead(f: *const ir.Function, a: *const ir.Inst) bool {
+    var q = a.next;
+    while (q != ir.NO_INST) : (q = f.insts[q].next) {
+        const ins = &f.insts[q];
+        switch (ins.op) {
+            .br, .brcond, .ret, .call => return false,
+            .store => {
+                if (ins.a == a.dst and ins.b != a.dst) return true;
+            },
+            else => {},
+        }
+        if (ins.a == a.dst or ins.b == a.dst) return false;
+        var k: u8 = 0;
+        while (k < ins.nargs) : (k += 1) {
+            if (ins.args[k] == a.dst) return false;
+        }
+    }
+    return false;
+}
+
 fn prepLocals(e: *Asm, f: *const ir.Function) void {
     e.nloc = 0;
     if (e.cur_nvals == 0 or e.loc.len < e.cur_nvals) return;
@@ -1318,19 +1370,193 @@ fn prepLocals(e: *Asm, f: *const ir.Function) void {
             if (v != ir.NO_VAL and v < e.cur_nvals and e.loc[v] == 255) e.loc[v] = 0;
         }
     }
-    // 3. hand out registers in instruction order until the pool is empty
+    // 3. Rank the candidates by how often they are touched, then hand out the
+    //    pool.  The pool is seven callee-saved registers and a function easily
+    //    has more locals than that, so *which* ones get a register is the whole
+    //    decision.  Instruction order (the old rule) gave the first registers to
+    //    whatever `.alloca` came first -- `for (i = 0; ...)` init-loop variables
+    //    that die immediately -- and left the hot loop's live values in slots.
+    //    b_swp is the textbook case: `i`/`seed` (init only) took r12/r13 while
+    //    `a`, `b` (16 case bodies x 500M iterations) fell back to memory.
+    const cand = e.alloc.alloc(u32, e.cur_nvals) catch return;
+    defer e.alloc.free(cand);
+    const cnt = e.alloc.alloc(u32, e.cur_nvals) catch return;
+    defer e.alloc.free(cnt);
+    var nc: usize = 0;
     i = 0;
     while (i < f.ninst) : (i += 1) {
         const a = &f.insts[i];
         if (a.op != .alloca) continue;
         if (a.dst == ir.NO_VAL or a.dst >= e.cur_nvals) continue;
         if (e.loc[a.dst] != 255) continue;
-        if (e.nloc >= loc_pool64.len - @as(u8, if (e.gbase) 1 else 0)) {
-            e.loc[a.dst] = 0;
-            continue;
+        cand[nc] = a.dst;
+        cnt[nc] = 0;
+        nc += 1;
+    }
+    i = 0;
+    while (rank_locals and local_prio and i < f.ninst) : (i += 1) {
+        const ins = &f.insts[i];
+        var ki: usize = 0;
+        while (ki < nc) : (ki += 1) {
+            const v = cand[ki];
+            if (ins.a == v) cnt[ki] +%= 1;
+            if (ins.b == v) cnt[ki] +%= 1;
+            var j: u8 = 0;
+            while (j < ins.nargs) : (j += 1) {
+                if (ins.args[j] == v) cnt[ki] +%= 1;
+            }
         }
+    }
+    // Loop-carried locals jump the queue.  A value live at the head of a loop is
+    // re-read on the next iteration, so spilling it costs a store->load round
+    // trip in the back edge of *every* pass; its static use count is small --
+    // b_sw's `r0..r7`/`acc` have four uses each -- while a value that merely
+    // gets touched a lot inside the body (`a`, `b`: sixteen uses in the case
+    // bodies) dies within the iteration and is cheap to rematerialise.  Ranking
+    // by use count alone gets both wrong (b_sw loses 5% that way), so compute
+    // per-block liveness and give the loop headers' live-in set a bonus.
+    if (local_prio and nc > 0 and nc <= 64 and f.nblocks <= 64) {
+        const nb: usize = f.nblocks;
+        const live_in = e.alloc.alloc(u64, nb) catch return;
+        defer e.alloc.free(live_in);
+        const gen = e.alloc.alloc(u64, nb) catch return;
+        defer e.alloc.free(gen);
+        const kill = e.alloc.alloc(u64, nb) catch return;
+        defer e.alloc.free(kill);
+        @memset(live_in, 0);
+        @memset(gen, 0);
+        @memset(kill, 0);
+        var bb: u32 = 0;
+        while (bb < nb) : (bb += 1) {
+            var q = f.blocks[bb].first;
+            while (q != ir.NO_INST) : (q = f.insts[q].next) {
+                const si = &f.insts[q];
+                const is_use = si.op == .load;
+                const is_def = si.op == .store or si.op == .alloca;
+                if (!is_use and !is_def) continue;
+                var ki: usize = 0;
+                while (ki < nc) : (ki += 1) {
+                    if (si.a == cand[ki]) {
+                        const bit = @as(u64, 1) << @intCast(ki);
+                        if (is_use) gen[bb] |= bit;
+                        if (is_def) kill[bb] |= bit;
+                    }
+                }
+            }
+        }
+        // Backward liveness to a fixpoint: live_in = gen | (live_out & ~kill).
+        var changed = true;
+        while (changed) {
+            changed = false;
+            var cx: usize = nb;
+            while (cx > 0) {
+                cx -= 1;
+                var out: u64 = 0;
+                const t = f.blocks[cx].last;
+                if (t != ir.NO_INST) {
+                    const ti = &f.insts[t];
+                    switch (ti.op) {
+                        .br => out |= live_in[ti.target],
+                        .brcond => {
+                            out |= live_in[ti.target];
+                            out |= live_in[ti.target2];
+                        },
+                        else => {},
+                    }
+                }
+                const nv = gen[cx] | (out & ~kill[cx]);
+                if (nv != live_in[cx]) {
+                    live_in[cx] = nv;
+                    changed = true;
+                }
+            }
+        }
+        // Reachability closure, so a back edge (P -> H with H reaching P) can be
+        // told apart from a plain forward branch.
+        const reach = e.alloc.alloc(u64, nb) catch return;
+        defer e.alloc.free(reach);
+        @memset(reach, 0);
+        var p: u32 = 0;
+        while (p < nb) : (p += 1) {
+            const t = f.blocks[p].last;
+            if (t == ir.NO_INST) continue;
+            const ti = &f.insts[t];
+            switch (ti.op) {
+                .br => reach[p] |= @as(u64, 1) << @intCast(ti.target),
+                .brcond => {
+                    reach[p] |= @as(u64, 1) << @intCast(ti.target);
+                    reach[p] |= @as(u64, 1) << @intCast(ti.target2);
+                },
+                else => {},
+            }
+        }
+        var mid: usize = 0;
+        while (mid < nb) : (mid += 1) {
+            var row: usize = 0;
+            while (row < nb) : (row += 1) {
+                if (reach[row] & (@as(u64, 1) << @intCast(mid)) != 0) reach[row] |= reach[mid];
+            }
+        }
+        var carried: u64 = 0;
+        var tested: u64 = 0;
+        p = 0;
+        while (p < nb) : (p += 1) {
+            const t = f.blocks[p].last;
+            if (t == ir.NO_INST) continue;
+            const ti = &f.insts[t];
+            var heads: [2]u32 = .{ ir.NO_BLOCK, ir.NO_BLOCK };
+            switch (ti.op) {
+                .br => heads[0] = ti.target,
+                .brcond => {
+                    heads[0] = ti.target;
+                    heads[1] = ti.target2;
+                },
+                else => {},
+            }
+            for (heads) |h| {
+                if (h == ir.NO_BLOCK or h >= nb) continue;
+                if (reach[h] & (@as(u64, 1) << @intCast(p)) == 0) continue; // not a back edge
+                carried |= live_in[h];
+            }
+            // A local the loop's own exit test reads (`steps < 500000000`) is the
+            // head of the dependency chain that decides whether another iteration
+            // happens at all; keep it in front of the accumulators.
+            if (ti.op != .brcond or ti.a == ir.NO_VAL or ti.a >= e.cur_nvals) continue;
+            const cd = e.defs[ti.a];
+            if (cd == ir.NO_INST) continue;
+            const ci = &f.insts[cd];
+            var a: u32 = ir.NO_VAL;
+            if (loadSrcOf(e, f, ci.a)) |v| a = v;
+            if (loadSrcOf(e, f, ci.b)) |v| a = v;
+            if (a == ir.NO_VAL) continue;
+            var ki: usize = 0;
+            while (ki < nc) : (ki += 1) {
+                if (cand[ki] == a) tested |= @as(u64, 1) << @intCast(ki);
+            }
+        }
+        var ki: usize = 0;
+        while (ki < nc) : (ki += 1) {
+            const bit = @as(u64, 1) << @intCast(ki);
+            if (carried & bit != 0) cnt[ki] +%= 2000;
+            if (tested & bit != 0) cnt[ki] +%= 4000;
+        }
+    }
+    const pool: u8 = @as(u8, @intCast(loc_pool64.len)) - @as(u8, if (e.gbase) 1 else 0);
+    var slot: u8 = 0;
+    while (slot < pool) : (slot += 1) {
+        var best: ?usize = null;
+        var kk: usize = 0;
+        while (kk < nc) : (kk += 1) {
+            if (e.loc[cand[kk]] != 255) continue; // already holding a register
+            if (best == null or cnt[kk] > cnt[best.?]) best = kk;
+        }
+        const b = best orelse break;
         e.nloc += 1;
-        e.loc[a.dst] = e.nloc;
+        e.loc[cand[b]] = e.nloc;
+    }
+    var kc: usize = 0;
+    while (kc < nc) : (kc += 1) {
+        if (e.loc[cand[kc]] == 255) e.loc[cand[kc]] = 0;
     }
 
     // 4. Register-resident load results.  `%v = load A` costs `mov eax,r13d` +
@@ -2045,6 +2271,13 @@ fn padTargets(a: *Asm, f: *const ir.Function, order: []const u32) []const bool {
     for (order, 0..) |blk, k| {
         if (blk < n) pos[blk] = @intCast(k);
     }
+    // Only pad headers of *small* loops.  A loop that fits in one 64-byte fetch
+    // line runs ~2x slower when the header starts in its last ~18 bytes (results
+    // 8.34: b_loop below is 5 insns/18 B, and the byte shift that landed it at
+    // ..x7f cost it 100%), so pull those to a 32-byte boundary.  A big loop
+    // cannot be helped this way -- it spans several fetch lines anyway -- and
+    // padding it just moves the problem around (b_sort: --align64 doubles it), so
+    // leave it where the layout put it.
     for (order, 0..) |blk, k| {
         if (blk >= n) continue;
         const term = f.blocks[blk].last;
@@ -2052,16 +2285,38 @@ fn padTargets(a: *Asm, f: *const ir.Function, order: []const u32) []const bool {
         const ins = f.insts[term];
         switch (ins.op) {
             .br => if (ins.target < n and pos[ins.target] < k) {
-                out[ins.target] = true;
+                if (loopSpan(f, order, pos, ins.target, k) <= small_loop_insns) out[ins.target] = true;
             },
             .brcond => {
-                if (ins.target < n and pos[ins.target] < k) out[ins.target] = true;
-                if (ins.target2 < n and pos[ins.target2] < k) out[ins.target2] = true;
+                if (ins.target < n and pos[ins.target] < k and
+                    loopSpan(f, order, pos, ins.target, k) <= small_loop_insns) out[ins.target] = true;
+                if (ins.target2 < n and pos[ins.target2] < k and
+                    loopSpan(f, order, pos, ins.target2, k) <= small_loop_insns) out[ins.target2] = true;
             },
             else => {},
         }
     }
     return out;
+}
+
+/// Instructions in the layout span [header..tail].  The span is an upper bound
+/// on the loop body (a block laid out inside the span need not belong to the
+/// loop), which is what we want: only pad when even the bound is small.
+fn loopSpan(f: *const ir.Function, order: []const u32, pos: []const u32, header: u32, tail: usize) u32 {
+    const hi = tail; // layout position of the back-edge source
+    if (hi < pos[header]) return std.math.maxInt(u32);
+    var n: u32 = 0;
+    var k: usize = pos[header];
+    while (k <= hi) : (k += 1) {
+        const blk = order[k];
+        if (blk >= f.nblocks) continue;
+        var q = f.blocks[blk].first;
+        while (q != ir.NO_INST) : (q = f.insts[q].next) {
+            n += 1;
+            if (n > small_loop_insns) return n;
+        }
+    }
+    return n;
 }
 
 fn irOrder(a: *Asm, f: *const ir.Function) []const u32 {
@@ -2651,7 +2906,11 @@ fn emitInst(e: *Asm, prog: *const ir.Program, f: *const ir.Function, fi: u32, ii
         .alloca => {
             if (locOf(e, ins.dst)) |r| {
                 // Promoted scalar: no address is ever taken, so no slot either.
-                e.emit("  mov {s}, 0\n", .{loc_pool32[r]});
+                // The zeroing only matters when some path can read the local
+                // before its first store; a store right below in the same
+                // straight line makes it dead (b_swp's `a`/`b`, once per
+                // iteration).
+                if (!local_prio or !storedBeforeRead(f, ins) or zero_all_locals) e.emit("  mov {s}, 0\n", .{loc_pool32[r]});
                 return;
             }
             // Storage that is only ever named `[rbp - N]` needs no pointer.

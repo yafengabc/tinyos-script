@@ -374,6 +374,12 @@ pub fn main(init: std.process.Init) !void {
             x64.no_shift_imm = true;
         } else if (std.mem.eql(u8, a, "--no-dead-alloca")) {
             x64.no_dead_alloca = true;
+        } else if (std.mem.eql(u8, a, "--no-rank-locals")) {
+            x64.rank_locals = false;
+        } else if (std.mem.eql(u8, a, "--zero-all-locals")) {
+            x64.zero_all_locals = true;
+        } else if (std.mem.eql(u8, a, "--no-local-prio")) {
+            x64.local_prio = false;
         } else if (std.mem.eql(u8, a, "--jt-trace")) {
             x64.jt_trace = true;
         } else if (std.mem.eql(u8, a, "--debug-pad-fold")) {

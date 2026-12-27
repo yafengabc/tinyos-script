@@ -63,7 +63,7 @@ def stream(text):
         if not m:
             continue
         asm = m.group(3).strip()
-        if not asm or re.fullmatch(r"[0-9a-f]{2}", asm):
+        if not asm or re.fullmatch(r"(?:[0-9a-f]{2}\s*)+", asm):
             continue
         asm = re.sub(r"#.*$", "", asm).strip()
         asm = re.sub(r"\s+", " ", asm)
@@ -83,6 +83,12 @@ def stream(text):
             target = int(bm.group(2), 16)
             if target in index:
                 out.append(f"{bm.group(1)} #{index[target]}")
+            elif target < insns[-1][0] and any(a2 > target for a2, _ in insns):
+                # Landed inside alignment padding (GAS relaxes jumps, we do not,
+                # so the pad sizes differ): the first real instruction after it is
+                # what actually runs.
+                nxt = next(k for k, (a2, _) in enumerate(insns) if a2 > target)
+                out.append(f"{bm.group(1)} #{nxt}")
             elif insns and target == insns[-1][0] + 1:
                 out.append(f"{bm.group(1)} #end")
             else:
@@ -92,7 +98,20 @@ def stream(text):
         # keep a COFF relocation in the displacement, so only the form matters
         asm = re.sub(r"\[rip[+-]0x[0-9a-f]+\]", "[rip+?]", asm)
         out.append(asm)
-    return out
+    # `jmp` to the very next instruction is a no-op, and zsc's assembler rewrites
+    # it to nop padding (which is dropped above) while GNU as keeps the 2-byte
+    # jump.  Drop it from both sides and renumber the remaining targets.
+    keep = [i for i, asm in enumerate(out)
+            if not (re.fullmatch(r"jmp #(\d+)", asm) and int(re.fullmatch(r"jmp #(\d+)", asm).group(1)) == i + 1)]
+    remap = {old: new for new, old in enumerate(keep)}
+    res = []
+    for old in keep:
+        asm = out[old]
+        m = re.fullmatch(r"(j\w+) #(\d+)", asm)
+        if m and int(m.group(2)) in remap:
+            asm = f"{m.group(1)} #{remap[int(m.group(2))]}"
+        res.append(asm)
+    return res
 
 
 def main() -> int:
