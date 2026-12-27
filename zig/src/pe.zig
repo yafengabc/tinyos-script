@@ -13,7 +13,12 @@ pub const Error = error{ OutOfMemory, UndefinedSymbol, DuplicateSymbol, NoMain, 
 const IMAGE_BASE: u64 = 0x140000000;
 const SEC_ALIGN: u32 = 0x1000;
 const FILE_ALIGN: u32 = 0x200;
-const HDR_SIZE: u32 = 0x400;
+/// Headers end at 0x40 (DOS stub) + 4 (PE\0\0) + 20 (COFF) + 240 (optional) +
+/// 40*sections; with three sections that is 0x1E8, so one file-alignment block
+/// (0x200) is enough — the old 0x400 wasted a whole 512 B block.
+const HDR_SIZE: u32 = 0x200;
+/// Offset of the PE signature: the DOS header is only 0x40 bytes here.
+const PE_OFF: u32 = 0x40;
 const TEXT_RVA: u32 = 0x1000;
 const TEXT_RAW: u32 = HDR_SIZE;
 
@@ -54,6 +59,10 @@ const Def = struct { obj: usize, sym: usize };
 
 /// Set from `--no-gc`; when false every byte of every object is linked as-is.
 pub var gc_enabled: bool = true;
+/// Emit a `.reloc` section (and the DYNAMIC_BASE flag). Off by default: without
+/// it the image is bound to IMAGE_BASE and loads with no relocation pass, which
+/// saves one section; `--reloc` turns it back on for ASLR-capable output.
+pub var emit_reloc: bool = false;
 /// Per-link statistics of the reachability pass (kept/dropped functions & bytes).
 pub var last_gc_kept: usize = 0;
 pub var last_gc_dropped: usize = 0;
@@ -470,19 +479,12 @@ pub fn link(
     const stubs_off = alignUp(t, 16);
     const text_size = alignUp(stubs_off + 16 * @as(u32, @intCast(nimp)), 16);
 
-    // ---- data layout ----------------------------------------------------
-    var d: u32 = 0;
-    for (objs, 0..) |o, i| {
-        d = alignUp(d, 16);
-        off_data[i] = d;
-        d += @intCast(o.ndata);
-    }
-    const iat_off = alignUp(d, 16);
-    const data_size = iat_off + 8 * @as(u32, @intCast(nimp));
-
-    // ---- rdata layout ---------------------------------------------------
-    const rdata_rva: u32 = alignUp(TEXT_RVA + text_size, SEC_ALIGN);
-    const desc_size: u32 = 80; // one descriptor + null terminator
+    // ---- import data layout (at the head of .data) ----------------------
+    // The import descriptor, ILT, hint/name table and DLL name used to live in a
+    // separate `.rdata` section, which cost a whole 4 KiB page plus a file
+    // alignment block. They are read-only data for one small table, so they are
+    // simply placed in front of `.data` and share the section.
+    const desc_size: u32 = 40; // one descriptor + null terminator
     const ilt_off: u32 = desc_size;
     var hn: u32 = ilt_off + 8 * (@as(u32, @intCast(nimp)) + 1);
     for (imps[0..nimp]) |*imp| {
@@ -491,20 +493,29 @@ pub fn link(
         hn += 2 + @as(u32, @intCast(imp.name.len)) + 1;
     }
     const dll_name_off = alignUp(hn, 2);
-    const rdata_size = alignUp(dll_name_off + 12 + 1, 2);
+    const rdata_size = alignUp(dll_name_off + 12 + 1, 8);
 
-    const data_rva2: u32 = alignUp(rdata_rva + rdata_size, SEC_ALIGN);
-    const reloc_rva: u32 = alignUp(data_rva2 + data_size, SEC_ALIGN);
+    // ---- data layout ----------------------------------------------------
+    var d: u32 = rdata_size;
+    for (objs, 0..) |o, i| {
+        d = alignUp(d, 16);
+        off_data[i] = d;
+        d += @intCast(o.ndata);
+    }
+    const iat_off = alignUp(d, 16);
+    const data_size = iat_off + 8 * @as(u32, @intCast(nimp));
 
+    // ---- section RVAs ---------------------------------------------------
     const text_va: u64 = IMAGE_BASE + TEXT_RVA;
-    const rdata_va: u64 = IMAGE_BASE + rdata_rva;
-    _ = rdata_va;
-    const data_va: u64 = IMAGE_BASE + data_rva2;
+    const rdata_rva: u32 = alignUp(TEXT_RVA + text_size, SEC_ALIGN);
+    const data_rva: u32 = rdata_rva; // one section: import data then objects' data then IAT
+    const reloc_rva: u32 = alignUp(data_rva + data_size, SEC_ALIGN);
+    const data_va: u64 = IMAGE_BASE + data_rva;
 
     // stubs + iat addresses
     for (imps[0..nimp], 0..) |*imp, j| {
         imp.stub_va = text_va + stubs_off + 16 * @as(u32, @intCast(j));
-        imp.iat_rva = data_rva2 + iat_off + 8 * @as(u32, @intCast(j));
+        imp.iat_rva = data_rva + iat_off + 8 * @as(u32, @intCast(j));
     }
 
     // ---- buffers --------------------------------------------------------
@@ -512,8 +523,6 @@ pub fn link(
     @memset(text, 0x90);
     const data = try alloc.alloc(u8, data_size);
     @memset(data, 0);
-    const rdata = try alloc.alloc(u8, rdata_size);
-    @memset(rdata, 0);
 
     @memcpy(text[0..entry_code.len], &entry_code);
     for (objs, 0..) |o, i| @memcpy(text[off_text[i] .. off_text[i] + o.ntext], o.text[0..o.ntext]);
@@ -533,21 +542,21 @@ pub fn link(
         wr64(data, iat_off + 8 * @as(u32, @intCast(j)), rdata_rva + imp.hn_rva);
     }
 
-    // import directory
-    wr32(rdata, 0, rdata_rva + ilt_off); // OriginalFirstThunk
-    wr32(rdata, 4, 0); // TimeDateStamp
-    wr32(rdata, 8, 0); // ForwarderChain
-    wr32(rdata, 12, rdata_rva + dll_name_off);
-    wr32(rdata, 16, data_rva2 + iat_off); // FirstThunk
+    // import directory (lives at the head of `.data`)
+    wr32(data, 0, rdata_rva + ilt_off); // OriginalFirstThunk
+    wr32(data, 4, 0); // TimeDateStamp
+    wr32(data, 8, 0); // ForwarderChain
+    wr32(data, 12, rdata_rva + dll_name_off);
+    wr32(data, 16, data_rva + iat_off); // FirstThunk
     for (imps[0..nimp], 0..) |imp, j| {
-        wr64(rdata, ilt_off + 8 * @as(u32, @intCast(j)), rdata_rva + imp.hn_rva);
+        wr64(data, ilt_off + 8 * @as(u32, @intCast(j)), rdata_rva + imp.hn_rva);
         const at: u32 = imp.hn_rva;
-        rdata[at] = 0;
-        rdata[at + 1] = 0;
-        @memcpy(rdata[at + 2 .. at + 2 + imp.name.len], imp.name);
-        rdata[at + 2 + imp.name.len] = 0;
+        data[at] = 0;
+        data[at + 1] = 0;
+        @memcpy(data[at + 2 .. at + 2 + imp.name.len], imp.name);
+        data[at + 2 + imp.name.len] = 0;
     }
-    @memcpy(rdata[dll_name_off .. dll_name_off + 12], "kernel32.dll");
+    @memcpy(data[dll_name_off .. dll_name_off + 12], "kernel32.dll");
 
     // ---- relocations ----------------------------------------------------
     var sites: []u64 = &.{};
@@ -584,8 +593,11 @@ pub fn link(
             } else {
                 if (at + 8 > buf.len) return error.BadReloc;
                 wr64(buf, at, with_add);
-                if (!poolPush(u64, alloc, &sites, nsites, site_va)) return error.OutOfMemory;
-                nsites += 1;
+                // ADDR64 sites only need recording when a .reloc table is emitted.
+                if (emit_reloc) {
+                    if (!poolPush(u64, alloc, &sites, nsites, site_va)) return error.OutOfMemory;
+                    nsites += 1;
+                }
             }
         }
     }
@@ -603,9 +615,10 @@ pub fn link(
     const edisp: i64 = @as(i64, @bitCast(exit_stub)) - @as(i64, @bitCast(text_va + 16));
     wr32(text, ENTRY_EXIT_DISP, @bitCast(@as(i32, @intCast(edisp))));
 
-    // ---- .reloc ---------------------------------------------------------
+    // ---- .reloc (only with --reloc) -------------------------------------
+    const want_reloc: bool = emit_reloc and nsites > 0;
     var reloc_size: u32 = 0;
-    if (nsites > 0) {
+    if (want_reloc) {
         var i: usize = 0;
         while (i < nsites) {
             const page = sites[i] & ~@as(u64, 0xFFF);
@@ -617,7 +630,7 @@ pub fn link(
     }
     const relocbuf = try alloc.alloc(u8, @max(reloc_size, 4));
     @memset(relocbuf, 0);
-    if (nsites > 0) {
+    if (want_reloc) {
         var i: usize = 0;
         var p: u32 = 0;
         while (i < nsites) {
@@ -640,26 +653,27 @@ pub fn link(
 
     // ---- headers --------------------------------------------------------
     const raw_text = alignUp(text_size, FILE_ALIGN);
-    const raw_rdata = alignUp(rdata_size, FILE_ALIGN);
     const raw_data = alignUp(data_size, FILE_ALIGN);
     const raw_reloc = alignUp(reloc_size, FILE_ALIGN);
-    const rdata_raw = TEXT_RAW + raw_text;
-    const data_raw = rdata_raw + raw_rdata;
+    const data_raw = TEXT_RAW + raw_text;
     const reloc_raw = data_raw + raw_data;
-    const file_size = reloc_raw + raw_reloc;
-    const image_size = alignUp(reloc_rva + @max(reloc_size, 1), SEC_ALIGN);
-    const sec_count: u16 = if (reloc_size > 0) 4 else 3;
+    const file_size = reloc_raw + (if (want_reloc) raw_reloc else 0);
+    const image_size = if (want_reloc)
+        alignUp(reloc_rva + reloc_size, SEC_ALIGN)
+    else
+        alignUp(data_rva + data_size, SEC_ALIGN);
+    const sec_count: u16 = if (want_reloc) 3 else 2;
 
     const img = try alloc.alloc(u8, file_size);
     @memset(img, 0);
 
-    // DOS header
+    // DOS header (0x40 bytes; the PE signature follows immediately)
     img[0] = 'M';
     img[1] = 'Z';
-    wr32(img, 0x3C, 0x80);
+    wr32(img, 0x3C, PE_OFF);
     // PE signature
-    @memcpy(img[0x80 .. 0x84], "PE\x00\x00");
-    const coff = 0x84;
+    @memcpy(img[PE_OFF .. PE_OFF + 4], "PE\x00\x00");
+    const coff = PE_OFF + 4;
     wr16(img, coff + 0, 0x8664);
     wr16(img, coff + 2, sec_count); // sections
     wr32(img, coff + 4, 0);
@@ -673,7 +687,7 @@ pub fn link(
     img[opt + 2] = 1; // linker major
     img[opt + 3] = 0;
     wr32(img, opt + 4, raw_text);
-    wr32(img, opt + 8, raw_rdata + raw_data);
+    wr32(img, opt + 8, raw_data + (if (want_reloc) raw_reloc else 0));
     wr32(img, opt + 12, 0);
     wr32(img, opt + 16, TEXT_RVA); // entry = start of our stub
     wr32(img, opt + 20, TEXT_RVA);
@@ -691,33 +705,32 @@ pub fn link(
     wr32(img, opt + 60, HDR_SIZE);
     wr32(img, opt + 64, 0);
     wr16(img, opt + 68, 3); // console
-    wr16(img, opt + 70, if (nsites > 0) 0x0140 else 0x0100);
+    // DYNAMIC_BASE only makes sense when a relocation table exists.
+    wr16(img, opt + 70, if (want_reloc) 0x0140 else 0x0100);
     wr64(img, opt + 72, 1 << 20);
     wr64(img, opt + 80, 1 << 12);
     wr64(img, opt + 88, 1 << 20);
     wr64(img, opt + 96, 1 << 12);
     wr32(img, opt + 104, 0);
     wr32(img, opt + 108, 16);
-    // data directories: [1] import, [5] reloc
+    // data directories: [1] import (inside .data), [5] reloc
     wr32(img, opt + 112 + 8, rdata_rva);
     wr32(img, opt + 112 + 12, desc_size);
-    if (nsites > 0) {
+    if (want_reloc) {
         wr32(img, opt + 112 + 5 * 8, reloc_rva);
         wr32(img, opt + 112 + 5 * 8 + 4, reloc_size);
     }
 
     const sec = opt + 240;
     secHdr(img, sec + 0, ".text", text_size, TEXT_RVA, raw_text, TEXT_RAW, 0x60000020);
-    secHdr(img, sec + 40, ".rdata", rdata_size, rdata_rva, raw_rdata, rdata_raw, 0x40000040);
-    secHdr(img, sec + 80, ".data", data_size, data_rva2, raw_data, data_raw, 0xC0000040);
-    if (nsites > 0) {
-        secHdr(img, sec + 120, ".reloc", reloc_size, reloc_rva, raw_reloc, reloc_raw, 0x42000040);
+    secHdr(img, sec + 40, ".data", data_size, data_rva, raw_data, data_raw, 0xC0000040);
+    if (want_reloc) {
+        secHdr(img, sec + 80, ".reloc", reloc_size, reloc_rva, raw_reloc, reloc_raw, 0x42000040);
     }
 
     @memcpy(img[TEXT_RAW .. TEXT_RAW + text_size], text);
-    @memcpy(img[rdata_raw .. rdata_raw + rdata_size], rdata);
     @memcpy(img[data_raw .. data_raw + data_size], data);
-    if (nsites > 0) @memcpy(img[reloc_raw .. reloc_raw + reloc_size], relocbuf[0..reloc_size]);
+    if (want_reloc) @memcpy(img[reloc_raw .. reloc_raw + reloc_size], relocbuf[0..reloc_size]);
 
     return img;
 }

@@ -402,6 +402,8 @@ pub fn main(init: std.process.Init) !void {
             x64.no_align = false;
         } else if (std.mem.eql(u8, a, "--no-gc")) {
             pe.gc_enabled = false;
+        } else if (std.mem.eql(u8, a, "--reloc")) {
+            pe.emit_reloc = true;
         } else if (std.mem.eql(u8, a, "--gc-report")) {
             pe.gc_verbose = true;
         } else if (std.mem.eql(u8, a, "--float-fmt")) {
