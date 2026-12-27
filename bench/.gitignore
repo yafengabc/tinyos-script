@@ -1,0 +1,33 @@
+# Build/test artifacts.  The tracked part of this directory is the benchmark
+# sources (*.c), the harnesses (*.ps1, *.py) and the measurement log (*.md).
+*.exe
+*.obj
+*.o
+*.s
+*.asm
+*.ir
+*.tos
+*.stdout
+*.code
+*.cmds
+*.out
+*.err
+*.csv
+*.txt
+*.bin
+*.elf
+b_sort_native
+
+# Per-run output directories: keep the harness and its C sources, drop the rest.
+board/*
+!board/*.ps1
+!board/*.c
+riscv/*
+!riscv/*.ps1
+!riscv/*.py
+!riscv/*.c
+zb/
+zbalign/
+zbgbase/
+zbgoc/
+zbpair/
