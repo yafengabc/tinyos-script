@@ -241,6 +241,8 @@ pub var pad_fn: u32 = 0;
 pub var align64: bool = false;
 /// `--no-bhome`: turn off stage-1 mem2reg (see `prepBHome`).
 pub var no_bhome: bool = false;
+/// Debug: print the block-home register assignment of every function.
+pub var dbg_bhome: bool = false;
 /// `--jumptable`: lower dense `switch` compare chains into a relative jump
 /// table (results.md 8.38).  Off by default until it is measured.
 pub var jumptable: bool = false;
@@ -1067,6 +1069,10 @@ fn prepBHome(e: *Asm, f: *const ir.Function) void {
     @memset(defi, ir.NO_INST);
     @memset(cand, false);
 
+    // Definitions first, uses second: a use must never be able to re-arm a
+    // value that another (earlier-numbered) use already rejected.  Instruction
+    // indices do not have to follow control flow (block rotation, and synthetic
+    // blocks from the inliner, can put a use at a lower index than its def).
     var i: u32 = 0;
     while (i < f.ninst) : (i += 1) {
         const ins = &f.insts[i];
@@ -1077,6 +1083,10 @@ fn prepBHome(e: *Asm, f: *const ir.Function) void {
                 else => false,
             };
         }
+    }
+    i = 0;
+    while (i < f.ninst) : (i += 1) {
+        const ins = &f.insts[i];
         if (ins.a != ir.NO_VAL and ins.a < n) {
             if (!bhomeUseOk(ins, ins.a)) cand[ins.a] = false;
             if (pos[i] > last[ins.a]) last[ins.a] = pos[i];
@@ -1170,6 +1180,40 @@ fn prepBHome(e: *Asm, f: *const ir.Function) void {
             if (r == bhome_pool32.len) continue;
             e.bhome[ins.dst] = @intCast(r + 1);
             free_at[r] = last[ins.dst] + 1;
+        }
+    }
+    if (dbg_bhome) {
+        var buf: [192]u8 = undefined;
+        i = 0;
+        while (i < n) : (i += 1) {
+            if (e.bhome[i] == 0) continue;
+            const di = defi[i];
+            const op: []const u8 = if (di != ir.NO_INST) @tagName(f.insts[di].op) else "?";
+            var ubuf: [64]u8 = undefined;
+            var ul: usize = 0;
+            var j: u32 = 0;
+            while (j < f.ninst) : (j += 1) {
+                const u = &f.insts[j];
+                var how: u8 = 0;
+                if (u.a == i) how = 'a' else if (u.b == i) how = 'b';
+                var k: u32 = 0;
+                while (how == 0 and k < u.nargs) : (k += 1) {
+                    if (u.args[k] == i) how = 'g';
+                }
+                if (how == 0) continue;
+                const t = @tagName(u.op);
+                var kb: usize = 0;
+                while (kb < t.len and ul + t.len + 3 < ubuf.len) : (kb += 1) {
+                    ubuf[ul] = t[kb];
+                    ul += 1;
+                }
+                ubuf[ul] = how;
+                ul += 1;
+                ubuf[ul] = ' ';
+                ul += 1;
+            }
+            const m = std.fmt.bufPrint(&buf, "bhome {s}: %{d} ({s}) -> {s}  uses[{s}]\n", .{ f.name, i, op, bhome_pool32[e.bhome[i] - 1], ubuf[0..ul] }) catch continue;
+            std.debug.print("{s}", .{m});
         }
     }
 }

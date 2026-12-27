@@ -26,6 +26,7 @@ const licm = @import("licm.zig");
 const reassoc = @import("reassoc.zig");
 const fwd = @import("fwd.zig");
 const fmtfold = @import("fmtfold.zig");
+const inl = @import("inl.zig");
 const asmz = @import("asmz.zig");
 const coff = @import("coff.zig");
 const pe = @import("pe.zig");
@@ -124,6 +125,7 @@ fn compileInto(io: Io, arena: std.mem.Allocator, prog: *ir.Program, paths: []con
         diag("zsc", lw.err_line, lw.errText());
         return false;
     }
+    if (!inl.disabled) inl.run(prog);
     if (!fwd.disabled) for (prog.funcs[0..prog.nfuncs]) |*f| fwd.run(f);
     if (!reassoc.disabled) {
         for (prog.funcs[0..prog.nfuncs]) |*f| {
@@ -305,6 +307,7 @@ pub fn main(init: std.process.Init) !void {
     var out_path: []const u8 = "";
     var do_compile = false;
     var do_asm = false;
+    var dump_asm: []const u8 = "";
     var do_pp = false;
 
     var i: usize = 1;
@@ -382,6 +385,20 @@ pub fn main(init: std.process.Init) !void {
             licm.trace = true;
         } else if (std.mem.eql(u8, a, "--no-fwd")) {
             fwd.disabled = true;
+        } else if (std.mem.eql(u8, a, "--dbg-bhome")) {
+            x64.dbg_bhome = true;
+        } else if (std.mem.startsWith(u8, a, "--dump-asm=")) {
+            // Debug: write the link-mode assembly (one Program for all TUs)
+            // somewhere, since -S compiles each TU on its own.
+            dump_asm = a["--dump-asm=".len..];
+        } else if (std.mem.eql(u8, a, "--no-inl")) {
+            inl.disabled = true;
+        } else if (std.mem.eql(u8, a, "--no-inl-prune")) {
+            inl.prune_disabled = true;
+        } else if (std.mem.startsWith(u8, a, "--inl-max=")) {
+            inl.max_insts = std.fmt.parseInt(u32, a["--inl-max=".len..], 10) catch inl.max_insts;
+        } else if (std.mem.eql(u8, a, "--inl-report")) {
+            inl.report = true;
         } else if (std.mem.eql(u8, a, "--no-noopconv")) {
             fwd.noop_conv = false;
         } else if (std.mem.eql(u8, a, "--licm-runtime")) {
@@ -521,6 +538,11 @@ pub fn main(init: std.process.Init) !void {
         // one file resolve to the definition in another (single .Lglobals image),
         // which is what the IR/PE link model expects.
         if (!compileInto(io, arena, &g_prog, sources[0..nsrc], true, true)) std.process.exit(1);
+        if (dump_asm.len > 0) {
+            var dt: []const u8 = &.{};
+            if (!emitAsm(arena, &g_prog, &dt)) std.process.exit(1);
+            _ = writeFile(io, dump_asm, dt);
+        }
         // One printf core for the whole image: the reduced one only when every
         // format literal here stays inside its subset and no object file (whose
         // `printf` calls we cannot see) is linked in alongside.
