@@ -39,6 +39,13 @@ pub var no_move: bool = false;
 pub var no_fold: bool = false;
 /// Turn dead-store elimination off (A/B and bisecting).
 pub var no_dse: bool = false;
+/// Drop the `lea` that published a dropped alloca store.  Off by default: it is
+/// three instructions per loop-body local (b_sw −1.8%, b_swp −0.5%) but it also
+/// shifts every following byte, and on the branch-dense b_fn that placement
+/// change costs 2.3% (results.md 8.44).  Opt in with `--peep-dse-lea`.
+pub var dse_lea_on: bool = false;
+/// Keep the `lea` that produced a dropped alloca store (`--peep-no-dse-lea`).
+pub var no_dse_lea: bool = true;
 /// Dead/redundant `mov` elimination.  Off by default: it is worth 2.6% on
 /// b_fib, but deleting those instructions moves the tiny benchmark loops by a
 /// few bytes and re-rolls the placement lottery (b_loop +98%, b_loopv +30% at
@@ -252,6 +259,16 @@ fn mentionsReg(s: []const u8, id: u8) bool {
     return false;
 }
 
+/// True when the first operand of `ops` is the register itself (`rax`), i.e.
+/// the instruction writes it. A memory operand (`dword ptr [rax + 4]`) or a
+/// later position (`movsx r11d, byte ptr [rax]`) reads the address only.
+fn firstOperandIsReg(ops: []const u8, id: u8) bool {
+    const c = std.mem.indexOfScalar(u8, ops, ',') orelse ops.len;
+    const d0 = std.mem.trim(u8, ops[0..c], " ");
+    const ri = regInfo(d0) orelse return false;
+    return ri.id == id;
+}
+
 const Cache = struct {
     kind: [MAX_SLOT]Kind = @splat(.none),
     reg: [MAX_SLOT]u8 = @splat(0),
@@ -269,6 +286,8 @@ const Cache = struct {
     pend: [16]bool = @splat(false),
     /// `sub rsp, N` of the function being scanned (-1 when unknown).
     frame_size: i64 = -1,
+    /// Slots the current function stores more than once (see `single_store`).
+    multi: ?*const SlotSet = null,
 
     fn matOne(self: *Cache, out: *Buf, id: u8) void {
         if (!self.pend[id]) return;
@@ -300,7 +319,7 @@ const Cache = struct {
         var w: usize = 0;
         while (i < self.ntouched) : (i += 1) {
             const s = self.touched[i];
-            if (self.kind[s] == .faddr) {
+            if (self.kind[s] == .faddr and self.single_store(s)) {
                 self.touched[w] = s;
                 w += 1;
             } else {
@@ -309,6 +328,17 @@ const Cache = struct {
         }
         self.ntouched = w;
         self.dropPending();
+    }
+
+    /// A frame address may cross a label only for a slot the function stores
+    /// once: then every path that reaches the label has seen that one store
+    /// (`.alloca` runs in the entry block). A slot rewritten later -- `p = s`,
+    /// then `p = p + 1` in a loop -- must not carry the entry value into the
+    /// body, or the reload folds back to `&s` and the loop never advances.
+    fn single_store(self: *Cache, slot: u32) bool {
+        const m = self.multi orelse return true;
+        if (slot >= MAX_SLOT) return false;
+        return !setHas(m, slot);
     }
 
     /// Start of a function: nothing at all survives.
@@ -467,6 +497,12 @@ fn setHas(s: *const SlotSet, slot: u32) bool {
 const FnSlots = struct {
     read: SlotSet = @splat(0),
     local: SlotSet = @splat(0),
+    /// Slots this function stores to more than once. A frame-address fact may
+    /// only survive across a label when the slot is written exactly once (the
+    /// `.alloca` in the entry block); a slot rewritten later -- `p = s` then
+    /// `p = p + 1` in a loop -- would otherwise keep the *entry* value alive at
+    /// every label of the body, including the back edge.
+    multi: SlotSet = @splat(0),
 };
 
 /// Pass 1 over the text: for each function, note every slot that is read and
@@ -477,6 +513,7 @@ fn scanFrames(alloc: std.mem.Allocator, text: []const u8) !std.ArrayListUnmanage
     var list: std.ArrayListUnmanaged(FnSlots) = .empty;
     var cur: ?*FnSlots = null;
     var frame: i64 = -1;
+    var written: SlotSet = @splat(0);
     var pos: usize = 0;
     while (pos < text.len) {
         const nl = std.mem.indexOfScalarPos(u8, text, pos, '\n') orelse text.len;
@@ -487,6 +524,7 @@ fn scanFrames(alloc: std.mem.Allocator, text: []const u8) !std.ArrayListUnmanage
                 try list.append(alloc, .{});
                 cur = &list.items[list.items.len - 1];
                 frame = -1;
+                @memset(&written, 0);
             }
             continue;
         }
@@ -533,7 +571,12 @@ fn scanFrames(alloc: std.mem.Allocator, text: []const u8) !std.ArrayListUnmanage
             };
             // is this the destination operand of the mov?
             const is_dst = dst_is_slot and at < (std.mem.indexOfScalar(u8, parts.ops, ',') orelse parts.ops.len);
-            if (!is_dst) setMark(&f.read, n);
+            if (is_dst) {
+                if (n < MAX_SLOT) {
+                    if (setHas(&written, n)) setMark(&f.multi, n);
+                    setMark(&written, n);
+                }
+            } else setMark(&f.read, n);
             i = at + 7 + rb;
         }
     }
@@ -543,12 +586,35 @@ fn scanFrames(alloc: std.mem.Allocator, text: []const u8) !std.ArrayListUnmanage
 /// Pass 2: drop stores to value slots that the function never reads.  Runs on
 /// the folded text, after the reads that folding consumed (an immediate or a
 /// frame address that never reaches memory) have already disappeared.
+///
+/// When the dropped store is the one that published an `.alloca` address, the
+/// `lea` in front of it is dropped too.  That is sound even though the `lea` is
+/// what marks the slot as a C local for `scanFrames`: an address that escapes
+/// (`memcpy(&x)`, a call argument) is *read* from its slot, so such a store is
+/// never dropped in the first place, and the marker survives.
+/// The register an `.alloca` address lands in: `lea rax, [rsp + 248]`.  Nothing
+/// but the address of a local is ever spelled this way.
+fn allocaAddrReg(line: []const u8) ?u8 {
+    const parts = splitMnemonic(line);
+    if (!std.mem.eql(u8, parts.mn, "lea")) return null;
+    const c = std.mem.indexOfScalar(u8, parts.ops, ',') orelse return null;
+    const dst = std.mem.trim(u8, parts.ops[0..c], " ");
+    const src = std.mem.trim(u8, parts.ops[c + 1 ..], " ");
+    if (!std.mem.startsWith(u8, src, "[rsp + ")) return null;
+    const ri = regInfo(dst) orelse return null;
+    return ri.id;
+}
+
 fn dsePass(alloc: std.mem.Allocator, text: []const u8) []const u8 {
     var frames = scanFrames(alloc, text) catch return text;
     var out = Buf.init(alloc, text.len + 64);
     var cur: ?*FnSlots = null;
     var fi: usize = 0;
     var pos: usize = 0;
+    // One line of lookbehind: dropping the store of an `.alloca` address also
+    // orphans the `lea` that produced it, so hold each line back until the
+    // next one has been classified.
+    var pending: ?[]const u8 = null;
     while (pos < text.len) {
         const nl = std.mem.indexOfScalarPos(u8, text, pos, '\n') orelse text.len;
         const line = text[pos..nl];
@@ -559,8 +625,11 @@ fn dsePass(alloc: std.mem.Allocator, text: []const u8) []const u8 {
                 cur = if (fi < frames.items.len) &frames.items[fi] else null;
                 fi += 1;
             }
-            out.put(line);
-            if (has_nl) out.putChar('\n');
+            if (pending) |p| {
+                out.put(p);
+                out.putChar('\n');
+            }
+            pending = line;
             continue;
         }
         const parts = splitMnemonic(line);
@@ -573,6 +642,30 @@ fn dsePass(alloc: std.mem.Allocator, text: []const u8) []const u8 {
                         if (cur) |f| {
                             if (!setHas(&f.read, s) and !setHas(&f.local, s)) {
                                 if (trace) std.debug.print("peep: dead store [{s}] {s}\n", .{ line, line });
+                                // `lea rax, [rsp + N]` + `mov [slot], rax`: with
+                                // the store gone the address in rax is dead too,
+                                // as long as the next instruction does not read
+                                // it before writing it.
+                                const src = std.mem.trim(u8, parts.ops[c + 1 ..], " ");
+                                var drop_prev = false;
+                                if (dse_lea_on and !no_dse_lea and pending != null) {
+                                    const p = pending.?;
+                                    if (allocaAddrReg(p)) |id| {
+                                        if (regInfo(src)) |si| {
+                                            if (si.id == id) {
+                                                const nxt = nextLine(text, pos);
+                                                drop_prev = !touchesReg(nxt, id);
+                                            }
+                                        }
+                                    }
+                                }
+                                if (!drop_prev) {
+                                    if (pending) |p| {
+                                        out.put(p);
+                                        out.putChar('\n');
+                                    }
+                                }
+                                pending = null;
                                 continue;
                             }
                         }
@@ -580,10 +673,29 @@ fn dsePass(alloc: std.mem.Allocator, text: []const u8) []const u8 {
                 }
             }
         }
-        out.put(line);
-        if (has_nl) out.putChar('\n');
+        if (pending) |p| {
+            out.put(p);
+            out.putChar('\n');
+        }
+        pending = line;
+    }
+    if (pending) |p| {
+        out.put(p);
+        out.putChar('\n');
     }
     return out.slice();
+}
+
+/// The next non-empty line after `pos`, without consuming it.
+fn nextLine(text: []const u8, pos: usize) []const u8 {
+    var p = pos;
+    while (p < text.len) {
+        const nl = std.mem.indexOfScalarPos(u8, text, p, '\n') orelse text.len;
+        const line = text[p..nl];
+        if (line.len != 0) return line;
+        p = if (nl < text.len) nl + 1 else text.len;
+    }
+    return "";
 }
 
 /// `cmp a, b` / `setl al` / `movzx eax, al` / `test eax, eax` / `jnz L` is just
@@ -943,6 +1055,7 @@ fn foldPass(alloc: std.mem.Allocator, text: []const u8) []const u8 {
                 fn_index += 1;
                 fold = !no_fold and (fold_max < 0 or fn_index <= fold_max);
                 cur_frames = if (fn_index <= frames.items.len) &frames.items[@intCast(fn_index - 1)] else null;
+                cache.multi = if (cur_frames) |cf| &cf.multi else null;
             } else cache.reset();
             out.put(line);
             if (has_nl) out.putChar('\n');
@@ -1016,6 +1129,12 @@ fn foldPass(alloc: std.mem.Allocator, text: []const u8) []const u8 {
                     }
                 }
                 cache.matOne(&out, id);
+                // The register now really holds the address, but this instruction
+                // is neither a `mov` nor an address-only use of it: if it writes
+                // the register (`add rax, rcx`, `shl rax, cl`) the address is
+                // gone and the fact must not survive to a later store, which
+                // would otherwise record a bogus `.faddr` for that slot.
+                if (firstOperandIsReg(parts.ops, id)) cache.regfa[id] = NO_FA;
             }
         }
 

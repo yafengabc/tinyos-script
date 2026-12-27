@@ -372,6 +372,8 @@ pub fn main(init: std.process.Init) !void {
             x64.chaincmp = false;
         } else if (std.mem.eql(u8, a, "--no-shift-imm")) {
             x64.no_shift_imm = true;
+        } else if (std.mem.eql(u8, a, "--no-dead-alloca")) {
+            x64.no_dead_alloca = true;
         } else if (std.mem.eql(u8, a, "--jt-trace")) {
             x64.jt_trace = true;
         } else if (std.mem.eql(u8, a, "--debug-pad-fold")) {
@@ -447,6 +449,11 @@ pub fn main(init: std.process.Init) !void {
             peep.no_fold = true;
         } else if (std.mem.eql(u8, a, "--peep-no-dse")) {
             peep.no_dse = true;
+        } else if (std.mem.eql(u8, a, "--peep-dse-lea")) {
+            peep.dse_lea_on = true;
+            peep.no_dse_lea = false;
+        } else if (std.mem.eql(u8, a, "--peep-no-dse-lea")) {
+            peep.no_dse_lea = true;
         } else if (std.mem.eql(u8, a, "--peep-dead-mov")) {
             peep.dead_mov_on = true;
         } else if (std.mem.eql(u8, a, "--peep-no-branch")) {
@@ -667,3 +674,4 @@ fn legacy(io: Io, arena: std.mem.Allocator, args: []const []const u8) !void {
     usage();
     std.process.exit(2);
 }
+// dbg

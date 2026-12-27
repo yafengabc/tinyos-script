@@ -59,6 +59,9 @@ const Asm = struct {
     jt_tables: []JtTable = &.{},
     jt_n: u32 = 0,
     nloc: u8 = 0,
+    /// Frame size of the function being emitted, so a C local can be named
+    /// `[rbp - N]` without going through its `.alloca` (see `directLocal`).
+    frame: u32 = 0,
     /// P3b: this function keeps `lea rdi, [rip + .Lglobals]` live for the whole
     /// body (pool slot 6 is reserved for it), so a global access is
     /// `[rdi + rcx*4 + K]` instead of `lea` + `[rax + rcx*4]`.
@@ -535,6 +538,51 @@ fn foldFor(e: *Asm, v: u32) ?AddrFold {
     return e.fold[v];
 }
 
+/// Kill switch for naming a C local straight off rbp (`--no-dead-alloca`).
+pub var no_dead_alloca: bool = false;
+
+/// Where a static alloca's storage sits, as a positive `[rbp - N]` offset.
+fn localOff(e: *Asm, imm: i64) ?u32 {
+    const from_rsp: u32 = 32 + 160 + 8 * @as(u32, @intCast(imm));
+    if (e.frame <= from_rsp) return null;
+    return e.frame - from_rsp;
+}
+
+/// A local that is only ever read and written from the block that allocates it
+/// needs no address at all: `[rbp - N]` names the storage directly.  Such an
+/// access is what peep would fold the pointer round-trip into anyway, so the
+/// `.alloca`'s `lea` + slot, the pointer load and the indirect access all go
+/// away (results.md 8.44).
+///
+/// Anything else -- a `gep`, a call argument, a use from another block (peep's
+/// facts are block-local, so the pointer really is needed there) -- keeps the
+/// old shape.
+fn directLocal(e: *Asm, f: *const ir.Function, v: u32) ?u32 {
+    if (no_dead_alloca or v == ir.NO_VAL or v >= e.cur_nvals) return null;
+    if (locOf(e, v) != null) return null;
+    const di = e.defs[v];
+    if (di == ir.NO_INST or di >= f.ninst) return null;
+    const d = &f.insts[di];
+    if (d.op != .alloca) return null;
+    var i: u32 = 0;
+    while (i < f.ninst) : (i += 1) {
+        const p = &f.insts[i];
+        var hit = p.a == v or p.b == v;
+        var k: u32 = 0;
+        while (k < p.nargs) : (k += 1) {
+            if (p.args[k] == v) hit = true;
+        }
+        if (!hit) continue;
+        if (p.op != .load and p.op != .store) return null;
+        if (p.a != v) return null;
+        // An elided store is written by its producer through whatever path that
+        // producer uses, so the pointer has to stay.  An elided load is fine:
+        // `emitLoadBody` addresses the slot the same way `.load` does.
+        if (p.op == .store and i < e.inl.len and (e.inl[i] & 8) != 0) return null;
+    }
+    return localOff(e, d.imm);
+}
+
 /// P2c: a single-use value is recomputed at its use site instead of landing in
 /// its own frame slot, which deletes the `mov [t],eax` / `mov eax,[t]` pair
 /// that every binary operation used to pay for.
@@ -893,6 +941,13 @@ fn emitLoadBody(e: *Asm, prog: *const ir.Program, ins: *const ir.Inst, base: []c
     var mem: []const u8 = "[rax]";
     var note: ?AddrFold = null;
     var note_base: []const u8 = base;
+    if (e.cur_f) |f| {
+        if (directLocal(e, f, ins.a)) |o| {
+            mem = std.fmt.bufPrint(&membuf, "[rbp - {d}]", .{o}) catch "[rax]";
+            e.emit("  mov {s}, dword ptr {s}\n", .{ dst32, mem });
+            return;
+        }
+    }
     if (foldFor(e, ins.a)) |fd| {
         if (gbaseMem(e, &membuf, fd)) |m| {
             if (fd.idx != ir.NO_VAL) e.movIdx(fd);
@@ -1728,6 +1783,7 @@ pub fn emitProgram(prog: *const ir.Program, buf: []u8) EmitResult {
         }
         const pad: u32 = if (needs_alloca) 512 else 40 + stack_args + 56 + 16;
         const frame_size: u32 = roundUp16(8 * f.nvals + 8 * f.nmem + pad);
+        a.frame = frame_size;
         // A static function stays object-local: two objects may each define
         // their own `helper` without colliding at link time.
         if (!f.local) {
@@ -2598,6 +2654,8 @@ fn emitInst(e: *Asm, prog: *const ir.Program, f: *const ir.Function, fi: u32, ii
                 e.emit("  mov {s}, 0\n", .{loc_pool32[r]});
                 return;
             }
+            // Storage that is only ever named `[rbp - N]` needs no pointer.
+            if (directLocal(e, f, ins.dst) != null) return;
             const mem_off: u32 = 32 + 160 + 8 * @as(u32, @intCast(ins.imm));
             e.emit("  lea rax, [rsp + {d}]\n", .{mem_off});
             vstore64(e, ins.dst, "rax");
@@ -2625,7 +2683,9 @@ fn emitInst(e: *Asm, prog: *const ir.Program, f: *const ir.Function, fi: u32, ii
             var mem: []const u8 = "[rax]";
             var used_base: []const u8 = "rax";
             var used_regs = false;
-            if (foldFor(e, ins.a)) |fd| {
+            if (directLocal(e, f, ins.a)) |o| {
+                mem = std.fmt.bufPrint(&membuf, "[rbp - {d}]", .{o}) catch "[rax]";
+            } else if (foldFor(e, ins.a)) |fd| {
                 if (gbaseMem(e, &membuf, fd)) |m| {
                     // P3b: the globals base is already in rdi, so a global
                     // access is one instruction even when it is indexed.
@@ -2705,7 +2765,9 @@ fn emitInst(e: *Asm, prog: *const ir.Program, f: *const ir.Function, fi: u32, ii
             }
             var membuf: [48]u8 = undefined;
             var mem: []const u8 = "[rcx]";
-            if (foldFor(e, ins.a)) |fd| {
+            if (directLocal(e, f, ins.a)) |o| {
+                mem = std.fmt.bufPrint(&membuf, "[rbp - {d}]", .{o}) catch "[rcx]";
+            } else if (foldFor(e, ins.a)) |fd| {
                 var used_base: []const u8 = "rdx";
                 var used_regs = false;
                 if (gbaseMem(e, &membuf, fd)) |m| {
@@ -2944,3 +3006,4 @@ fn emitInst(e: *Asm, prog: *const ir.Program, f: *const ir.Function, fi: u32, ii
         else => unreachable,
     }
 }
+
