@@ -189,6 +189,12 @@ pub var no_acc_reuse: bool = false;
 /// Kill switch for naming a promoted local's register directly as the right
 /// operand of an ALU op (--no-promoted-b).  Default ON.
 pub var no_promoted_b: bool = false;
+
+/// Kill switch for naming the right operand of an ALU op straight out of the
+/// register that already holds it, outside the inlined-operand path
+/// (`add r14d, r11d` instead of `mov ecx, r11d` + `add r14d, ecx`).
+/// `--no-breg-b`: keep the copy through ecx.  Default ON (results.md 8.41).
+pub var no_breg_b: bool = false;
 /// `--no-layout`: emit blocks in IR order (pre-P4 behaviour).
 pub var no_layout: bool = false;
 /// --no-rotate: keep the 8.29 loop rotation off (results.md 8.29).
@@ -1334,6 +1340,25 @@ fn promotedLoadReg(e: *Asm, f: *const ir.Function, v: u32) ?u8 {
     return locOf(e, p.a);
 }
 
+/// The 32-bit register that already holds `v`, if any: a block-home scratch,
+/// a value the register allocator parked in the pool (`vloc`), or the cell of
+/// a promoted local whose load it is.
+fn aluRegOf(e: *Asm, f: *const ir.Function, v: u32) ?[]const u8 {
+    if (v == ir.NO_VAL or v >= e.cur_nvals) return null;
+    if (v < e.bhome.len and e.bhome[v] != 0) return bhome_pool32[e.bhome[v] - 1];
+    if (v < e.vloc.len and e.vloc[v] != 0) return loc_pool32[e.vloc[v] - 1];
+    if (promotedLoadReg(e, f, v)) |pr| return loc_pool32[pr];
+    return null;
+}
+
+/// Ops whose right operand must sit in cl/ecx (shifts) or that divide by it.
+fn needsCl(op: ir.Op) bool {
+    return switch (op) {
+        .shl, .lshr, .ashr, .sdiv, .srem, .udiv, .urem => true,
+        else => false,
+    };
+}
+
 const JtTable = struct {
     /// True for a compacted compare chain: same target list, no table bytes.
     chain: bool = false,
@@ -2103,7 +2128,22 @@ fn emitBin(e: *Asm, prog: *const ir.Program, f: *const ir.Function, ii: u32, ins
         } else {
             vload(e, rA, ins.a);
         }
-        if (!inl_b) vload(e, "ecx", ins.b);
+        if (!inl_b) {
+            // The right operand often already lives in a register (`fact` and
+            // `i` both block-homed): name it instead of copying it through
+            // ecx.  Shifts/divides need cl, and a register equal to the
+            // destination would silently build `x + x`, so those keep the copy.
+            var named = false;
+            if (!no_breg_b and !needsCl(ins.op) and constI32(e, f, ins.b) == null) {
+                if (aluRegOf(e, f, ins.b)) |rb| {
+                    if (!std.mem.eql(u8, rb, rA)) {
+                        rB = rb;
+                        named = true;
+                    }
+                }
+            }
+            if (!named) vload(e, "ecx", ins.b);
+        }
     }
     switch (ins.op) {
         .add => e.emit("  add {s}, {s}\n", .{ rA, rB }),

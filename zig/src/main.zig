@@ -341,6 +341,8 @@ pub fn main(init: std.process.Init) !void {
             x64.no_rip_mem = true;
         } else if (std.mem.eql(u8, a, "--no-promoted-b")) {
             x64.no_promoted_b = true;
+        } else if (std.mem.eql(u8, a, "--no-breg-b")) {
+            x64.no_breg_b = true;
         } else if (std.mem.eql(u8, a, "--no-acc-reuse")) {
             x64.no_acc_reuse = true;
         } else if (std.mem.eql(u8, a, "--no-gbase")) {
