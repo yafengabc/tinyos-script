@@ -10,7 +10,7 @@
            │
    ┌───────┴─────────────────────────────┐
    │                                     │
- driver（暂在 main.zig 内）           backend/mod.zig（注册表）
+ driver.zig                           backend/mod.zig（注册表）
    │                                     │
    ├── c/            C 源码 → AST        ├── iface.zig      后端接口
    ├── ir/           AST → IR → passes   ├── x86.zig        x86-64 适配器
@@ -28,7 +28,8 @@
 | `ir/pass/` | `ir/ir.zig`, `util/` | `c/`, `backend/`, `obj/` |
 | `backend/x86/` | `ir/ir.zig`, `obj/module.zig`, `util/` | `c/`, `obj/coff.zig`, `obj/pe.zig`, `main.zig` |
 | `obj/` | `obj/module.zig`, `util/` | 任何 `backend/`（2026-12-27 前的 `coff.zig → asmz.zig` 已切断） |
-| `main.zig` | 全部 | — |
+| `driver.zig` | 全部（`c/`→`ir/`→`pass`→`backend`→`obj`） | — |
+| `main.zig` | `driver.zig`、`backend/iface.zig`（`--target=` 解析）、各 pass 的 `pub var` 开关 | 不直接碰 `c/`/`ir/`/`obj/` 内部 |
 
 `obj/module.zig` 是**唯一的交换格式**：`Sec`/`Sym`/`Rel`/`Object` 由后端编码器填充，
 由 `coff.zig`（写 .o）和 `pe.zig`（链接 .exe）消费。两边都不认识对方。
@@ -37,7 +38,8 @@
 
 ```
 src/
-  main.zig              CLI + 驱动流水线（pp → parse → lower → passes → backend → obj → link）
+  main.zig              CLI：参数 → 全局开关 + `--target=`，其余全部委给 driver
+  driver.zig            驱动流水线（pp → parse → lower → passes → backend → obj → link）
   tests.zig             单测入口（zig build test）
   c/
     pp.zig              预处理器（#include/#define/条件编译）
@@ -85,8 +87,15 @@ pub const Backend = struct {
     target: Target,
     emitText: *const fn (prog: *const ir.Program, buf: []u8) EmitResult,
     assemble: *const fn (alloc, name, text, out: *obj.Object) bool,
+    // 链接前的最后一道"按整个程序决定代码生成"的钩子；不需要就留 null
+    prepareLink: ?*const fn (prog: *const ir.Program, foreign_objects: bool) void = null,
 };
 ```
+
+`prepareLink` 存在的原因是 x86 后端有一个**链接期**才成立的决定：整程序的 printf
+格式串都无转换符时改用精简版 printf 核（`codegen.fmt_simple`）。这个决定既不是
+单 TU 的 codegen 选项，也只能在 driver 攒好全部对象、判断有没有外部 `.o` 之后做，
+所以挂在后端接口上，由 `driver.link` 在 `emitText` 之前调用。加后端时不需要实现它。
 
 驱动侧只做 `backend.get(target).emitText(...)` 与 `.assemble(...)`，
 `--target=<name>` 由 `iface.parseTarget` 解析，未知目标直接报错退出（码 2）。
@@ -106,13 +115,14 @@ pub const Backend = struct {
 
 已知的、将来会挡路的三处（按优先级）：
 
-- **`main.zig` 仍是驱动**：`compileInto/objectFromProgram/linkObjects` 与 CLI 混在一起。
-  下一步抽 `driver.zig`（只吃 `Options`，不解析 argv），main 只剩参数表。
 - **选项是散落的 `pub var`**：`x86/codegen.zig`、`peep.zig`、`asm.zig`、`pe.zig`
   各有十几个开关，CLI 直接写全局。多后端时应改成 `CodegenOptions` 结构体由驱动下发，
-  避免"新后端继承一堆 x86 开关"。
+  避免"新后端继承一堆 x86 开关"。（当前先用 `-O0/-O1/-O2/-Os/-Oz` 在 `opt.zig` 把
+  零散开关收敛成档位，见 §6；结构体化是下一步。）
 - **`obj/module.zig` 是单 `.text` + 单 `.data`**：够 COFF/PE 用；接 ELF 或需要
   `.rodata/.bss/.pdata` 多段的目标时要扩成段表（`Sec` 变成索引）。
+- **`runtime/runtime.c` 是 Win64 调用约定**：`printf`/`malloc`/入口都写死 x64 ABI，
+  第二个后端要自带运行时。
 
 ## 5. 验收
 

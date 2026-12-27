@@ -29,6 +29,7 @@ const fmtfold = @import("ir/pass/fmtfold.zig");
 const inl = @import("ir/pass/inl.zig");
 const asmz = @import("backend/x86/asm.zig");
 const backend = @import("backend/mod.zig");
+const driver = @import("driver.zig");
 const coff = @import("obj/coff.zig");
 const pe = @import("obj/pe.zig");
 
@@ -60,222 +61,7 @@ fn usage() void {
     , .{});
 }
 
-fn diag(prefix: []const u8, line: u32, msg: []const u8) void {
-    if (line != 0) {
-        std.debug.print("{s}: line {d}: {s}\n", .{ prefix, line, msg });
-    } else {
-        std.debug.print("{s}: {s}\n", .{ prefix, msg });
-    }
-}
-
-fn allocPpOut(io: Io, arena: std.mem.Allocator, path: []const u8) ?[]u8 {
-    const raw = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64 << 20)) catch return null;
-    const cap: usize = @as(usize, @intCast(raw.len)) * 16 + (8 << 20);
-    return arena.alloc(u8, cap) catch null;
-}
-
-/// Preprocess + parse + lower all sources into `prog`.
-fn compileInto(io: Io, arena: std.mem.Allocator, prog: *ir.Program, paths: []const []const u8, allow_undef: bool, lib_mode: bool) bool {
-    const tus = arena.alloc(lower_mod.TuInput, paths.len) catch {
-        diag("zsc", 0, "out of memory");
-        return false;
-    };
-    prog.* = .{ .alloc = arena };
-    var ntu: u32 = 0;
-    for (paths) |path| {
-        const outbuf = allocPpOut(io, arena, path) orelse {
-            diag("zsc", 0, "cannot read input or out of memory");
-            return false;
-        };
-        var pp = pp_mod.Pp.init(io, arena, outbuf);
-        const src = pp.run(path) orelse return false;
-
-        var toks = arena.alloc(lexer.Token, src.len / 2 + 1024) catch {
-            diag("zsc", 0, "out of memory");
-            return false;
-        };
-        var lex_err: u32 = 0;
-        var ntok = lexer.tokenize(src, toks, &lex_err);
-        if (lex_err == 0 and ntok == toks.len and toks[ntok - 1].kind != .eof) {
-            toks = arena.alloc(lexer.Token, src.len + 16) catch {
-                diag("zsc", 0, "out of memory");
-                return false;
-            };
-            lex_err = 0;
-            ntok = lexer.tokenize(src, toks, &lex_err);
-        }
-        if (lex_err != 0) {
-            diag("zsc", lex_err, "illegal character");
-            return false;
-        }
-        const ast = arena.create(astm.Ast) catch {
-            diag("zsc", 0, "out of memory");
-            return false;
-        };
-        ast.* = .{ .alloc = arena };
-
-        var p = parser_mod.Parser{ .src = src, .toks = toks[0..ntok], .ast = ast };
-        p.parseProgram();
-        if (p.failed) {
-            diag("zsc", p.err_line, p.errText());
-            return false;
-        }
-        tus[ntu] = .{ .src = src, .ast = ast };
-        ntu += 1;
-    }
-
-    var lw = lower_mod.Lower{ .prog = prog, .allow_undef = allow_undef, .lib_mode = lib_mode };
-    lw.lowerTus(tus[0..ntu]);
-    if (lw.failed) {
-        diag("zsc", lw.err_line, lw.errText());
-        return false;
-    }
-    if (!inl.disabled) inl.run(prog);
-    if (!fwd.disabled) for (prog.funcs[0..prog.nfuncs]) |*f| fwd.run(f);
-    if (!reassoc.disabled) {
-        for (prog.funcs[0..prog.nfuncs]) |*f| {
-            _ = reassoc.run(f);
-        }
-    }
-    if (!licm.disabled) for (prog.funcs[0..prog.nfuncs]) |*f| licm.run(f);
-    if (!fmtfold.disabled) fmtfold.run(prog);
-    return true;
-}
-
-/// Object/assembly mode: a translation unit does not need `main` (it may be a
-/// library part) and may reference symbols that another object defines.
-fn compileSources(io: Io, arena: std.mem.Allocator, paths: []const []const u8, allow_undef: bool) bool {
-    return compileInto(io, arena, &g_prog, paths, allow_undef, allow_undef);
-}
-
-/// Same pipeline but for in-memory source text (used for the embedded runtime).
-fn compileText(io: Io, arena: std.mem.Allocator, prog: *ir.Program, name: []const u8, text: []const u8, lib: bool) bool {
-    const cap: usize = @as(usize, text.len) * 8 + (4 << 20);
-    const outbuf = arena.alloc(u8, cap) catch {
-        diag("zsc", 0, "out of memory");
-        return false;
-    };
-    var pp = pp_mod.Pp.init(io, arena, outbuf);
-    const src = pp.runText(name, text) orelse return false;
-
-    var toks = arena.alloc(lexer.Token, src.len / 2 + 1024) catch {
-        diag("zsc", 0, "out of memory");
-        return false;
-    };
-    var lex_err: u32 = 0;
-    const ntok = lexer.tokenize(src, toks, &lex_err);
-    if (lex_err != 0) {
-        diag("zsc", lex_err, "illegal character");
-        return false;
-    }
-    const ast = arena.create(astm.Ast) catch return false;
-    ast.* = .{ .alloc = arena };
-    var p = parser_mod.Parser{ .src = src, .toks = toks[0..ntok], .ast = ast };
-    p.parseProgram();
-    if (p.failed) {
-        diag("zsc", p.err_line, p.errText());
-        return false;
-    }
-    const tus = arena.alloc(lower_mod.TuInput, 1) catch return false;
-    tus[0] = .{ .src = src, .ast = ast };
-    prog.* = .{ .alloc = arena };
-    var lw = lower_mod.Lower{ .prog = prog, .lib_mode = lib };
-    lw.lowerTus(tus);
-    if (lw.failed) {
-        diag("zsc", lw.err_line, lw.errText());
-        return false;
-    }
-    // The embedded runtime is C too; LICM on it stays opt-in
-    // (`--licm-runtime`) until its pointer-heavy loops are audited.
-    if (!licm.disabled and licm.runtime_enabled) for (prog.funcs[0..prog.nfuncs]) |*f| licm.run(f);
-    return true;
-}
-
-fn emitAsm(arena: std.mem.Allocator, prog: *const ir.Program, out: *[]const u8) bool {
-    var total_inst: usize = 0;
-    for (prog.funcs[0..prog.nfuncs]) |f| total_inst += f.ninst;
-    const buf = arena.alloc(u8, @max(@as(usize, 8 << 20), total_inst * 128 + (4 << 20))) catch return false;
-    const r = backend.get(target).emitText(prog, buf);
-    if (!r.ok) {
-        diag("zsc", 0, "asm output buffer overflow");
-        return false;
-    }
-    out.* = r.text;
-    return true;
-}
-
-fn assembleText(arena: std.mem.Allocator, name: []const u8, text: []const u8, out: *asmz.Object) bool {
-    return backend.get(target).assemble(arena, name, text, out);
-}
-
-fn objectFromProgram(arena: std.mem.Allocator, prog: *const ir.Program, name: []const u8) ?asmz.Object {
-    var asm_text: []const u8 = &.{};
-    if (!emitAsm(arena, prog, &asm_text)) return null;
-    var obj: asmz.Object = .{};
-    if (!assembleText(arena, name, asm_text, &obj)) return null;
-    // Export every non-static global as a COFF data symbol so that a separately
-    // compiled translation unit can reference it by name (`extern T x;`).
-    var gi: u32 = 0;
-    while (gi < prog.ngnames) : (gi += 1) {
-        const g = prog.gnames[gi];
-        if (obj.findSym(g.name) != null) continue;
-        _ = obj.addSym(arena, .{ .name = g.name, .kind = .data, .off = g.off, .global = true });
-    }
-    return obj;
-}
-
-fn runtimeObject(io: Io, arena: std.mem.Allocator) ?asmz.Object {
-    var prog: ir.Program = undefined;
-    if (!compileText(io, arena, &prog, "runtime.c", runtime_src, true)) return null;
-    return objectFromProgram(arena, &prog, "runtime.c");
-}
-
-fn writeFile(io: Io, path: []const u8, data: []const u8) bool {
-    Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data }) catch |err| {
-        std.debug.print("zsc: cannot write '{s}': {s}\n", .{ path, @errorName(err) });
-        return false;
-    };
-    return true;
-}
-
-fn readFile(io: Io, arena: std.mem.Allocator, path: []const u8) ?[]u8 {
-    return Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256 << 20)) catch |err| {
-        std.debug.print("zsc: cannot read '{s}': {s}\n", .{ path, @errorName(err) });
-        return null;
-    };
-}
-
-fn isObjectPath(path: []const u8) bool {
-    return std.mem.endsWith(u8, path, ".o") or std.mem.endsWith(u8, path, ".obj");
-}
-
-fn isSourcePath(path: []const u8) bool {
-    return std.mem.endsWith(u8, path, ".c");
-}
-
-/// a/b/c.c -> a/b/c.o
-fn objectNameFor(arena: std.mem.Allocator, src: []const u8) []const u8 {
-    const base = if (std.mem.lastIndexOfScalar(u8, src, '.')) |dot| src[0..dot] else src;
-    return std.fmt.allocPrint(arena, "{s}.o", .{base}) catch src;
-}
-
-fn linkObjects(io: Io, arena: std.mem.Allocator, objs: []asmz.Object, out_path: []const u8) bool {
-    const rt = runtimeObject(io, arena) orelse return false;
-    const all = arena.alloc(asmz.Object, objs.len + 1) catch return false;
-    @memcpy(all[0..objs.len], objs);
-    all[objs.len] = rt;
-    var err_name: []const u8 = "";
-    const img = pe.link(arena, all, &err_name) catch |err| {
-        switch (err) {
-            error.UndefinedSymbol => std.debug.print("zsc: undefined reference to '{s}'\n", .{err_name}),
-            error.DuplicateSymbol => std.debug.print("zsc: duplicate symbol '{s}'\n", .{err_name}),
-            error.NoMain => std.debug.print("zsc: no 'main' function defined\n", .{}),
-            else => std.debug.print("zsc: link failed: {s}\n", .{@errorName(err)}),
-        }
-        return false;
-    };
-    return writeFile(io, out_path, img);
-}
+const diag = driver.diag;
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -484,18 +270,20 @@ pub fn main(init: std.process.Init) !void {
         } else if (a.len > 1 and a[0] == '-') {
             std.debug.print("zsc: unknown option '{s}'\n", .{a});
             std.process.exit(2);
-        } else if (isObjectPath(a)) {
-            objects = try appendSlice(arena, objects, nobj, a);
+        } else if (driver.isObjectPath(a)) {
+            objects = try driver.appendSlice(arena, objects, nobj, a);
             nobj += 1;
         } else {
-            sources = try appendSlice(arena, sources, nsrc, a);
+            sources = try driver.appendSlice(arena, sources, nsrc, a);
             nsrc += 1;
         }
     }
 
+    const dctx = driver.Ctx{ .io = io, .arena = arena, .target = target };
+
     if (do_pp) {
         for (sources[0..nsrc]) |path| {
-            const outbuf = allocPpOut(io, arena, path) orelse {
+            const outbuf = driver.allocPpOut(dctx, path) orelse {
                 diag("zsc", 0, "cannot read input or out of memory");
                 std.process.exit(1);
             };
@@ -510,14 +298,14 @@ pub fn main(init: std.process.Init) !void {
         var asm_all: []u8 = &.{};
         var alen: usize = 0;
         for (sources[0..nsrc]) |path| {
-            if (!compileSources(io, arena, &.{path}, true)) std.process.exit(1);
+            if (!driver.compileSource(dctx, &g_prog, path)) std.process.exit(1);
             var text: []const u8 = &.{};
-            if (!emitAsm(arena, &g_prog, &text)) std.process.exit(1);
-            asm_all = try appendBytes(arena, asm_all, alen, text);
+            if (!driver.emitAsm(dctx, &g_prog, &text)) std.process.exit(1);
+            asm_all = try driver.appendBytes(arena, asm_all, alen, text);
             alen += text.len;
         }
         const dst = if (out_path.len > 0) out_path else "a.s";
-        if (!writeFile(io, dst, asm_all[0..alen])) std.process.exit(1);
+        if (!driver.writeFile(dctx, dst, asm_all[0..alen])) std.process.exit(1);
         return;
     }
 
@@ -531,14 +319,14 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(2);
         }
         for (sources[0..nsrc]) |path| {
-            if (!compileSources(io, arena, &.{path}, true)) std.process.exit(1);
-            const obj = objectFromProgram(arena, &g_prog, path) orelse std.process.exit(1);
+            if (!driver.compileSource(dctx, &g_prog, path)) std.process.exit(1);
+            const obj = driver.objectFrom(dctx, &g_prog, path) orelse std.process.exit(1);
             const bytes = coff.build(arena, &obj) catch {
                 diag("zsc", 0, "out of memory");
                 std.process.exit(1);
             };
-            const dst = if (out_path.len > 0) out_path else objectNameFor(arena, path);
-            if (!writeFile(io, dst, bytes)) std.process.exit(1);
+            const dst = if (out_path.len > 0) out_path else driver.objectNameFor(dctx, path);
+            if (!driver.writeFile(dctx, dst, bytes)) std.process.exit(1);
         }
         return;
     }
@@ -554,27 +342,20 @@ pub fn main(init: std.process.Init) !void {
         // All translation units go through one Program so that extern globals in
         // one file resolve to the definition in another (single .Lglobals image),
         // which is what the IR/PE link model expects.
-        if (!compileInto(io, arena, &g_prog, sources[0..nsrc], true, true)) std.process.exit(1);
+        if (!driver.compileInto(dctx, &g_prog, sources[0..nsrc], true, true)) std.process.exit(1);
         if (dump_asm.len > 0) {
             var dt: []const u8 = &.{};
-            if (!emitAsm(arena, &g_prog, &dt)) std.process.exit(1);
-            _ = writeFile(io, dump_asm, dt);
+            if (!driver.emitAsm(dctx, &g_prog, &dt)) std.process.exit(1);
+            _ = driver.writeFile(dctx, dump_asm, dt);
         }
-        // One printf core for the whole image: the reduced one only when every
-        // format literal here stays inside its subset and no object file (whose
-        // `printf` calls we cannot see) is linked in alongside.
-        x64.fmt_simple = nobj == 0 and !fmtfold.simple_disabled and fmtfold.simpleOk(&g_prog);
-        const obj = objectFromProgram(arena, &g_prog, sources[0]) orelse std.process.exit(1);
-        objs = try appendObj(arena, objs, n, obj);
-        n += 1;
     }
     for (objects[0..nobj]) |path| {
-        const bytes = readFile(io, arena, path) orelse std.process.exit(1);
+        const bytes = driver.readFile(dctx, path) orelse std.process.exit(1);
         const obj = coff.read(arena, bytes, path) catch |err| {
             std.debug.print("zsc: '{s}': bad object file ({s})\n", .{ path, @errorName(err) });
             std.process.exit(1);
         };
-        objs = try appendObj(arena, objs, n, obj);
+        objs = try driver.appendObj(arena, objs, n, obj);
         n += 1;
     }
     var dst: []const u8 = out_path;
@@ -586,32 +367,14 @@ pub fn main(init: std.process.Init) !void {
             dst = "a.exe";
         }
     }
-    if (!linkObjects(io, arena, objs[0..n], dst)) std.process.exit(1);
-}
-
-fn appendSlice(arena: std.mem.Allocator, list: []const []const u8, n: usize, v: []const u8) ![]const []const u8 {
-    const ns = try arena.alloc([]const u8, n + 1);
-    @memcpy(ns[0..n], list[0..n]);
-    ns[n] = v;
-    return ns;
-}
-
-fn appendBytes(arena: std.mem.Allocator, buf: []u8, n: usize, v: []const u8) ![]u8 {
-    const ns = try arena.alloc(u8, n + v.len);
-    @memcpy(ns[0..n], buf[0..n]);
-    @memcpy(ns[n..], v);
-    return ns;
-}
-
-fn appendObj(arena: std.mem.Allocator, list: []asmz.Object, n: usize, v: asmz.Object) ![]asmz.Object {
-    const ns = try arena.alloc(asmz.Object, n + 1);
-    @memcpy(ns[0..n], list[0..n]);
-    ns[n] = v;
-    return ns;
+    const prog: ?*const ir.Program = if (nsrc > 0) &g_prog else null;
+    const prog_name: []const u8 = if (nsrc > 0) sources[0] else "";
+    if (!driver.link(dctx, prog, prog_name, objs[0..n], dst)) std.process.exit(1);
 }
 
 fn legacy(io: Io, arena: std.mem.Allocator, args: []const []const u8) !void {
     const cmd = args[1];
+    const dctx = driver.Ctx{ .io = io, .arena = arena };
     const paths = try arena.alloc([]const u8, args.len);
     var nsrc: usize = 0;
     var out_path: []const u8 = "";
@@ -640,7 +403,7 @@ fn legacy(io: Io, arena: std.mem.Allocator, args: []const []const u8) !void {
 
     if (std.mem.eql(u8, cmd, "pp")) {
         for (paths[0..nsrc]) |path| {
-            const outbuf = allocPpOut(io, arena, path) orelse {
+            const outbuf = driver.allocPpOut(dctx, path) orelse {
                 diag("zsc", 0, "cannot read input or out of memory");
                 std.process.exit(1);
             };
@@ -650,7 +413,7 @@ fn legacy(io: Io, arena: std.mem.Allocator, args: []const []const u8) !void {
         }
         return;
     }
-    if (!compileSources(io, arena, paths[0..nsrc], false)) std.process.exit(1);
+    if (!driver.compileInto(dctx, &g_prog, paths[0..nsrc], false, false)) std.process.exit(1);
 
     if (std.mem.eql(u8, cmd, "ir")) {
         var total_inst: usize = 0;
@@ -675,8 +438,8 @@ fn legacy(io: Io, arena: std.mem.Allocator, args: []const []const u8) !void {
     }
     if (std.mem.eql(u8, cmd, "asm")) {
         var text: []const u8 = &.{};
-        if (!emitAsm(arena, &g_prog, &text)) std.process.exit(1);
-        if (!writeFile(io, out_path, text)) std.process.exit(2);
+        if (!driver.emitAsm(dctx, &g_prog, &text)) std.process.exit(1);
+        if (!driver.writeFile(dctx, out_path, text)) std.process.exit(2);
         return;
     }
     usage();

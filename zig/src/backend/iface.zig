@@ -47,4 +47,10 @@ pub const Backend = struct {
         text: []const u8,
         out: *om.Object,
     ) bool,
+
+    /// Optional hook just before the image is emitted: the backend may
+    /// specialize code or runtime for the final image (e.g. pick the reduced
+    /// printf when no foreign object can call into it).  `foreign_objects` is
+    /// true when the link includes objects the backend did not produce.
+    prepareLink: ?*const fn (prog: *const ir.Program, foreign_objects: bool) void = null,
 };
