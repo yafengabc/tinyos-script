@@ -33,7 +33,11 @@ const MAX_BLOCKS = 32;
 const MAX_CLONES = 256;
 
 pub fn run(prog: *ir.Program) void {
-    if (disabled) return;
+    if (disabled) {
+        // `-Oz` / `--no-inl` still want unused functions swept.
+        if (!prune_disabled) pruneDead(prog);
+        return;
+    }
     const counts = prog.alloc.alloc(u32, @max(prog.nfuncs, 1)) catch return;
     defer prog.alloc.free(counts);
     var fi: u32 = 0;
@@ -67,7 +71,7 @@ pub fn run(prog: *ir.Program) void {
 /// Drop `static` helpers whose every call site was cloned: the clone makes the
 /// original body unreachable, and keeping it would grow the image for nothing
 /// (`b_fib` otherwise carries one extra code page).
-fn pruneDead(prog: *ir.Program) void {
+pub fn pruneDead(prog: *ir.Program) void {
     const n = prog.nfuncs;
     if (n == 0) return;
     const calls = prog.alloc.alloc(u32, n) catch return;

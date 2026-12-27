@@ -180,7 +180,7 @@ pub fn compileText(
 /// IR-level optimization passes, in the one order that is known to be correct
 /// (inlining first: it clones bodies that the later passes then see).
 fn runPasses(prog: *ir.Program) void {
-    if (!inl.disabled) inl.run(prog);
+    inl.run(prog); // self-guarded; also prunes when inlining is off
     if (!fwd.disabled) for (prog.funcs[0..prog.nfuncs]) |*f| fwd.run(f);
     if (!reassoc.disabled) {
         for (prog.funcs[0..prog.nfuncs]) |*f| {

@@ -40,6 +40,7 @@
 src/
   main.zig              CLI：参数 → 全局开关 + `--target=`，其余全部委给 driver
   driver.zig            驱动流水线（pp → parse → lower → passes → backend → obj → link）
+  opt.zig               优化档位 -O0/-O1/-O2/-Os/-Oz → 一次性写好全部 pass/codegen 开关
   tests.zig             单测入口（zig build test）
   c/
     pp.zig              预处理器（#include/#define/条件编译）
@@ -118,7 +119,7 @@ pub const Backend = struct {
 - **选项是散落的 `pub var`**：`x86/codegen.zig`、`peep.zig`、`asm.zig`、`pe.zig`
   各有十几个开关，CLI 直接写全局。多后端时应改成 `CodegenOptions` 结构体由驱动下发，
   避免"新后端继承一堆 x86 开关"。（当前先用 `-O0/-O1/-O2/-Os/-Oz` 在 `opt.zig` 把
-  零散开关收敛成档位，见 §6；结构体化是下一步。）
+  零散开关收敛成档位，见 `docs/opt-levels.md`；结构体化是下一步。）
 - **`obj/module.zig` 是单 `.text` + 单 `.data`**：够 COFF/PE 用；接 ELF 或需要
   `.rodata/.bss/.pdata` 多段的目标时要扩成段表（`Sec` 变成索引）。
 - **`runtime/runtime.c` 是 Win64 调用约定**：`printf`/`malloc`/入口都写死 x64 ABI，

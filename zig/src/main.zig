@@ -30,6 +30,7 @@ const inl = @import("ir/pass/inl.zig");
 const asmz = @import("backend/x86/asm.zig");
 const backend = @import("backend/mod.zig");
 const driver = @import("driver.zig");
+const opt = @import("opt.zig");
 const coff = @import("obj/coff.zig");
 const pe = @import("obj/pe.zig");
 
@@ -51,7 +52,7 @@ fn usage() void {
         \\  -S              emit x86-64 assembly (.s)
         \\  -E              preprocess only, to stdout
         \\  -o <path>       output file (object, assembly or executable)
-        \\  -O0             accepted for compatibility
+        \\  -O0 -O1 -O2 -Os -Oz   optimization level (default -O2)
         \\  --version       print version
         \\  -h, --help      this help
         \\  files: *.c source, *.o/*.obj objects (link mode)
@@ -82,6 +83,10 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // ---- compiler-style driver ----------------------------------------
+    // Levels come first: an explicit `--no-*` later in the argv must be able to
+    // override whatever the level set (see opt.zig).
+    opt.apply(opt.prescan(args));
+
     var sources: []const []const u8 = &.{};
     var objects: []const []const u8 = &.{};
     var nsrc: usize = 0;
@@ -262,9 +267,10 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--version")) {
             std.debug.print("zsc 0.3 (self-hosted COFF/PE backend)\n", .{});
             return;
-        } else if (std.mem.eql(u8, a, "-O0") or std.mem.eql(u8, a, "-O1") or
-            std.mem.eql(u8, a, "-O2") or std.mem.eql(u8, a, "-g") or
-            std.mem.eql(u8, a, "-Wall") or std.mem.eql(u8, a, "-w"))
+        } else if (opt.parse(a) != null) {
+            // Already applied in the pre-scan above.
+        } else if (std.mem.eql(u8, a, "-g") or std.mem.eql(u8, a, "-Wall") or
+            std.mem.eql(u8, a, "-w"))
         {
             // accepted, no effect
         } else if (a.len > 1 and a[0] == '-') {
