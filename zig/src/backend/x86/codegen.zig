@@ -1807,7 +1807,7 @@ fn prepJumpTable(e: *Asm, f: *const ir.Function) void {
             std.debug.print("JT blk {d}: n={d} ok={} k={d} next={d} [{s}]\n", .{ b, cnt, s0.ok, s0.k, s0.next, buf[0..w] });
         }
         if (!s0.ok) continue;
-        var tgts: [64]u32 = undefined;
+        var tgts: [512]u32 = undefined;
         var n: u32 = 0;
         var cur = b;
         var k = s0.k;
@@ -1860,15 +1860,19 @@ fn prepJumpTable(e: *Asm, f: *const ir.Function) void {
         if (jt_trace) std.debug.print("JT head {d}: n={d} lo={d} def={d}\n", .{ b, n, s0.k, def });
         const tgt = e.alloc.alloc(u32, n) catch continue;
         @memcpy(tgt, tgts[0..n]);
+        // Eight ways and up a relative table beats any chain; below that the
+        // compacted chain is smaller, so the choice is made per switch rather
+        // than by a global flag.  (`--jumptable` lowers the bar to four.)
+        const wide = table_mode or n >= 8;
         e.jt_tables[e.jt_n] = .{
-            .chain = !table_mode,
+            .chain = !wide,
             .lo = s0.k,
             .hi = s0.k + @as(i32, @intCast(n)) - 1,
             .default_blk = def,
             .targets = tgt,
         };
         e.jt_of[b] = @intCast(e.jt_n);
-        e.jt_kind[b] = if (table_mode) 1 else 3;
+        e.jt_kind[b] = if (wide) 1 else 3;
         e.jt_stop[b] = jtStop(e, f, b);
         var j: u32 = 1;
         var c2 = s0.next;

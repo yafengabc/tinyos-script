@@ -4830,6 +4830,28 @@ pub const Lower = struct {
             }
         }
 
+        // Sort the labels by value.  The dispatch chain below is a pure
+        // by-value lookup, so the order is free to change, and sorting turns
+        // shuffled labels into runs of consecutive values — which is exactly
+        // the shape the backend needs to fold a chain into a jump table.
+        if (ncases > 1) {
+            var a: u32 = 1;
+            while (a < ncases) : (a += 1) {
+                const v = case_vals[a];
+                const nd = case_nodes[a];
+                const bl = case_blks[a];
+                var j: u32 = a;
+                while (j > 0 and case_vals[j - 1] > v) : (j -= 1) {
+                    case_vals[j] = case_vals[j - 1];
+                    case_nodes[j] = case_nodes[j - 1];
+                    case_blks[j] = case_blks[j - 1];
+                }
+                case_vals[j] = v;
+                case_nodes[j] = nd;
+                case_blks[j] = bl;
+            }
+        }
+
         const end_blk = self.newBlock();
         if (self.failed) return;
 
