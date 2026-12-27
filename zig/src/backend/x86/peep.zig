@@ -189,6 +189,11 @@ fn frameSlot(s: []const u8) ?u32 {
     const rest = s[prefix.len..];
     const rb = std.mem.indexOfScalar(u8, rest, ']') orelse return null;
     const n = std.fmt.parseInt(u32, rest[0..rb], 10) catch return null;
+    // Slots are byte offsets into the frame, so a function with a frame larger
+    // than MAX_SLOT would index the cache arrays out of bounds.  Such a slot
+    // is simply not tracked: untracked slots are treated as live everywhere
+    // (`note`/`forget` already ignore them), which keeps the pass correct.
+    if (n >= MAX_SLOT) return null;
     return n;
 }
 

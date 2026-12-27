@@ -4767,8 +4767,8 @@ pub const Lower = struct {
     }
 
     fn lowerSwitch(self: *Lower, n: *const Node) void {
-        const MAX_CASES = 32;
-        const MAX_STMTS = 128;
+        const MAX_CASES = 512;
+        const MAX_STMTS = 1024;
 
         var stmts: [MAX_STMTS]u32 = @splat(NO_NODE);
         var nstmt: u32 = 0;
