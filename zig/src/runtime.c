@@ -476,21 +476,31 @@ int rand(void) {
     return (int)((rand_state >> 16) & 0x7fff);
 }
 
-static void (*exit_handlers[32])(void);
-static int n_exit_handlers;
+/* Handlers live on the heap rather than in a fixed 32-pointer BSS array: that
+   array is 256 zero bytes every image pays for inside `.data`, which is enough
+   to push a small program's data past a 512-byte file-alignment block (hello
+   world 4096 -> 3584 B).  A list also drops the old 32-handler cap, and
+   prepending gives the LIFO order exit() wants. */
+struct exit_rec {
+    void (*fn)(void);
+    struct exit_rec *next;
+};
+static struct exit_rec *exit_head;
 
 int atexit(void (*fn)(void)) {
-    if (n_exit_handlers >= 32) return -1;
-    exit_handlers[n_exit_handlers] = fn;
-    n_exit_handlers = n_exit_handlers + 1;
+    struct exit_rec *r = (struct exit_rec *)malloc(16);
+    if (r == 0) return -1;
+    r->fn = fn;
+    r->next = exit_head;
+    exit_head = r;
     return 0;
 }
 
 void exit(int code) {
-    int i = n_exit_handlers;
-    while (i > 0) {
-        i = i - 1;
-        if (exit_handlers[i] != 0) exit_handlers[i]();
+    struct exit_rec *r = exit_head;
+    while (r != 0) {
+        if (r->fn != 0) r->fn();
+        r = r->next;
     }
     os_flush();
     ExitProcess((unsigned int)code);
