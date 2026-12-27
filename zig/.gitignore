@@ -1,0 +1,10 @@
+# zig build artifacts and scratch output — keep this tree source-only
+.zig-cache/
+zig-out/
+zig-out*/
+out-*/
+out_*.txt
+out-*.txt
+*.log
+cmp*.txt
+ir_*.txt
