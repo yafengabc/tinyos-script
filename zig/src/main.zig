@@ -253,8 +253,6 @@ pub fn main(init: std.process.Init) !void {
             peep.no_dse_lea = false;
         } else if (std.mem.eql(u8, a, "--peep-no-dse-lea")) {
             peep.no_dse_lea = true;
-        } else if (std.mem.eql(u8, a, "--peep-dead-mov")) {
-            peep.dead_mov_on = true;
         } else if (std.mem.eql(u8, a, "--peep-no-branch")) {
             peep.no_branch = true;
         } else if (std.mem.eql(u8, a, "--peep-trace")) {

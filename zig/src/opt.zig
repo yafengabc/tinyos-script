@@ -89,7 +89,6 @@ pub fn apply(l: Level) void {
     peep.no_dse = false;
     peep.dse_lea_on = false;
     peep.no_dse_lea = true;
-    peep.dead_mov_on = false;
     peep.no_branch = false;
 
     // x86 codegen.

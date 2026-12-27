@@ -50,7 +50,6 @@ pub var no_dse_lea: bool = true;
 /// b_fib, but deleting those instructions moves the tiny benchmark loops by a
 /// few bytes and re-rolls the placement lottery (b_loop +98%, b_loopv +30% at
 /// the landing that follows it).  Opt in with `--peep-dead-mov`.
-pub var dead_mov_on: bool = false;
 /// Turn the setcc/branch fold off.
 pub var no_branch: bool = false;
 /// Print per-function slot facts to stderr (`--peep-trace`).
@@ -853,139 +852,9 @@ fn layoutPass(alloc: std.mem.Allocator, text: []const u8) []const u8 {
 pub fn optimize(alloc: std.mem.Allocator, text: []const u8) []const u8 {
     var t = foldPass(alloc, text);
     if (!no_dse) t = dsePass(alloc, t);
-    if (dead_mov_on) t = deadMovPass(alloc, t);
     if (!no_branch) t = branchPass(alloc, t);
     if (!no_branch) t = layoutPass(alloc, t);
     return t;
-}
-
-/// Two register-level redundancies the slot-oriented emitter leaves behind:
-///
-///   mov r12d, 0            ; `locals` zero-initialises every alloca, and the
-///   mov eax, ecx           ; real store then writes the same register again
-///   mov r12d, eax          <- the first mov is dead
-///
-///   mov eax, ecx
-///   mov r12d, eax          ; neither operand of the copy is touched ...
-///   mov eax, ecx           <- ... so this is a re-materialisation of eax
-///
-/// Rule 1 keeps a `mov reg, imm` pending and drops it if a later instruction
-/// writes the same register before anything reads it.  Rule 2 remembers
-/// `mov A, B` facts and drops a repeat while both are still live.  Everything
-/// is block-local: a label, a branch or a call flushes and forgets.
-fn deadMovPass(alloc: std.mem.Allocator, text: []const u8) []const u8 {
-    var lines: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer lines.deinit(alloc);
-    var pos: usize = 0;
-    while (true) {
-        const nl = std.mem.indexOfScalarPos(u8, text, pos, '\n') orelse text.len;
-        lines.append(alloc, text[pos..nl]) catch return text;
-        if (nl >= text.len) break;
-        pos = nl + 1;
-    }
-
-    const Pending = struct { line: []const u8, dest: u8 };
-    var out = Buf.init(alloc, text.len + 64);
-    var facts: [16]?[]const u8 = @splat(null);
-    var pend: ?Pending = null;
-    var saved: usize = 0;
-
-    var i: usize = 0;
-    while (i < lines.items.len) : (i += 1) {
-        const ln = lines.items[i];
-        const t = std.mem.trim(u8, ln, " ");
-        if (t.len == 0) {
-            out.put(ln);
-            out.putChar('\n');
-            continue;
-        }
-        if (t[t.len - 1] == ':' or t[0] == '.') {
-            if (pend) |pd| {
-                out.put(pd.line);
-                out.putChar('\n');
-                pend = null;
-            }
-            @memset(&facts, null);
-            out.put(ln);
-            out.putChar('\n');
-            continue;
-        }
-
-        const parts = splitMnemonic(t);
-        if (isBranchOrCall(parts.mn) or isDumping(parts.mn)) {
-            if (pend) |pd| {
-                out.put(pd.line);
-                out.putChar('\n');
-                pend = null;
-            }
-            @memset(&facts, null);
-            out.put(ln);
-            out.putChar('\n');
-            continue;
-        }
-
-        const comma = std.mem.indexOfScalar(u8, parts.ops, ',');
-        const op0 = if (comma) |c| std.mem.trim(u8, parts.ops[0..c], " ") else std.mem.trim(u8, parts.ops, " ");
-        const op1 = if (comma) |c| std.mem.trim(u8, parts.ops[c + 1 ..], " ") else "";
-        const di = regInfo(op0);
-
-        if (pend) |pd| {
-            if (di != null and di.?.id == pd.dest and comma != null) {
-                if (trace) std.debug.print("peep: dead mov [{s}]\n", .{pd.line});
-                saved += 1;
-                pend = null;
-            } else if (touchesReg(ln, pd.dest)) {
-                out.put(pd.line);
-                out.putChar('\n');
-                pend = null;
-            }
-        }
-
-        if (std.mem.eql(u8, parts.mn, "mov") and comma != null) {
-            if (di) |dd| {
-                if (regInfo(op1)) |ss| {
-                    if (ss.id == dd.id) {
-                        saved += 1;
-                        continue;
-                    }
-                    if (facts[dd.id]) |f| {
-                        if (std.mem.eql(u8, f, op1)) {
-                            if (trace) std.debug.print("peep: redundant mov [{s}]\n", .{ln});
-                            saved += 1;
-                            continue;
-                        }
-                    }
-                    killFacts(&facts, op0);
-                    facts[dd.id] = op1;
-                    out.put(ln);
-                    out.putChar('\n');
-                    continue;
-                }
-                killFacts(&facts, op0);
-                facts[dd.id] = null;
-                if (isImm(op1)) {
-                    pend = .{ .line = ln, .dest = dd.id };
-                    continue;
-                }
-                out.put(ln);
-                out.putChar('\n');
-                continue;
-            }
-            out.put(ln);
-            out.putChar('\n');
-            continue;
-        }
-
-        if (di != null) killFacts(&facts, op0);
-        out.put(ln);
-        out.putChar('\n');
-    }
-    if (pend) |pd| {
-        out.put(pd.line);
-        out.putChar('\n');
-    }
-    if (trace) std.debug.print("peep: deadMov removed {d} lines\n", .{saved});
-    return out.slice();
 }
 
 /// Instructions that write registers not named in the operand list.
@@ -995,33 +864,6 @@ fn isDumping(mn: []const u8) bool {
         if (std.mem.eql(u8, mn, m)) return true;
     }
     return false;
-}
-
-fn killFacts(facts: *[16]?[]const u8, written: []const u8) void {
-    const wi = regInfo(written);
-    var k: usize = 0;
-    while (k < 16) : (k += 1) {
-        if (facts[k]) |f| {
-            if (std.mem.eql(u8, f, written)) {
-                facts[k] = null;
-            } else if (wi != null) {
-                if (regInfo(f)) |fi| {
-                    if (fi.id == wi.?.id) facts[k] = null;
-                }
-            }
-        }
-    }
-    if (wi) |w| facts[w.id] = null;
-}
-
-fn isImm(tok: []const u8) bool {
-    if (tok.len == 0) return false;
-    const body = if (tok[0] == '-') tok[1..] else tok;
-    if (body.len == 0) return false;
-    for (body) |c| {
-        if (!std.ascii.isDigit(c)) return false;
-    }
-    return true;
 }
 
 /// Textual "does this line touch register `id`" test, both widths plus the
