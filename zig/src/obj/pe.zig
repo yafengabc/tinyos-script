@@ -6,7 +6,7 @@
 //! relocations, emits a `.reloc` section and writes a runnable `.exe`.
 
 const std = @import("std");
-const asmz = @import("asmz.zig");
+const asmz = @import("../backend/x86/asm.zig");
 
 pub const Error = error{ OutOfMemory, UndefinedSymbol, DuplicateSymbol, NoMain, TooBig, BadReloc };
 

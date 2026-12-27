@@ -6,7 +6,7 @@
 //! be linked later without any binutils.
 
 const std = @import("std");
-const asmz = @import("asmz.zig");
+const asmz = @import("../backend/x86/asm.zig");
 
 pub const REL32: u16 = 0x0004;
 pub const ADDR64: u16 = 0x0001;

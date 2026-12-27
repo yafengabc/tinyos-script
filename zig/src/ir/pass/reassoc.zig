@@ -21,7 +21,7 @@
 //! `add` cannot be hoisted above anything the `sub` depended on).
 
 const std = @import("std");
-const ir = @import("ir.zig");
+const ir = @import("../ir.zig");
 
 pub var disabled: bool = false;
 

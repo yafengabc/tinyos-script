@@ -4,7 +4,7 @@
 //! Memory is deliberately simple: locals are `alloca` + typed `load`/`store`;
 //! a future mem2reg pass promotes them to SSA block params.
 const std = @import("std");
-const pool = @import("pool.zig");
+const pool = @import("../util/pool.zig");
 
 
 pub const NO_VAL: u32 = 0xffffffff;

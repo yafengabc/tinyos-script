@@ -8,7 +8,7 @@
 
 const std = @import("std");
 const stdhdr = @import("stdhdr.zig");
-const pool = @import("pool.zig");
+const pool = @import("../util/pool.zig");
 const Io = std.Io;
 
 const MAX_MACROS = 256;

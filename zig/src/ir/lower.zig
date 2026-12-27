@@ -5,8 +5,8 @@
 //! values; 64-bit types use i64 SSA values; memory ops carry the object width.
 
 const std = @import("std");
-const pool = @import("pool.zig");
-const astm = @import("ast.zig");
+const pool = @import("../util/pool.zig");
+const astm = @import("../c/ast.zig");
 const ir = @import("ir.zig");
 
 const Node = astm.Node;

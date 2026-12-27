@@ -25,7 +25,7 @@
 //! removes `printf` from the image.
 
 const std = @import("std");
-const ir = @import("ir.zig");
+const ir = @import("../ir.zig");
 
 /// `--no-fmtfold`
 pub var disabled: bool = false;

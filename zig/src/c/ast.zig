@@ -1,6 +1,6 @@
 //! C AST. Arena-backed growable slices: capacity expands on demand.
 const std = @import("std");
-const pool = @import("pool.zig");
+const pool = @import("../util/pool.zig");
 
 pub const NO_NODE: u32 = 0xffffffff;
 pub const MAX_NODES = 4096;

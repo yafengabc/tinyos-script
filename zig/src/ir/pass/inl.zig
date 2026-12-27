@@ -15,7 +15,7 @@
 //!
 //! `--no-inl` turns the pass off, `--inl-max=N` moves the size cap.
 const std = @import("std");
-const ir = @import("ir.zig");
+const ir = @import("../ir.zig");
 
 pub var disabled: bool = false;
 /// Instructions in the callee body above which it is not cloned.

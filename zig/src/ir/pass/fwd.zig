@@ -18,7 +18,7 @@
 //! block boundaries.
 
 const std = @import("std");
-const ir = @import("ir.zig");
+const ir = @import("../ir.zig");
 
 /// `--no-fwd`
 pub var disabled: bool = false;

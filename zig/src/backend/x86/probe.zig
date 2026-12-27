@@ -2,7 +2,7 @@
 // compared against GNU as without going through the whole C pipeline.
 //   zig run src/asmprobe.zig -- "movsxd rax, edx"
 const std = @import("std");
-const asmz = @import("asmz.zig");
+const asmz = @import("asm.zig");
 const Io = std.Io;
 
 pub fn main(init: std.process.Init) !void {

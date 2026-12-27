@@ -3,7 +3,7 @@
 //! signedness encoded in the opcode (sdiv/udiv, ashr/lshr, slt/ult, ...).
 
 const std = @import("std");
-const ir = @import("ir.zig");
+const ir = @import("../../ir/ir.zig");
 const peep = @import("peep.zig");
 
 pub const EmitResult = struct { text: []const u8, ok: bool };

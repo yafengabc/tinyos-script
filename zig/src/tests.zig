@@ -1,12 +1,12 @@
 //! Tiny unit tests for the prototype pieces (run with `zig build test`).
 
 const std = @import("std");
-const ir = @import("ir.zig");
-const lexer = @import("lexer.zig");
-const astm = @import("ast.zig");
-const parser_mod = @import("parser.zig");
-const lower_mod = @import("lower.zig");
-const interp = @import("interp.zig");
+const ir = @import("ir/ir.zig");
+const lexer = @import("c/lexer.zig");
+const astm = @import("c/ast.zig");
+const parser_mod = @import("c/parser.zig");
+const lower_mod = @import("ir/lower.zig");
+const interp = @import("ir/interp.zig");
 
 var g_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
 var g_ast: astm.Ast = .{};

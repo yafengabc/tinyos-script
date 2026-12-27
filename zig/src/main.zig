@@ -13,27 +13,27 @@
 const std = @import("std");
 const Io = std.Io;
 
-const lexer = @import("lexer.zig");
-const astm = @import("ast.zig");
-const pp_mod = @import("pp.zig");
-const parser_mod = @import("parser.zig");
-const ir = @import("ir.zig");
-const lower_mod = @import("lower.zig");
-const interp = @import("interp.zig");
-const x64 = @import("x64.zig");
-const peep = @import("peep.zig");
-const licm = @import("licm.zig");
-const reassoc = @import("reassoc.zig");
-const fwd = @import("fwd.zig");
-const fmtfold = @import("fmtfold.zig");
-const inl = @import("inl.zig");
-const asmz = @import("asmz.zig");
-const coff = @import("coff.zig");
-const pe = @import("pe.zig");
+const lexer = @import("c/lexer.zig");
+const astm = @import("c/ast.zig");
+const pp_mod = @import("c/pp.zig");
+const parser_mod = @import("c/parser.zig");
+const ir = @import("ir/ir.zig");
+const lower_mod = @import("ir/lower.zig");
+const interp = @import("ir/interp.zig");
+const x64 = @import("backend/x86/codegen.zig");
+const peep = @import("backend/x86/peep.zig");
+const licm = @import("ir/pass/licm.zig");
+const reassoc = @import("ir/pass/reassoc.zig");
+const fwd = @import("ir/pass/fwd.zig");
+const fmtfold = @import("ir/pass/fmtfold.zig");
+const inl = @import("ir/pass/inl.zig");
+const asmz = @import("backend/x86/asm.zig");
+const coff = @import("obj/coff.zig");
+const pe = @import("obj/pe.zig");
 
 var g_prog: ir.Program = undefined;
 
-const runtime_src = @embedFile("runtime.c");
+const runtime_src = @embedFile("runtime/runtime.c");
 
 fn usage() void {
     std.debug.print(

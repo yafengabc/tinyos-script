@@ -15,7 +15,7 @@
 //! alone). Pure ops are speculatively safe; alloca loads cannot fault.
 
 const std = @import("std");
-const ir = @import("ir.zig");
+const ir = @import("../ir.zig");
 
 /// LICM is opt-in (`--licm`): measured +1.7 ms (+2%) on b_sort, because a
 /// hoisted value has to live in a frame slot and the loop head then pays a

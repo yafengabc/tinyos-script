@@ -5,7 +5,7 @@
 //! PE linker. No external `as`, `ld`, CRT or import library is involved.
 
 const std = @import("std");
-const pool = @import("pool.zig");
+const pool = @import("../../util/pool.zig");
 
 pub const Sec = enum(u8) { text, data };
 pub const RelKind = enum(u8) { rel32, abs64 };
