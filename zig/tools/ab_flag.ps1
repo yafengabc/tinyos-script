@@ -7,12 +7,18 @@ param(
     [string]$Src = 'C:\Users\SONG\Documents\Projects\C-Script\bench\b_sort.c',
     [int]$Runs = 3,
     [int]$Rounds = 8,
-    [string]$Work = ''
+    [string]$Work = '',
+    # `--pad-fn=N` cannot survive a -File command line (PowerShell reads the
+    # `=` form as a parameter name), so padding is passed as a number instead.
+    [int]$PadA = -1,
+    [int]$PadB = -1
 )
 $ErrorActionPreference = 'Continue'
 # -ArgsB @() cannot survive a -File command line, so callers pass '' and we drop empties.
 $ArgsA = @($ArgsA | Where-Object { $_ -ne '' })
 $ArgsB = @($ArgsB | Where-Object { $_ -ne '' })
+if ($PadA -ge 0) { $ArgsA += "--pad-fn=$PadA" }
+if ($PadB -ge 0) { $ArgsB += "--pad-fn=$PadB" }
 $zsc = (Resolve-Path (Join-Path $PSScriptRoot '..\zig-out-rel\bin\zsc.exe')).Path
 $nopc = 'C:\Users\SONG\Documents\Projects\C-Script\bench\nop.c'
 if (-not $Work) { $Work = Join-Path $PSScriptRoot '..\out-cmp' }

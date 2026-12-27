@@ -380,6 +380,8 @@ pub fn main(init: std.process.Init) !void {
             licm.trace = true;
         } else if (std.mem.eql(u8, a, "--no-fwd")) {
             fwd.disabled = true;
+        } else if (std.mem.eql(u8, a, "--no-noopconv")) {
+            fwd.noop_conv = false;
         } else if (std.mem.eql(u8, a, "--licm-runtime")) {
             licm.runtime_enabled = true;
         } else if (std.mem.eql(u8, a, "--no-align")) {

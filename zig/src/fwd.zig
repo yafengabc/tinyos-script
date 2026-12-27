@@ -23,6 +23,16 @@ const ir = @import("ir.zig");
 /// `--no-fwd`
 pub var disabled: bool = false;
 
+/// `--no-noopconv`: keep `ext` nodes that convert a value to its own width.
+///
+/// The C frontend emits `ext` for every usual-arithmetic conversion, including
+/// `int -> int` on a literal, so a loop such as `for (i = 0; i < 500000000;
+/// i++)` carries `%k = iconst 5e8` + `%k2 = ext %k, 32`.  Each IR value owns a
+/// frame slot, so that identity convert costs a store, a reload and a second
+/// slot, and it also defeats the peephole's immediate fold (the constant never
+/// reaches the consumer).  Aliasing `%k2 -> %k` removes all three.
+pub var noop_conv: bool = true;
+
 pub fn run(f: *ir.Function) void {
     if (disabled) return;
     if (f.ninst == 0 or f.nvals == 0) return;
@@ -123,6 +133,23 @@ pub fn run(f: *ir.Function) void {
             }
         }
     }
+    // pass 2b: an `ext` that neither widens nor narrows is a register copy.
+    // Alias its result to the operand so every use reads the source value and
+    // the convert (plus its slot traffic) disappears.
+    if (noop_conv) {
+        i = 0;
+        while (i < ni) : (i += 1) {
+            const ins = f.insts[i];
+            if (ins.op != .ext) continue;
+            if (ins.dst == ir.NO_VAL or ins.a == ir.NO_VAL) continue;
+            const dst64 = ins.ty == .i64 or ins.ty == .ptr;
+            const bits: u16 = if (ins.imm < 1) 1 else if (ins.imm > 64) 64 else @intCast(ins.imm);
+            const noop = if (dst64) bits == 64 else bits == 32;
+            if (!noop) continue;
+            alias[ins.dst] = ins.a;
+            changes += 1;
+        }
+    }
     if (changes == 0) return;
 
     // pass 3: rewrite operands, then drop loads whose result is now unused.
@@ -148,7 +175,8 @@ pub fn run(f: *ir.Function) void {
     i = 0;
     while (i < ni) : (i += 1) {
         const ins = f.insts[i];
-        if (ins.op != .load or ins.dst == ir.NO_VAL) continue;
+        if (ins.op != .load and ins.op != .ext) continue;
+        if (ins.dst == ir.NO_VAL) continue;
         if (alias[ins.dst] == ir.NO_VAL) continue;
         if (uses[ins.dst] != 0) continue;
         if (prv[i] == ir.NO_INST) {
