@@ -250,6 +250,8 @@ pub fn main(init: std.process.Init) !void {
             peep.no_fold = true;
         } else if (std.mem.eql(u8, a, "--peep-no-dse")) {
             peep.no_dse = true;
+        } else if (std.mem.eql(u8, a, "--peep-no-cmp0")) {
+            peep.no_cmp0 = true;
         } else if (std.mem.eql(u8, a, "--peep-dse-lea")) {
             peep.dse_lea_on = true;
             peep.no_dse_lea = false;

@@ -39,6 +39,8 @@ pub var no_move: bool = false;
 pub var no_fold: bool = false;
 /// Turn dead-store elimination off (A/B and bisecting).
 pub var no_dse: bool = false;
+/// Keep `cmp reg, 0` instead of rewriting it to `test reg, reg`.
+pub var no_cmp0: bool = false;
 /// Drop the `lea` that published a dropped alloca store.  Off by default: it is
 /// three instructions per loop-body local (b_sw −1.8%, b_swp −0.5%) but it also
 /// shifts every following byte, and on the branch-dense b_fn that placement
@@ -859,7 +861,47 @@ pub fn optimize(alloc: std.mem.Allocator, text: []const u8) []const u8 {
     if (!no_dse) t = dsePass(alloc, t);
     if (!no_branch) t = branchPass(alloc, t);
     if (!no_branch) t = layoutPass(alloc, t);
+    // Must run after branchPass: the cmp/setcc/movzx/test/jnz folding is keyed on
+    // a leading `cmp`, and `cmp r, 0` is exactly what the setcc sequence starts
+    // with.  Rewriting it early turns 300 foldable sequences back into setcc.
+    if (!no_cmp0) t = cmpZeroPass(alloc, t);
     return t;
+}
+
+/// `cmp r, 0` -> `test r, r`.  Both clear CF/OF and set ZF/SF/PF the same way,
+/// and the register form is a byte shorter (3 vs 4 with a REX prefix).  Only
+/// the reg/0 shape is rewritten: `cmp [mem], 0` has no `test` equivalent.
+fn cmpZeroPass(alloc: std.mem.Allocator, text: []const u8) []const u8 {
+    var out = Buf.init(alloc, text.len + 32);
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const nl = std.mem.indexOfScalarPos(u8, text, pos, '\n') orelse text.len;
+        const line = text[pos..nl];
+        const has_nl = nl < text.len;
+        const sm = splitMnemonic(line);
+        var rewritten = false;
+        if (std.mem.eql(u8, sm.mn, "cmp")) {
+            if (std.mem.indexOfScalar(u8, sm.ops, ',')) |comma| {
+                const lhs = std.mem.trim(u8, sm.ops[0..comma], " ");
+                const rhs = std.mem.trim(u8, sm.ops[comma + 1 ..], " ");
+                const is_zero = std.mem.eql(u8, rhs, "0") or std.mem.eql(u8, rhs, "0x0");
+                if (is_zero and regInfo(lhs) != null) {
+                    out.put("  test ");
+                    out.put(lhs);
+                    out.put(", ");
+                    out.put(lhs);
+                    if (has_nl) out.putChar('\n');
+                    rewritten = true;
+                }
+            }
+        }
+        if (!rewritten) {
+            out.put(line);
+            if (has_nl) out.putChar('\n');
+        }
+        pos = if (has_nl) nl + 1 else text.len;
+    }
+    return out.slice();
 }
 
 /// Instructions that write registers not named in the operand list.
