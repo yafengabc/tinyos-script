@@ -482,6 +482,15 @@ fn patchJ(word: u32, disp0: i32) u32 {
 fn splitGlobals(b: *Builder) BuildError!void {
     const alloc = b.alloc;
     const bytes = b.prog.global_bytes[0..b.prog.global_size];
+    const trace = @import("../../ir/lower.zig").trace_strings;
+    if (trace) {
+        std.debug.print("globals: {d} bytes:", .{bytes.len});
+        for (bytes, 0..) |ch, k| {
+            if (k % 16 == 0) std.debug.print("\n  {d:4}:", .{k});
+            std.debug.print(" {x:0>2}", .{ch});
+        }
+        std.debug.print("\n", .{});
+    }
 
     var patch = alloc.alloc(bool, bytes.len) catch return error.OutOfMemory;
     defer alloc.free(patch);
@@ -491,23 +500,46 @@ fn splitGlobals(b: *Builder) BuildError!void {
         while (i < 4 and r.off + i < bytes.len) : (i += 1) patch[r.off + i] = true;
     }
 
+    if (trace) {
+        for (b.prog.gobjs[0..b.prog.ngobjs]) |o| {
+            std.debug.print("obj off {d} size {d}\n", .{ o.off, o.size });
+        }
+    }
     var i: u32 = 0;
     var data_off: u32 = 0;
     var bss_off: u32 = 0;
     while (i < bytes.len) {
         const start = i;
-        const want_zero = bytes[i] == 0 and !patch[i];
         var j = i;
         while (j < bytes.len) {
             const z = bytes[j] == 0 and !patch[j];
-            if (z != want_zero) break;
+            if (z != (bytes[start] == 0 and !patch[start])) break;
             j += 1;
         }
-        // Pad to the next 4-byte boundary (with zero bytes, which either kind
-        // can hold) so every run starts where the front end's layout expects
-        // it modulo the alignment of the objects inside it.
-        while (j < bytes.len and j % 4 != 0) j += 1;
-        if (want_zero) {
+        // Never end a run inside a global object: the object's interior is
+        // reached as `object_symbol + k`, so it has to stay contiguous in the
+        // address space even when it holds zeros.
+        while (true) {
+            var end = j;
+            for (b.prog.gobjs[0..b.prog.ngobjs]) |o| {
+                if (j > o.off and j < o.off + o.size) {
+                    end = o.off + o.size;
+                    break;
+                }
+            }
+            if (end == j) break;
+            j = if (end > bytes.len) @intCast(bytes.len) else end;
+        }
+        // The kind is whatever survived: a run that grew past an object's
+        // zeros into real data has to be emitted as `.data`.
+        var all_zero = true;
+        for (bytes[start..j], start..) |ch, k| {
+            if (ch != 0 or patch[k]) {
+                all_zero = false;
+                break;
+            }
+        }
+        if (all_zero) {
             const name = std.fmt.allocPrint(alloc, ".Lgb{d}", .{b.segs.items.len}) catch return error.OutOfMemory;
             b.segs.append(alloc, .{ .start = start, .len = j - start, .off = bss_off, .bss = true, .name = name }) catch return error.OutOfMemory;
             bss_off += j - start;
@@ -517,6 +549,11 @@ fn splitGlobals(b: *Builder) BuildError!void {
             data_off += j - start;
         }
         i = j;
+    }
+    if (trace) {
+        for (b.segs.items) |s| {
+            std.debug.print("run {s} start {d} len {d} off {d} bss {}\n", .{ s.name, s.start, s.len, s.off, s.bss });
+        }
     }
 }
 
@@ -535,12 +572,9 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
     for (prog.gnames[0..prog.ngnames]) |g| {
         b.gsyms.append(alloc, .{ .name = g.name, .off = g.off }) catch return error.OutOfMemory;
     }
-    // Pointer-valued initialisers: the IR keeps an 8-byte slot per pointer; on
-    // RV32 only the low 4 bytes are meaningful (kept so the offsets the front
-    // end computed still line up).
+    // Pointer-valued initialisers: one abs32 relocation per pointer slot (the
+    // front end lays a pointer out in `tg.ptrBytes()` bytes, 4 on rv32).
     for (prog.relocs[0..prog.nrelocs]) |r| {
-        // `r.off` is the 4-byte pointer slot inside the global blob; `r.to` is
-        // the target (a global offset, or a function index).
         const slot = b.locate(r.off) orelse return b.fail("relocation slot outside the global blob", .{});
         if (slot.seg.bss) return b.fail("relocation slot in .bss", .{});
         const sym: []const u8, const addend: i32 = switch (r.kind) {

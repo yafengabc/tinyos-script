@@ -368,6 +368,26 @@ pub const Program = struct {
     /// Names of symbols referenced but not defined here; resolved by the linker.
     exts: [][]const u8 = &.{},
     nexts: u32 = 0,
+    /// Extent of every object placed in the global blob, in allocation order.
+    /// A backend may move all-zero runs to `.bss` -- but never across one of
+    /// these extents, because code reaches an object's interior through its
+    /// own symbol (`obj + k`) and that arithmetic assumes the object is
+    /// contiguous in the address space.
+    gobjs: []GObj = &.{},
+    ngobjs: u32 = 0,
+
+    pub const GObj = struct {
+        off: u32,
+        size: u32,
+    };
+
+    pub fn addGObj(self: *Program, off: u32, size: u32) bool {
+        if (size == 0) return true;
+        if (!pool.ensure(GObj, self.alloc, &self.gobjs, self.ngobjs, @as(usize, self.ngobjs) + 1)) return false;
+        self.gobjs[self.ngobjs] = .{ .off = off, .size = size };
+        self.ngobjs += 1;
+        return true;
+    }
 
     pub const GName = struct {
         name: []const u8,

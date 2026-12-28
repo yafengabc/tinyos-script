@@ -15,6 +15,10 @@ const NO_NODE = astm.NO_NODE;
 const MAX_NEST = 256;
 const MAX_GLOBALS = astm.MAX_GLOBAL_DEFS;
 
+/// Debug switch (`--trace-strings`): print every string interned into the
+/// global blob: offset, length and a preview.
+pub var trace_strings: bool = false;
+
 /// C type. `bits` is the object width (8/16/32/64; 1 for a bool value, 64 for
 /// pointers). Pointer types additionally remember their pointee width/sign.
 const CTy = struct {
@@ -1218,7 +1222,7 @@ pub const Lower = struct {
                 self.fail(line, "function address initializer requires a function pointer", .{});
                 return false;
             }
-            self.putGlobN(off, 8, ir.fptrVal(ac.func_idx));
+            self.putGlobN(off, @intCast(tg.ptrBytes()), ir.fptrVal(ac.func_idx));
             return self.addReloc(off, .func, @intCast(ac.func_idx));
         }
         var total: i64 = 0;
@@ -1227,7 +1231,7 @@ pub const Lower = struct {
             self.fail(line, "global pointer initializer offset out of range", .{});
             return false;
         }
-        self.putGlobN(off, 8, total);
+        self.putGlobN(off, @intCast(tg.ptrBytes()), total);
         if (!ac.is_null) {
             if (!self.addReloc(off, .data, total)) return false;
         }
@@ -1451,19 +1455,28 @@ pub const Lower = struct {
             }
             const base = self.makeCtyDims(g.ty_bits, g.ty_unsigned, g.ty_float, g.struct_id, g.is_ptr, g.ptr_depth, g.fptr, g.sig, g.arr_dims, g.arr_ndims, g.ptr_to_arr);
             var off: u32 = 0;
+            var gsize: u32 = 0;
             if (g.is_array) {
-                off = self.globalAlloc(self.ctySize(base), self.ctyAlign(base));
+                gsize = self.ctySize(base);
+                off = self.globalAlloc(gsize, self.ctyAlign(base));
                 if (self.failed) return;
             } else if (base.ptr) {
-                off = self.globalAlloc(8, 8);
+                gsize = tg.ptrBytes();
+                off = self.globalAlloc(gsize, gsize);
                 if (self.failed) return;
             } else if (base.struct_id != 0) {
-                off = self.globalAlloc(self.ctySize(base), self.ctyAlign(base));
+                gsize = self.ctySize(base);
+                off = self.globalAlloc(gsize, self.ctyAlign(base));
                 if (self.failed) return;
             } else {
                 const esize = self.ctySize(base);
+                gsize = esize;
                 off = self.globalAlloc(esize, esize);
                 if (self.failed) return;
+            }
+            if (!self.prog.addGObj(off, gsize)) {
+                self.fail(0, "out of memory for global extents", .{});
+                return;
             }
             self.addGSym(name, base, g.is_array, g.arr_dims, g.arr_ndims, off, tu, g.is_static);
             if (self.failed) return;
@@ -1691,7 +1704,7 @@ pub const Lower = struct {
             e.arr_len = 0;
             return total * self.ctySize(e);
         }
-        if (t.ptr) return 8;
+        if (t.ptr) return tg.ptrBytes();
         if (t.float_) return t.bits / 8;
         if (t.struct_id != 0) return self.ast.structs[t.struct_id - 1].size;
         if (t.bits == 0) return 0; // void
@@ -1706,7 +1719,7 @@ pub const Lower = struct {
             e.arr_len = 0;
             return self.ctyAlign(e);
         }
-        if (t.ptr) return 8;
+        if (t.ptr) return tg.ptrBytes();
         if (t.float_) return t.bits / 8;
         if (t.struct_id != 0) return self.ast.structs[t.struct_id - 1].align_;
         return @min(@max(1, @as(u32, t.bits / 8)), 8);
@@ -1739,7 +1752,9 @@ pub const Lower = struct {
             p.elem_float = base.elem_float;
             p.elem_struct = base.elem_struct;
             p.elem_void = base.elem_void;
-            p.elem_size = 8;
+            // A pointer to a pointer: the pointee is one pointer wide, which is
+            // 8 on the x64 host bed and 4 on rv32.
+            p.elem_size = @intCast(tg.ptrBytes());
         } else {
             p.ptr_depth = 1;
             p.elem_size = @intCast(@min(self.ctySize(elem), 0xffff));
@@ -1800,7 +1815,7 @@ pub const Lower = struct {
             e.elem_float = t.elem_float;
             e.elem_struct = t.elem_struct;
             e.elem_void = t.elem_void;
-            e.elem_size = if (e.ptr_depth > 1) 8 else self.ptrBaseSize(t);
+            e.elem_size = if (e.ptr_depth > 1) @intCast(tg.ptrBytes()) else self.ptrBaseSize(t);
             return e;
         }
         return base;
@@ -2128,6 +2143,13 @@ pub const Lower = struct {
         while (i < bytes.len) : (i += 1) self.prog.global_bytes[goff + i] = bytes[i];
         self.prog.global_bytes[goff + bytes.len] = 0;
         self.prog.global_size = goff + @as(u32, @intCast(bytes.len)) + 1;
+        if (!self.prog.addGObj(goff, @as(u32, @intCast(bytes.len)) + 1)) {
+            self.fail(0, "out of memory for global extents", .{});
+            return null;
+        }
+        if (trace_strings) {
+            std.debug.print("str @{d} len {d}: {s}\n", .{ goff, bytes.len, bytes });
+        }
         return goff;
     }
 
@@ -4579,8 +4601,8 @@ pub const Lower = struct {
                         bytes = self.ctySize(base);
                         align_ = self.ctyAlign(base);
                     } else if (base.ptr) {
-                        bytes = 8;
-                        align_ = 8;
+                        bytes = tg.ptrBytes();
+                        align_ = bytes;
                     } else if (base.struct_id != 0) {
                         bytes = self.ctySize(base);
                         align_ = self.ctyAlign(base);
@@ -4590,6 +4612,10 @@ pub const Lower = struct {
                     }
                     const off = self.globalAlloc(bytes, align_);
                     if (self.failed) return;
+                    if (!self.prog.addGObj(off, bytes)) {
+                        self.fail(n.line, "out of memory for global extents", .{});
+                        return;
+                    }
                     self.addSymArr(name, base, n.is_array, n.arr_dims, n.arr_ndims, off);
                     if (self.failed) return;
                     if (self.nsyms > 0) self.syms[self.nsyms - 1].is_global = true;

@@ -28,6 +28,23 @@ class CPU:
         self.pc = 0
         self.steps = 0
         self.exit_code = None
+        self.out = bytearray()
+
+    # ---- syscalls (a7 = number, a0.. = args, first return value in a0)
+    def syscall(self):
+        num = self.x[17]
+        if num == 64:  # write(fd, buf, len)
+            fd = self.x[10]
+            buf = self.x[11]
+            ln = self.x[12]
+            data = bytes(self.rb(buf + i) for i in range(ln))
+            if fd in (1, 2):
+                self.out += data
+            self.x[10] = ln
+        elif num == 93:  # exit(code)
+            self.exit_code = self.x[10] & 0xFF
+        else:
+            raise RuntimeError(f"ecall {num} unsupported (pc=0x{self.pc:08x})")
 
     # ---- memory
     def rb(self, a):
@@ -201,7 +218,9 @@ class CPU:
         elif op == 0x0F:
             pass
         elif op == 0x73:
-            if (w >> 20) == 0:
+            if (w >> 20) == 0:  # ecall
+                self.syscall()
+            else:  # ebreak
                 raise RuntimeError(f"ebreak at 0x{self.pc:08x}")
         else:
             raise RuntimeError(f"bad opcode 0x{op:02x} at 0x{self.pc:08x}")

@@ -4161,3 +4161,81 @@ rvm 最大帧 1,552 → **640** 字节，`c.lwsp` 1,809 → 3,204、`c.swsp` 489
 用例因为要 `printf` 而被跳过，三个 TinyOS 程序在 rv32 上也跑不了——跨块活跃
 信息写错的后果是静默的错码。下一步应该给 rv32 测试台补一个最小 libc（`write`
 走 `ecall`），把那 58 个用例打开，作为这块分析的回归网。
+## 8.51.14 rv32 测试台补最小 libc：58 个 SKIP 变成真跑，压出 3 类 codegen bug
+
+上一节结尾留的作业就是这个。做下来收益比预期大：skip 一打开，立刻暴露了三类
+"在 x64 下永远看不出来"的指针宽度 bug。
+
+### 测试台：ecall 写 stdout + 自己编的 libc
+
+- `tools/rv32run.py`：原来把 `ecall` 一律当 `ebreak` 抛错，等于没有系统调用。
+  现在 `op 0x73` 按 `w>>20` 分流：`a7==64` 走 write（fd 1/2 追加到 `self.out`，
+  返回写入长度）、`a7==93` 置退出码，其它 imm 才抛 `ecall N unsupported`。
+- `tools/rv32libc.c`（新增，约 130 行，用 zsc 自己编）：`sys_write` 外部声明 +
+  `outc/outnum/outstr` + `putchar/puts/printf/strlen`。rv32 没有 `va_start` 的
+  真实取值，所以 `printf` 的签名写成 **固定 6 个整型尾参** `(char *fmt, int v0..v5)`
+  ——调用约定把前 8 个参数放 a0..a7，命名参数正好接到实参，`%d %i %u %x %X %c %s %%`
+  全部可用；宽度修饰和 `%ld` 不支持（`libmore` 因此仍 SKIP）。
+- `crt.s` 加 `sys_write: li a7,64; ecall; ret`；`rv32test.py` 把 libc 链进每个
+  用例，用例期望值来自 `zsc interp --target=rv32`（见下），stdout 不一致时打印
+  **首个差异行号**和两侧该行内容。
+
+`zsc interp` 现在要带 `--target=rv32` 当 oracle：默认 64 位宿主下
+`sizeof(int*)` 是 8，会让 `sizeofexpr` 这种完全正确的代码报差异（实测 8 vs 4，
+4 才是 rv32 的正确答案）。带上 target 后 interp 的 `bitsOf(.ptr)` 取
+`tg.ptr_bits`，指针算术、`sizeof(ptr)`、含指针的结构体布局都与目标一致。
+
+结果：**34 → 53 passed / 0 failed / 39 skipped**。剩下 39 个 skip 全是能力边界
+（i64 真运算与 load/store、`va_start/va_arg`、`malloc/sprintf` 等未实现的符号）。
+
+### 被压出来的三类 bug（都是 "8 字节指针" 假设）
+
+1. **`ctySize`/`ctyAlign` 把指针写死 8**（`ir/lower.zig`）。这个函数是全局聚合
+   初始化的步长来源：`int (*gops[3])(int)` 的元素步子按 8 走，而分配和
+   `initGlobalPtr` 的写入已经是 `tg.ptrBytes()`（4），两者一旦不一致，表里就是
+   `03000040 00000040 ...` 这种 8 字节槽里只填了低 4 字节，`gops[1]` 落在零上
+   → 跳到地址 0（`emu bad opcode 0x7f at 0x0`，就是 `fnptr2`）。改成
+   `if (t.ptr) return tg.ptrBytes();`。
+2. **`pointeeCty`/`p.elem_size` 里"指向指针的元素宽度"写死 8**。乘法只出现在
+   `ptr_depth > 1` 的分支，所以 `int *nums[3]` 的元素步长成 8 ——结构体偏移越界，
+   直接覆盖相邻的 alloca（探针 `p5.c` 里循环变量 `i` 被字符串指针的低字节盖掉，
+   `s += *bag.nums[i]` 累出 16,860,759 而不是 18）。
+3. **全局对象按 8 字节分配/写入**：`globalAlloc(8,8)`、块作用域 `static` 指针
+   `bytes=8; align_=8`、`putGlobN(off, 8, ...)` 两处（全局指针初始化）全改
+   `tg.ptrBytes()`（`putGlobN` 的第二参是 `u8`，要 `@intCast`）。
+
+### 顺带修掉的第四个：`splitGlobals` 把字符串/对象切坏
+
+`.data`/`.bss` 切分原来是 `while (j < bytes.len and j % 4 != 0) j += 1`，无条件
+把 zero-run 拉到 4 对齐，于是**紧邻 NUL 之后的字符串被吞掉前 1–3 字节**
+（`quoted` → `ted`）；反过来把 NUL 塞进 `.bss` 又让字符串没有终止符，`printf`
+一路打进下一个字面量（多打一行）。
+
+最终改成**按对象边界切**：`ir.Program` 新增 `gobjs/ngobjs`（`GObj{off,size}` +
+`addGObj`），`lower.zig` 在"文件作用域全局""块作用域 static""每条 intern 字符串
+（len+1）"三处登记范围；`splitGlobals` 里若切点落在某对象内部
+（`j > o.off and j < o.off + o.size`）就把整个对象并入当前 run，然后重算
+`all_zero` 决定 `.data`/`.bss`。这样零洞只在对象**之间**产生，不会切开对象。
+（中途只登记了文件作用域，`main()` 里的 `static int s/sarr` 没受保护，`inc1`/
+`multi1` 回归；补上块作用域登记后恢复。）
+
+调试开关：`--trace-strings`（`lower.trace_strings`）打印每条 intern 字符串的
+偏移与内容；`splitGlobals` 在 trace 下打印 blob 十六进制、`obj off/size` 列表和
+每个 run 的 `name/start/len/off/bss`。
+
+### 这一轮的数字
+
+`.text` 没变（这三个 bug 都在数据布局，不在指令选择）：
+
+| | rvm | rcc | csc |
+|---|---|---|---|
+| zsc rv32 | 38,290 | 99,966 | 133,338 |
+| clang -Oz | 9,418 | 37,544 | 44,049 |
+| 比值 | 4.07× | 2.66× | 3.03× |
+
+四道闸门：`cmp_flow` ALL MATCH、`e2e` 92 passed、`verify_bench` ALL MATCH、
+`rv32test` **53 passed / 0 failed / 39 skipped**（此前 34/0/58）。
+
+**方法论上的一条**：这批 bug 全部是 "x64 下 8 == 4 恰好都成立" 的假设，只有
+把测试台真正跑起来（而不是靠 x64 后端间接验证）才会暴露。以后 rv32 的每个
+改动都应该以 `rv32test` 全绿为前提，别再用 "x86 上过了" 当作通过依据。

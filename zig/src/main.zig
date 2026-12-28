@@ -196,6 +196,8 @@ pub fn main(init: std.process.Init) !void {
             x64.no_layout = true;
         } else if (std.mem.eql(u8, a, "--no-gaddr-fold")) {
             x64.no_gaddr_fold = true;
+        } else if (std.mem.eql(u8, a, "--trace-strings")) {
+            lower_mod.trace_strings = true;
         } else if (std.mem.eql(u8, a, "--no-relax")) {
             asmz.no_relax = true;
         } else if (std.mem.eql(u8, a, "--no-bhome")) {

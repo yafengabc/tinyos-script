@@ -34,7 +34,15 @@ _start:
     lui  t0, 0xff000
     sw   a0, 0(t0)
 1:  j    1b
+
+    .globl sys_write
+sys_write:
+    li   a7, 64
+    ecall
+    ret
 """
+
+LIBC = HERE / "rv32libc.c"
 
 sys.path.insert(0, str(HERE))
 import rv32run  # noqa: E402
@@ -49,15 +57,29 @@ def build_crt(work):
 
 
 def interp_expect(srcs):
-    p = subprocess.run([str(BIN), "interp", *[str(s) for s in srcs]],
+    # `--target=rv32` keeps the oracle faithful for sizeof(pointer) and any
+    # pointer arithmetic; without it the 64-bit default makes expected values
+    # disagree with the rv32 code for perfectly correct code.
+    p = subprocess.run([str(BIN), "interp", "--target=rv32", *[str(s) for s in srcs]],
                        capture_output=True, text=True)
     return p.returncode, p.stdout
+
+
+def build_libc(work):
+    obj = work / "libc.o"
+    p = subprocess.run([str(BIN), "-c", "--target=rv32", "-o", str(obj), str(LIBC)],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        msg = (p.stderr or p.stdout).strip().splitlines()
+        raise SystemExit(f"libc build failed: {msg[0] if msg else p.returncode}")
+    return obj
 
 
 def run_elf(path):
     mem, entry = rv32run.load_elf(str(path))
     cpu = rv32run.CPU(mem)
-    return cpu.run(entry)
+    code = cpu.run(entry)
+    return code, bytes(cpu.out).decode("utf-8", "replace")
 
 
 def main():
@@ -68,6 +90,7 @@ def main():
 
     work = Path(tempfile.mkdtemp(prefix="rv32gate-"))
     crt = build_crt(work)
+    libc = build_libc(work)
 
     passed = failed = skipped = 0
     for case in cases:
@@ -76,10 +99,6 @@ def main():
         expect, out = interp_expect(srcs)
         if not 0 <= expect <= 255:
             print(f"SKIP {name}: interp rc={expect}")
-            skipped += 1
-            continue
-        if out:
-            print(f"SKIP {name}: writes stdout (no rv32 libc yet)")
             skipped += 1
             continue
 
@@ -101,7 +120,7 @@ def main():
 
         elf = work / f"{name}.elf"
         p = subprocess.run([str(LD), "-m", "elf32lriscv", "-Ttext=0x1000", "-e", "_start",
-                            "-o", str(elf), str(crt), *[str(o) for o in objs]],
+                            "-o", str(elf), str(crt), str(libc), *[str(o) for o in objs]],
                            capture_output=True, text=True)
         if p.returncode != 0:
             first = (p.stderr or p.stdout).strip().splitlines()
@@ -110,7 +129,7 @@ def main():
             continue
 
         try:
-            got = run_elf(elf)
+            got, got_out = run_elf(elf)
         except RuntimeError as exc:
             print(f"FAIL {name}: emu {exc} (expect {expect})")
             failed += 1
@@ -119,8 +138,22 @@ def main():
         if got != expect:
             print(f"FAIL {name}: exit {got} vs interp {expect}")
             failed += 1
+        elif got_out != out:
+            a = got_out.splitlines()
+            b = out.splitlines()
+            i = 0
+            while i < min(len(a), len(b)) and a[i] == b[i]:
+                i += 1
+            print(f"FAIL {name}: stdout diverges at line {i + 1} "
+                  f"({len(a)} vs {len(b)} lines, exit {got})")
+            if i < len(a):
+                print(f"  rv32: {a[i]}")
+            if i < len(b):
+                print(f"  intp: {b[i]}")
+            failed += 1
         else:
-            print(f"PASS {name} (exit {got})")
+            tail = f", {len(out.splitlines())} stdout lines" if out else ""
+            print(f"PASS {name} (exit {got}{tail})")
             passed += 1
 
     print(f"{passed} passed, {failed} failed, {skipped} skipped")
