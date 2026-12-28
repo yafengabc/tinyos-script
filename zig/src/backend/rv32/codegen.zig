@@ -171,9 +171,14 @@ const Fn = struct {
     count: ?[]u32 = null,
     /// Home register of each value (`regalloc.NONE` = it lives in a slot).
     home: []const u8 = &.{},
+    /// Addresses folded into a memory operand by `foldMap`; `null` means the
+    /// value has to be built like any other.
+    fold: []const ?Fold = &.{},
     /// Callee-saved registers the allocation handed out; the prologue saves
     /// them just below `ra` and the epilogue restores them.
     sused: u16 = 0,
+    /// The function contains a call, so it has to keep `ra` alive.
+    has_call: bool = false,
 
     const Fix = struct {
         off: u32,
@@ -369,6 +374,13 @@ const Fn = struct {
     /// Register a definition of `v` should be computed into: its home, else ACC.
     fn defReg(self: *const Fn, v: u32) Reg {
         return self.homeOf(v) orelse ACC;
+    }
+
+    /// The memory operand `v` folded into, if the address analysis kept it out
+    /// of the value graph.
+    fn foldOf(self: *const Fn, v: u32) ?Fold {
+        if (v >= self.fold.len) return null;
+        return self.fold[v];
     }
 
     /// Register that already holds `v` for a *read*, without emitting anything:
@@ -864,11 +876,12 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
         // Which values live in a register for their whole range. Computed once
         // per function, before any emission: the counting passes and the final
         // pass must agree on it, or the branch-form memoisation drifts.
+        const fold = foldMap(alloc, f) catch return error.OutOfMemory;
         const ra_plan = if (regalloc_on) regalloc.build(alloc, f) catch return error.OutOfMemory else regalloc.Plan{ .home = &.{} };
         // First pass: an identity layout, only to learn which values reach
         // memory at all. The rest never occupy a slot.
         @memset(touched, false);
-        try countPass(&b, f, start, counts, &.{}, 0, touched, ra_plan.home, ra_plan.sused);
+        try countPass(&b, f, start, counts, &.{}, 0, touched, ra_plan.home, ra_plan.sused, fold);
         // Colour the touched values into as few slots as possible, then verify
         // the layout: a value may only start reaching memory because of the new
         // offsets, and it needs a real slot of its own. The set only grows, so
@@ -880,7 +893,7 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
         while (pass < 3) : (pass += 1) {
             @memset(counts, 0);
             @memset(grow, false);
-            try countPass(&b, f, start, counts, slot, nslot, grow, ra_plan.home, ra_plan.sused);
+            try countPass(&b, f, start, counts, slot, nslot, grow, ra_plan.home, ra_plan.sused, fold);
             var grew = false;
             for (grow, 0..) |g, i| {
                 if (g and !touched[i]) {
@@ -925,7 +938,7 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
         while (true) {
             @memcpy(rem, counts);
             b.code.shrinkRetainingCapacity(start);
-            const changed = try emitFunc(&b, f, modes, rem, false, slot, nslot, null, ra_plan.home, ra_plan.sused);
+            const changed = try emitFunc(&b, f, modes, rem, false, slot, nslot, null, ra_plan.home, ra_plan.sused, fold);
             round += 1;
             if (!changed or round >= 8) break;
         }
@@ -938,11 +951,11 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
 /// One measuring pass: emit into a throwaway buffer, keep only the read counts
 /// (and, when `touched` is given, which values reached memory). The code buffer
 /// and the relocation list are rolled back to `start`.
-fn countPass(b: *Builder, f: *const ir.Function, start: u32, counts: []u32, slot: []const u32, nslot: u32, touched: []bool, home: []const u8, sused: u16) BuildError!void {
+fn countPass(b: *Builder, f: *const ir.Function, start: u32, counts: []u32, slot: []const u32, nslot: u32, touched: []bool, home: []const u8, sused: u16, fold: []const ?Fold) BuildError!void {
     const scratch = b.alloc.alloc(u8, f.ninst + 8) catch return error.OutOfMemory;
     @memset(scratch, 0);
     const relocs = b.relocs.items.len;
-    _ = try emitFunc(b, f, scratch, counts, true, slot, nslot, touched, home, sused);
+    _ = try emitFunc(b, f, scratch, counts, true, slot, nslot, touched, home, sused, fold);
     b.code.shrinkRetainingCapacity(start);
     b.relocs.shrinkRetainingCapacity(relocs);
 }
@@ -956,17 +969,24 @@ fn applyPlan(slot: []u32, plan: slots.Plan) void {
     }
 }
 
-fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8, rem: []u32, counting: bool, slot: []const u32, nslot: u32, touched: ?[]bool, home: []const u8, sused: u16) BuildError!bool {
+fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8, rem: []u32, counting: bool, slot: []const u32, nslot: u32, touched: ?[]bool, home: []const u8, sused: u16, fold: []const ?Fold) BuildError!bool {
     var nvals = f.nvals;
     if (nvals == 0) nvals = 1;
 
-    // Stack arguments of the widest call in this function.
+    // Stack arguments of the widest call in this function, and whether it calls
+    // anything at all: a function that never calls does not have to keep `ra`
+    // (four bytes and a pair of instructions per function).
     var max_stack: u32 = 0;
+    var has_call = false;
     for (f.insts[0..f.ninst]) |ins| {
         const nargs: u32 = switch (ins.op) {
             .call, .call_ind, .printf, .sprintf, .libcall => ins.nargs,
             else => 0,
         };
+        switch (ins.op) {
+            .call, .call_ind, .printf, .sprintf, .libcall, .puts, .putchar, .memcpy => has_call = true,
+            else => {},
+        }
         if (nargs > 8) max_stack = @max(max_stack, 4 * (nargs - 8));
     }
     const out_max: u32 = (max_stack + 15) / 16 * 16;
@@ -976,7 +996,8 @@ fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8, rem: []u32, countin
     // when the function's own slots need 130 KiB of frame (rvm's `main`).
     const nsaved: u32 = @popCount(sused);
     const save_base: u32 = out_max;
-    const save_bytes: u32 = 4 + 4 * nsaved;
+    const ra_bytes: u32 = if (has_call) 4 else 0;
+    const save_bytes: u32 = ra_bytes + 4 * nsaved;
     const vals_off: u32 = save_base + save_bytes;
     const nslots: u32 = if (nslot != 0) nslot else nvals;
     const mem_off: u32 = (vals_off + 4 * nslots + 7) / 8 * 8;
@@ -990,17 +1011,17 @@ fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8, rem: []u32, countin
         if (ins.dst != ir.NO_VAL and ins.dst < nvals) vdef[ins.dst] = @intCast(ii);
     }
 
-    var fn_ = Fn{ .b = b, .f = f, .nvals = nvals, .vals_off = vals_off, .mem_off = mem_off, .frame = frame, .save_base = save_base, .start = @intCast(b.code.items.len), .labels = labels, .vdef = vdef, .modes = modes, .rem = rem, .slot = slot, .nslot = nslots, .touched = touched, .count = if (counting) rem else null, .home = home, .sused = sused };
+    var fn_ = Fn{ .b = b, .f = f, .nvals = nvals, .vals_off = vals_off, .mem_off = mem_off, .frame = frame, .save_base = save_base, .start = @intCast(b.code.items.len), .labels = labels, .vdef = vdef, .modes = modes, .rem = rem, .slot = slot, .nslot = nslots, .touched = touched, .count = if (counting) rem else null, .home = home, .sused = sused, .fold = fold, .has_call = has_call };
     defer fn_.fixes.deinit(b.alloc);
 
     // prologue
     if (frame > 2047) {
         fn_.li(TMP, -@as(i32, @intCast(frame)));
         fn_.put(enc.add(enc.sp, enc.sp, TMP));
-    } else {
+    } else if (frame != 0) {
         fn_.put(enc.addi(enc.sp, enc.sp, -@as(i32, @intCast(frame))));
     }
-    fn_.swSp(enc.ra, @intCast(save_base));
+    if (has_call) fn_.swSp(enc.ra, @intCast(save_base));
     {
         var j: u32 = 0;
         var i: u4 = 0;
@@ -1084,8 +1105,8 @@ fn epilogue(fn_: *Fn) void {
             fn_.lwSp(@intCast(regalloc.saved_pool[i]), @intCast(fn_.save_base + 4 + 4 * j));
         }
     }
-    fn_.lwSp(enc.ra, @intCast(fn_.save_base));
-    fn_.put(enc.addi(enc.sp, enc.sp, @intCast(fn_.frame)));
+    if (fn_.has_call) fn_.lwSp(enc.ra, @intCast(fn_.save_base));
+    if (fn_.frame != 0) fn_.put(enc.addi(enc.sp, enc.sp, @intCast(fn_.frame)));
     fn_.put(enc.ret());
 }
 
@@ -1192,6 +1213,94 @@ fn isNullPtr(fn_: *Fn, v: u32) bool {
     const ii = fn_.vdef[v];
     if (ii == ir.NO_INST) return false;
     return fn_.f.insts[ii].op == .pzero;
+}
+
+/// A `gep base, const, size` whose only reader is a load or a store: the address
+/// never has to be built, its byte displacement goes into the memory operand.
+/// This is the shape `p->field` and `&a[k]` (constant `k`) take after lowering,
+/// and building them as values left an `addi` plus a second load in front of
+/// every such access.
+const Fold = struct { base: u32, off: i32 };
+
+fn defInstAt(f: *const ir.Function, vdef: []const u32, v: u32) ?ir.Inst {
+    if (v == ir.NO_VAL or v >= vdef.len) return null;
+    const ii = vdef[v];
+    if (ii == ir.NO_INST or ii >= f.ninst) return null;
+    return f.insts[ii];
+}
+
+/// `iconst` value, as the backend folds it (one instruction, no i64/fp).
+fn constAt(f: *const ir.Function, vdef: []const u32, v: u32) ?i32 {
+    const ins = defInstAt(f, vdef, v) orelse return null;
+    if (ins.op != .iconst) return null;
+    if (ins.ty == .i64 or ins.ty == .f32 or ins.ty == .f64) return null;
+    return @truncate(ins.imm);
+}
+
+/// Is `v` an address into our own frame (`alloca`, or a constant `gep` on top of
+/// one)? Those are already folded into `off(sp)` by the emitter; leaving them to
+/// that path keeps the frame-pointer arithmetic out of this analysis.
+fn isFrameAddr(f: *const ir.Function, vdef: []const u32, v: u32, depth: u32) bool {
+    if (depth > 4) return false;
+    const ins = defInstAt(f, vdef, v) orelse return false;
+    return switch (ins.op) {
+        .alloca => true,
+        .gep => isFrameAddr(f, vdef, ins.a, depth + 1),
+        else => false,
+    };
+}
+
+fn foldMap(alloc: std.mem.Allocator, f: *const ir.Function) ![]?Fold {
+    const nv = if (f.nvals == 0) 1 else f.nvals;
+    const out = try alloc.alloc(?Fold, nv);
+    @memset(out, null);
+    const vdef = try alloc.alloc(u32, nv);
+    defer alloc.free(vdef);
+    @memset(vdef, ir.NO_INST);
+    for (f.insts[0..f.ninst], 0..) |ins, ii| {
+        if (ins.dst != ir.NO_VAL and ins.dst < nv) vdef[ins.dst] = @intCast(ii);
+    }
+    const uses = try alloc.alloc(u32, nv);
+    defer alloc.free(uses);
+    @memset(uses, 0);
+    // `addr_only[v]`: every reader of `v` takes it as the address of a load or a
+    // store. Anything else (an operand, a phi input, a stored value) disqualifies
+    // it, because then the address has to exist as a value after all.
+    const addr_only = try alloc.alloc(bool, nv);
+    defer alloc.free(addr_only);
+    @memset(addr_only, true);
+
+    for (f.insts[0..f.ninst]) |ins| {
+        const addr_use = ins.op == .load or ins.op == .store;
+        if (ins.a != ir.NO_VAL and ins.a < nv) {
+            uses[ins.a] += 1;
+            if (!addr_use) addr_only[ins.a] = false;
+        }
+        if (ins.b != ir.NO_VAL and ins.b < nv) {
+            uses[ins.b] += 1;
+            addr_only[ins.b] = false;
+        }
+        var k: u32 = 0;
+        while (k < ins.nargs) : (k += 1) {
+            const v = ins.args[k];
+            if (v == ir.NO_VAL or v >= nv) continue;
+            uses[v] += 1;
+            addr_only[v] = false;
+        }
+    }
+
+    for (f.insts[0..f.ninst]) |ins| {
+        if (ins.op != .gep) continue;
+        const d = ins.dst;
+        if (d == ir.NO_VAL or d >= nv) continue;
+        if (uses[d] != 1 or !addr_only[d]) continue;
+        const c = constAt(f, vdef, ins.b) orelse continue;
+        if (isFrameAddr(f, vdef, ins.a, 0)) continue;
+        const off = @as(i64, c) * @as(i64, @truncate(ins.imm));
+        if (off < -2048 or off > 2047) continue;
+        out[d] = .{ .base = ins.a, .off = @intCast(off) };
+    }
+    return out;
 }
 
 /// Word accesses go through the compressed forms when the displacement allows
@@ -1307,6 +1416,9 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
             fn_.store(ins.dst, ACC);
         },
         .gep => {
+            // The address only feeds one load/store: `foldMap` moved its
+            // displacement into that operand, so nothing has to exist here.
+            if (fn_.foldOf(ins.dst) != null) return;
             // `&frame[k]` with a constant index is just another frame address.
             if (frameOff(fn_, ins.a)) |base| {
                 if (constOf(fn_, ins.b)) |c| {
@@ -1353,6 +1465,12 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
                     return;
                 }
             }
+            if (fn_.foldOf(ins.a)) |fo| {
+                const base = fn_.readReg(fo.base, R0);
+                fn_.put(ldTo(rd, base, fo.off, kind));
+                fn_.store(ins.dst, rd);
+                return;
+            }
             const base = fn_.readReg(ins.a, R0);
             fn_.put(ldTo(rd, base, 0, kind));
             fn_.store(ins.dst, rd);
@@ -1375,17 +1493,19 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
                     return;
                 }
             }
-            const base = fn_.readReg(ins.a, R0);
+            const fo = fn_.foldOf(ins.a);
+            const base = if (fo) |x| fn_.readReg(x.base, R0) else fn_.readReg(ins.a, R0);
+            const off: i32 = if (fo) |x| x.off else 0;
             if (constOf(fn_, ins.b)) |c| {
                 if (w == 4 and c == 0) {
-                    fn_.put(enc.swTo(enc.zero, base, 0));
+                    fn_.put(enc.swTo(enc.zero, base, off));
                     return;
                 }
                 fn_.li(TMP, c);
-                fn_.put(stTo(TMP, base, 0, swKind(w)));
+                fn_.put(stTo(TMP, base, off, swKind(w)));
             } else {
                 const val = fn_.readReg(ins.b, R1);
-                fn_.put(stTo(val, base, 0, swKind(w)));
+                fn_.put(stTo(val, base, off, swKind(w)));
             }
         },
         .memcpy => {

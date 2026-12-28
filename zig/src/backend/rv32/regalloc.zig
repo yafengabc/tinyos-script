@@ -373,7 +373,7 @@ pub fn build(alloc: std.mem.Allocator, f: *const ir.Function) !Plan {
     }
 
     const Active = struct { reg: u8, end: u32 };
-    var act: [saved_pool.len + free_pool.len]Active = undefined;
+    var act: [saved_pool.len + free_pool.len + arg_pool.len]Active = undefined;
     var nact: usize = 0;
     var sused: u16 = 0;
     var nhome: u32 = 0;

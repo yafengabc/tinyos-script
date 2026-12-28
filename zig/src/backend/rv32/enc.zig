@@ -377,8 +377,10 @@ pub fn addiTo(rd: Reg, imm: i32) Inst {
 }
 
 /// `mv rd, rs`, compressed (c.mv needs both operands non-zero and distinct).
+/// A move onto itself emits nothing at all.
 pub fn mv(rd: Reg, rs: Reg) Inst {
-    if (rvc and rd != 0 and rs != 0 and rd != rs) return cMv(rd, rs);
+    if (rd == rs) return none;
+    if (rvc and rd != 0 and rs != 0) return cMv(rd, rs);
     return addi(rd, rs, 0);
 }
 
