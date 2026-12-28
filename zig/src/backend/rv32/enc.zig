@@ -413,17 +413,19 @@ pub fn liWide(rd: Reg, v: i32) Pair {
 
 /// Load with the compressed forms: c.lw for x8..x15 bases, c.lwsp for sp.
 pub fn lwTo(rd: Reg, rs1: Reg, disp: i32) Inst {
-    if (rvc and isEven(disp) and disp >= 0 and disp <= 124) {
-        if (rs1 == sp and rd != 0) return cLwsp(rd, disp);
-        if (compressibleReg(rd) and compressibleReg(rs1)) return cLw(rd, rs1, disp);
+    if (rvc and isEven(disp) and disp >= 0) {
+        // c.lwsp reaches 0..252; c.lw only 0..124.
+        if (rs1 == sp and rd != 0 and disp <= 252) return cLwsp(rd, disp);
+        if (disp <= 124 and compressibleReg(rd) and compressibleReg(rs1)) return cLw(rd, rs1, disp);
     }
     return load(rd, rs1, disp, .lw);
 }
 
 pub fn swTo(rs2: Reg, rs1: Reg, disp: i32) Inst {
-    if (rvc and isEven(disp) and disp >= 0 and disp <= 124) {
-        if (rs1 == sp) return cSwsp(rs2, disp);
-        if (compressibleReg(rs2) and compressibleReg(rs1)) return cSw(rs2, rs1, disp);
+    if (rvc and isEven(disp) and disp >= 0) {
+        // c.swsp reaches 0..252; c.sw only 0..124.
+        if (rs1 == sp and disp <= 252) return cSwsp(rs2, disp);
+        if (disp <= 124 and compressibleReg(rs2) and compressibleReg(rs1)) return cSw(rs2, rs1, disp);
     }
     return store(rs2, rs1, disp, .sw);
 }

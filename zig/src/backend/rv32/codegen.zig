@@ -135,6 +135,10 @@ const Fn = struct {
     /// which is exact by construction.
     acc_val: u32 = ir.NO_VAL,
     rem: []u32 = &.{},
+    /// Slot index of each value (a permutation of `0..nvals`), filled from the
+    /// access counts so the hottest values sit in the low frame offsets that
+    /// `c.lwsp`/`c.swsp` can reach.  Empty means the identity permutation.
+    slot: []const u32 = &.{},
     count: ?[]u32 = null,
 
     const Fix = struct {
@@ -277,7 +281,8 @@ const Fn = struct {
     }
 
     fn vOff(self: *const Fn, v: u32) i32 {
-        return @intCast(self.vals_off + 4 * v);
+        const s = if (self.slot.len != 0) self.slot[v] else v;
+        return @intCast(self.vals_off + 4 * s);
     }
 
     /// Load value `v` into `r`.
@@ -556,15 +561,33 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
             // counts are wanted, so the buffer and the relocation list both
             // have to be rolled back to where they were.
             const relocs = b.relocs.items.len;
-            _ = try emitFunc(&b, f, scratch, counts, true);
+            _ = try emitFunc(&b, f, scratch, counts, true, &.{});
             b.code.shrinkRetainingCapacity(start);
             b.relocs.shrinkRetainingCapacity(relocs);
         }
+        // Order the slots by descending access count: `c.lwsp`/`c.swsp` reach
+        // only the first 252 bytes of the frame, so putting the hottest values
+        // there turns their `lw`/`sw` into 2-byte instructions.
+        const order = alloc.alloc(u32, nv) catch return error.OutOfMemory;
+        for (order, 0..) |*o, i| o.* = @intCast(i);
+        {
+            var i: u32 = 1;
+            while (i < nv) : (i += 1) {
+                const v = order[i];
+                const c = counts[v];
+                var j = i;
+                while (j > 0 and counts[order[j - 1]] < c) : (j -= 1) order[j] = order[j - 1];
+                order[j] = v;
+            }
+        }
+        const slot = alloc.alloc(u32, nv) catch return error.OutOfMemory;
+        for (order, 0..) |v, r| slot[v] = @intCast(r);
+
         var round: u32 = 0;
         while (true) {
             @memcpy(rem, counts);
             b.code.shrinkRetainingCapacity(start);
-            const changed = try emitFunc(&b, f, modes, rem, false);
+            const changed = try emitFunc(&b, f, modes, rem, false, slot);
             round += 1;
             if (!changed or round >= 8) break;
         }
@@ -574,7 +597,7 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
     return writeElf(alloc, name, &b);
 }
 
-fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8, rem: []u32, counting: bool) BuildError!bool {
+fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8, rem: []u32, counting: bool, slot: []const u32) BuildError!bool {
     var nvals = f.nvals;
     if (nvals == 0) nvals = 1;
 
@@ -600,7 +623,7 @@ fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8, rem: []u32, countin
         if (ins.dst != ir.NO_VAL and ins.dst < nvals) vdef[ins.dst] = @intCast(ii);
     }
 
-    var fn_ = Fn{ .b = b, .f = f, .nvals = nvals, .vals_off = vals_off, .mem_off = mem_off, .frame = frame, .start = @intCast(b.code.items.len), .labels = labels, .vdef = vdef, .modes = modes, .rem = rem, .count = if (counting) rem else null };
+    var fn_ = Fn{ .b = b, .f = f, .nvals = nvals, .vals_off = vals_off, .mem_off = mem_off, .frame = frame, .start = @intCast(b.code.items.len), .labels = labels, .vdef = vdef, .modes = modes, .rem = rem, .slot = slot, .count = if (counting) rem else null };
     defer fn_.fixes.deinit(b.alloc);
 
     // prologue
@@ -752,6 +775,19 @@ fn isNullPtr(fn_: *Fn, v: u32) bool {
     return fn_.f.insts[ii].op == .pzero;
 }
 
+/// Word accesses go through the compressed forms when the displacement allows
+/// it (`c.lwsp`/`c.swsp` for `sp`, `c.lw`/`c.sw` for x8-x15).  Byte and half
+/// accesses have no compressed encoding in RV32C, so they stay 32-bit.
+fn ldTo(dst: Reg, base: Reg, off: i32, kind: enc.Load) Inst {
+    if (kind == .lw) return enc.lwTo(dst, base, off);
+    return enc.load(dst, base, off, kind);
+}
+
+fn stTo(rs2: Reg, base: Reg, off: i32, kind: enc.Store) Inst {
+    if (kind == .sw) return enc.swTo(rs2, base, off);
+    return enc.store(rs2, base, off, kind);
+}
+
 /// The R-type form of a binary op: `rd = x <op> y`.
 fn binopEnc(op: ir.Op, rd: Reg, x: Reg, y: Reg) Inst {
     return switch (op) {
@@ -883,14 +919,14 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
             };
             if (frameOff(fn_, ins.a)) |off| {
                 if (fitsDisp(off)) {
-                    fn_.put(enc.load(ACC, enc.sp, off, kind));
+                    fn_.put(ldTo(ACC, enc.sp, off, kind));
                     fn_.store(ins.dst, ACC);
                     return;
                 }
             }
             const base = fn_.held(R0, ins.a);
             fn_.load(base, ins.a);
-            fn_.put(enc.load(ACC, base, 0, kind));
+            fn_.put(ldTo(ACC, base, 0, kind));
             fn_.store(ins.dst, ACC);
         },
         .store => {
@@ -899,15 +935,15 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
                 if (fitsDisp(off)) {
                     if (constOf(fn_, ins.b)) |c| {
                         if (w == 4 and c == 0) {
-                            fn_.put(enc.store(enc.zero, enc.sp, off, .sw));
+                            fn_.put(enc.swTo(enc.zero, enc.sp, off));
                             return;
                         }
                         fn_.li(TMP, c);
-                        fn_.put(enc.store(TMP, enc.sp, off, swKind(w)));
+                        fn_.put(stTo(TMP, enc.sp, off, swKind(w)));
                     } else {
                         const val = fn_.held(R1, ins.b);
                         fn_.load(val, ins.b);
-                        fn_.put(enc.store(val, enc.sp, off, swKind(w)));
+                        fn_.put(stTo(val, enc.sp, off, swKind(w)));
                     }
                     return;
                 }
@@ -916,15 +952,15 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
             fn_.load(base, ins.a);
             if (constOf(fn_, ins.b)) |c| {
                 if (w == 4 and c == 0) {
-                    fn_.put(enc.store(enc.zero, base, 0, .sw));
+                    fn_.put(enc.swTo(enc.zero, base, 0));
                     return;
                 }
                 fn_.li(TMP, c);
-                fn_.put(enc.store(TMP, base, 0, swKind(w)));
+                fn_.put(stTo(TMP, base, 0, swKind(w)));
             } else {
                 const val = fn_.held(R1, ins.b);
                 fn_.load(val, ins.b);
-                fn_.put(enc.store(val, base, 0, swKind(w)));
+                fn_.put(stTo(val, base, 0, swKind(w)));
             }
         },
         .memcpy => {
