@@ -473,11 +473,15 @@ const Fn = struct {
     fn blkLabel(self: *Fn, blk: u32) i32 {
         if (blk >= self.labels.len) return NO_LABEL;
         if (self.labels[blk] == NO_LABEL) {
-            self.labels[blk] = @intCast(self.pos());
             // Another block starts here; a register that survived the
             // fall-through into it belongs to this block only.
             self.clearRecent();
             self.flushAcc();
+            // The label must point *past* the flush: the store belongs to the
+            // outgoing edge, not to this block. (When the previous block ended
+            // with a `j`/`brcond`, the flush already happened there and this
+            // adds nothing; only a fall-through reaches here with ACC live.)
+            self.labels[blk] = @intCast(self.pos());
         }
         return self.labels[blk];
     }
@@ -1363,13 +1367,19 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
             fn_.store(ins.dst, ACC);
         },
         .br => {
-            fn_.flushAcc();
-            const off: u32 = fn_.pos();
-            const s: u32 = fn_.site;
-            _ = fn_.nextMode();
-            fn_.put(enc.jal(enc.zero, 0));
-            fn_.fixup(off, ins.target, .two_reg, .beq, 0, 0, s);
-            fn_.fixes.items[fn_.fixes.items.len - 1].jump = true;
+            // Falling into the next block costs nothing: do not emit the jump.
+            // The next block's label flushes ACC for us (`blkLabel`), so the
+            // state at the boundary is exactly the same.
+            const fall = ins.target == fn_.cur_blk + 1 and ins.target < fn_.f.nblocks;
+            if (!fall) {
+                fn_.flushAcc();
+                const off: u32 = fn_.pos();
+                const s: u32 = fn_.site;
+                _ = fn_.nextMode();
+                fn_.put(enc.jal(enc.zero, 0));
+                fn_.fixup(off, ins.target, .two_reg, .beq, 0, 0, s);
+                fn_.fixes.items[fn_.fixes.items.len - 1].jump = true;
+            }
         },
         .brcond => {
             fn_.load(ACC, ins.a);

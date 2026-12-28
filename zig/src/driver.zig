@@ -18,6 +18,7 @@ const inl = @import("ir/pass/inl.zig");
 const fwd = @import("ir/pass/fwd.zig");
 const cse = @import("ir/pass/cse.zig");
 const memfwd = @import("ir/pass/memfwd.zig");
+const thread = @import("ir/pass/thread.zig");
 const reassoc = @import("ir/pass/reassoc.zig");
 const licm = @import("ir/pass/licm.zig");
 const fmtfold = @import("ir/pass/fmtfold.zig");
@@ -237,6 +238,7 @@ fn runPasses(prog: *ir.Program) void {
     // the x86 backend folds a constant into its single consumer and cannot.
     cse.merge_consts = target_mod.ptr_bits == 32;
     inl.run(prog); // self-guarded; also prunes when inlining is off
+    if (!thread.disabled) for (prog.funcs[0..prog.nfuncs]) |*f| thread.run(f);
     if (!fwd.disabled) for (prog.funcs[0..prog.nfuncs]) |*f| fwd.run(f);
     if (!memfwd.disabled) for (prog.funcs[0..prog.nfuncs]) |*f| memfwd.run(f);
     if (!cse.disabled) for (prog.funcs[0..prog.nfuncs]) |*f| cse.run(f);

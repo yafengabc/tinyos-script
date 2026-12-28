@@ -19,6 +19,7 @@ const inl = @import("ir/pass/inl.zig");
 const fwd = @import("ir/pass/fwd.zig");
 const cse = @import("ir/pass/cse.zig");
 const memfwd = @import("ir/pass/memfwd.zig");
+const thread = @import("ir/pass/thread.zig");
 const reassoc = @import("ir/pass/reassoc.zig");
 const fmtfold = @import("ir/pass/fmtfold.zig");
 const licm = @import("ir/pass/licm.zig");
@@ -77,6 +78,7 @@ pub fn apply(l: Level) void {
     inl.prune_disabled = false;
     fwd.disabled = false;
     fwd.noop_conv = true;
+    thread.disabled = false;
     cse.disabled = false;
     cse.no_loads = false;
     memfwd.disabled = false;
@@ -114,6 +116,7 @@ pub fn apply(l: Level) void {
         .O0 => {
             fwd.disabled = true;
             memfwd.disabled = true;
+            thread.disabled = true;
             cse.disabled = true;
             reassoc.disabled = true;
             fmtfold.disabled = true;

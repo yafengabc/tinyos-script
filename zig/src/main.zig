@@ -28,6 +28,7 @@ const reassoc = @import("ir/pass/reassoc.zig");
 const fwd = @import("ir/pass/fwd.zig");
 const cse = @import("ir/pass/cse.zig");
 const memfwd = @import("ir/pass/memfwd.zig");
+const thread = @import("ir/pass/thread.zig");
 const fmtfold = @import("ir/pass/fmtfold.zig");
 const inl = @import("ir/pass/inl.zig");
 const asmz = @import("backend/x86/asm.zig");
@@ -237,6 +238,8 @@ pub fn main(init: std.process.Init) !void {
             fwd.disabled = true;
         } else if (std.mem.eql(u8, a, "--no-memfwd")) {
             memfwd.disabled = true;
+        } else if (std.mem.eql(u8, a, "--no-thread")) {
+            thread.disabled = true;
         } else if (std.mem.eql(u8, a, "--no-cse")) {
             cse.disabled = true;
         } else if (std.mem.eql(u8, a, "--no-cse-loads")) {
