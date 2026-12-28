@@ -124,6 +124,18 @@ const Fn = struct {
     /// still holds, newest last.
     recent: [4]Recent = [_]Recent{ .{}, .{}, .{}, .{} },
     nrecent: u8 = 0,
+    /// Value currently living in ACC, whose slot may not have been written yet.
+    ///
+    /// Nearly every op ends with "result in a0, then store it", and nearly every
+    /// consumer starts by loading it back. Deferring that store lets the pair
+    /// collapse: `load` serves from a0, and the store only happens if ACC is
+    /// overwritten *while the value is still needed*. `rem` counts the reads
+    /// still ahead, so a value on its last read is dropped instead of stored.
+    /// The counts come from a measuring pass over the same emitter (`count`),
+    /// which is exact by construction.
+    acc_val: u32 = ir.NO_VAL,
+    rem: []u32 = &.{},
+    count: ?[]u32 = null,
 
     const Fix = struct {
         off: u32,
@@ -147,15 +159,35 @@ const Fn = struct {
 
     fn put(self: *Fn, i: Inst) void {
         if (i.len == 0) return;
-        const buf = self.b.alloc;
-        var k: u8 = 0;
-        while (k < i.len) : (k += 1) {
-            self.b.code.append(buf, @truncate(i.bits >> @intCast(8 * k))) catch unreachable;
-        }
+        self.before(i);
+        self.putRaw(i);
         self.retire(i);
     }
 
-    /// A value's slot is single-assignment, so a `sw r, slot` is still the
+    /// A deferred value has to reach its slot before ACC is overwritten, and
+    /// before control leaves the straight-line run.
+    fn before(self: *Fn, i: Inst) void {
+        if (self.acc_val == ir.NO_VAL) return;
+        if (i.len == 4) {
+            const op = i.bits & 0x7f;
+            if (op == 0x63 or op == 0x6f or op == 0x67) {
+                self.flushAcc();
+                return;
+            }
+            if (op == 0x23) return; // store: no rd
+            if (@as(Reg, @truncate((i.bits >> 7) & 0x1f)) == ACC) self.flushAcc();
+            return;
+        }
+        if (i.len == 2) {
+            if (cWrites(i, ACC)) {
+                self.flushAcc();
+            } else if (cControl(i)) {
+                self.flushAcc();
+            }
+        }
+    }
+
+    /// A value whose slot is single-assignment, so a `sw r, slot` is still the
     /// newest contents of that slot until `r` changes or control moves. Keep
     /// the last few so the `sw; lw` pair the naive emitter produces collapses
     /// to nothing (or to an `mv`).
@@ -168,8 +200,29 @@ const Fn = struct {
         reg: Reg = 0,
     };
 
+
     fn clearRecent(self: *Fn) void {
         self.nrecent = 0;
+    }
+
+    /// Write the deferred value out, unless its last reader has already been
+    /// served (then the slot is never read again and the store is dead).
+    fn flushAcc(self: *Fn) void {
+        const v = self.acc_val;
+        if (v == ir.NO_VAL) return;
+        self.acc_val = ir.NO_VAL;
+        if (self.count == null and dse and v < self.rem.len and self.rem[v] == 0) return;
+        const off = self.vOff(v);
+        self.putRaw(enc.swTo(ACC, enc.sp, off));
+        self.remember(off, ACC);
+    }
+
+    fn putRaw(self: *Fn, i: Inst) void {
+        const buf = self.b.alloc;
+        var k: u8 = 0;
+        while (k < i.len) : (k += 1) {
+            self.b.code.append(buf, @truncate(i.bits >> @intCast(8 * k))) catch unreachable;
+        }
     }
 
     fn forgetReg(self: *Fn, r: Reg) void {
@@ -234,6 +287,16 @@ const Fn = struct {
     /// the definition emits nothing at all and a value folded into a consumer
     /// (`addi`, immediate store) costs nothing either.
     fn load(self: *Fn, r: Reg, v: u32) void {
+        if (self.count) |u| {
+            if (v < u.len) u[v] += 1;
+        }
+        if (v == self.acc_val) {
+            // Already in ACC: nothing to fetch, and this read brings the value
+            // one step closer to being dead (so its store may never happen).
+            if (r != ACC) self.put(enc.mv(r, ACC));
+            if (self.count == null and v < self.rem.len and self.rem[v] > 0) self.rem[v] -= 1;
+            return;
+        }
 
         if (constOf(self, v)) |c| {
             self.li(r, c);
@@ -255,6 +318,13 @@ const Fn = struct {
     }
 
     fn store(self: *Fn, v: u32, r: Reg) void {
+        if (r == ACC) {
+            // Keep it in ACC; the slot write happens only if ACC is reused
+            // while the value is still live (`flushAcc`).
+            self.flushAcc();
+            self.acc_val = v;
+            return;
+        }
         const off = self.vOff(v);
         self.put(enc.swTo(r, enc.sp, off));
         self.remember(off, r);
@@ -302,6 +372,7 @@ const Fn = struct {
             // Another block starts here; a register that survived the
             // fall-through into it belongs to this block only.
             self.clearRecent();
+            self.flushAcc();
         }
         return self.labels[blk];
     }
@@ -418,6 +489,7 @@ fn splitGlobals(b: *Builder) BuildError!void {
 }
 
 pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program) BuildError![]u8 {
+    dse = true;
     var b = Builder{ .alloc = alloc, .prog = prog };
 
     try splitGlobals(&b);
@@ -462,10 +534,29 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
         // function again. Form decisions are memoised, so this converges.
         const modes = alloc.alloc(u8, f.ninst + 8) catch return error.OutOfMemory;
         @memset(modes, 0);
+        // Read counts: run the emitter once into a throwaway buffer and count
+        // every `load`, so a deferred store knows whether anything reads the
+        // value afterwards.
+        const nv = if (f.nvals == 0) 1 else f.nvals;
+        const counts = alloc.alloc(u32, nv) catch return error.OutOfMemory;
+        @memset(counts, 0);
+        const rem = alloc.alloc(u32, nv) catch return error.OutOfMemory;
+        {
+            const scratch = alloc.alloc(u8, f.ninst + 8) catch return error.OutOfMemory;
+            @memset(scratch, 0);
+            // The measuring pass emits real bytes and relocations; only the
+            // counts are wanted, so the buffer and the relocation list both
+            // have to be rolled back to where they were.
+            const relocs = b.relocs.items.len;
+            _ = try emitFunc(&b, f, scratch, counts, true);
+            b.code.shrinkRetainingCapacity(start);
+            b.relocs.shrinkRetainingCapacity(relocs);
+        }
         var round: u32 = 0;
         while (true) {
+            @memcpy(rem, counts);
             b.code.shrinkRetainingCapacity(start);
-            const changed = try emitFunc(&b, f, modes);
+            const changed = try emitFunc(&b, f, modes, rem, false);
             round += 1;
             if (!changed or round >= 8) break;
         }
@@ -475,7 +566,7 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
     return writeElf(alloc, name, &b);
 }
 
-fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8) BuildError!bool {
+fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8, rem: []u32, counting: bool) BuildError!bool {
     var nvals = f.nvals;
     if (nvals == 0) nvals = 1;
 
@@ -501,7 +592,7 @@ fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8) BuildError!bool {
         if (ins.dst != ir.NO_VAL and ins.dst < nvals) vdef[ins.dst] = @intCast(ii);
     }
 
-    var fn_ = Fn{ .b = b, .f = f, .nvals = nvals, .vals_off = vals_off, .mem_off = mem_off, .frame = frame, .start = @intCast(b.code.items.len), .labels = labels, .vdef = vdef, .modes = modes };
+    var fn_ = Fn{ .b = b, .f = f, .nvals = nvals, .vals_off = vals_off, .mem_off = mem_off, .frame = frame, .start = @intCast(b.code.items.len), .labels = labels, .vdef = vdef, .modes = modes, .rem = rem, .count = if (counting) rem else null };
     defer fn_.fixes.deinit(b.alloc);
 
     // prologue
@@ -544,9 +635,56 @@ fn endsWithRet(f: *const ir.Function) bool {
 }
 
 fn epilogue(fn_: *Fn) void {
+    // The frame is about to go away, so a value still sitting in ACC has no
+    // slot left to be written to (and nothing can read it after a return).
+    fn_.acc_val = ir.NO_VAL;
     fn_.lwSp(enc.ra, @intCast(fn_.frame - 4));
     fn_.put(enc.addi(enc.sp, enc.sp, @intCast(fn_.frame)));
     fn_.put(enc.ret());
+}
+
+/// Drop a deferred store when nothing reads the value afterwards. Set false to
+/// keep every store (useful when bisecting a miscompile here).
+var dse: bool = true;
+
+/// Does a compressed (2-byte) instruction write register `r`?
+fn cWrites(i: Inst, r: Reg) bool {
+    const bits = i.bits;
+    const f3: u4 = @truncate((bits >> 13) & 7);
+    const rd: Reg = @truncate((bits >> 7) & 0x1f);
+    const rdp: Reg = @truncate(((bits >> 2) & 7) + 8);
+    switch (bits & 3) {
+        0 => switch (f3) {
+            0, 2 => return rdp == r, // c.addi4spn, c.lw
+            else => return false, // c.sw and reserved
+        },
+        1 => switch (f3) {
+            0, 2, 3 => return rd == r, // c.addi, c.li, c.lui
+            4 => return (@as(Reg, @truncate((bits >> 7) & 7)) + 8) == r, // c.misc-alu
+            1 => return false, // c.addi16sp / c.jal (writes sp or ra)
+            else => return false, // c.j, c.beqz, c.bnez
+        },
+        2 => switch (f3) {
+            0, 2 => return rd == r, // c.slli, c.lwsp
+            4 => {
+                if (((bits >> 12) & 1) == 0) return rd == r; // c.mv
+                return false; // c.jr / c.jalr
+            },
+            else => return false, // c.swsp, fp loads/stores
+        },
+        else => return false,
+    }
+}
+
+/// Is a compressed instruction a control transfer (jump, branch or return)?
+fn cControl(i: Inst) bool {
+    const bits = i.bits;
+    const f3: u4 = @truncate((bits >> 13) & 7);
+    return switch (bits & 3) {
+        1 => f3 == 1 or f3 >= 5, // c.jal, c.j, c.beqz, c.bnez
+        2 => f3 == 4 and ((bits >> 12) & 1) == 1, // c.jr / c.jalr
+        else => false,
+    };
 }
 
 /// A value's constant, when it is an `iconst` (for immediate folding).
@@ -927,6 +1065,7 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
             fn_.store(ins.dst, ACC);
         },
         .br => {
+            fn_.flushAcc();
             const off: u32 = fn_.pos();
             const s: u32 = fn_.site;
             _ = fn_.nextMode();
@@ -946,6 +1085,7 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
             const cond: enc.Cond = if (ins.target == next_blk) .beq else .bne;
             const s: u32 = fn_.site;
             if (fn_.nextMode() == 0) {
+                fn_.flushAcc();
                 const off: u32 = fn_.pos();
                 fn_.put(enc.branch(cond, ACC, enc.zero, 0));
                 fn_.fixup(off, jump_blk, .zero_test, cond, ACC, 0, s);
@@ -964,6 +1104,7 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
                 fn_.fixes.items[fn_.fixes.items.len - 1].jump = true;
             }
             if (ins.target != next_blk and ins.target2 != next_blk) {
+                fn_.flushAcc();
                 const o3: u32 = fn_.pos();
                 const s3: u32 = fn_.site;
                 _ = fn_.nextMode();
@@ -1130,6 +1271,7 @@ fn hiLo(fn_: *Fn, sym: []const u8, addend: i32) BuildError!void {
 
 fn emitCallSym(fn_: *Fn, sym: []const u8, dst: u32) BuildError!void {
     const b = fn_.b;
+    fn_.flushAcc();
     const off: u32 = fn_.pos();
     fn_.put(enc.jal(enc.ra, 0));
     b.relocs.append(b.alloc, .{ .sec = elf32.SEC_TEXT, .off = off, .kind = .jal, .sym = sym }) catch return error.OutOfMemory;
