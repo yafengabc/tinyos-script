@@ -58,11 +58,34 @@ const Builder = struct {
     funcs: std.ArrayListUnmanaged(SymDef) = .empty,
     /// Data symbols exported from `.Lglobals`.
     gsyms: std.ArrayListUnmanaged(SymDef) = .empty,
+    /// Global blob split into runs. Nonzero bytes go to `.data`; runs of zeros
+    /// go to `.bss`, which costs no file image. Each run becomes a local
+    /// symbol, so every address is still "symbol + small offset".
+    segs: std.ArrayListUnmanaged(Seg) = .empty,
+    bss_size: u32 = 0,
     /// External / cross-object symbols referenced by relocations.
     exts: std.ArrayListUnmanaged([]const u8) = .empty,
     err: ?[]const u8 = null,
 
     const SymDef = struct { name: []const u8, off: u32, size: u32 = 0, local: bool = false };
+
+    const Seg = struct {
+        /// First global-byte offset covered by this run.
+        start: u32,
+        len: u32,
+        /// Offset of the run inside its own section.
+        off: u32,
+        bss: bool,
+        name: []const u8,
+    };
+
+    /// Which run holds a global byte, and where inside that run's section.
+    fn locate(self: *const Builder, off: u32) ?struct { seg: *const Seg, add: u32 } {
+        for (self.segs.items) |*s| {
+            if (off >= s.start and off < s.start + s.len) return .{ .seg = s, .add = off - s.start };
+        }
+        return null;
+    }
 
     fn fail(self: *Builder, comptime fmt: []const u8, args: anytype) BuildError {
         const msg = std.fmt.allocPrint(self.alloc, fmt, args) catch "out of memory";
@@ -252,12 +275,64 @@ fn patchJ(word: u32, disp0: i32) u32 {
 
 // ------------------------------------------------------------------ module
 
+/// Cut the flat global blob into runs so that zero-filled storage lands in
+/// `.bss` instead of the file image: a `static RIR ir[256]` otherwise costs
+/// 256 file bytes per entry of pure zeros. A run is kept in `.data` when any
+/// of its bytes is nonzero or when a pointer relocation has to be written
+/// there. Runs also never break 4-byte alignment, so objects keep the offsets
+/// the front end computed.
+fn splitGlobals(b: *Builder) BuildError!void {
+    const alloc = b.alloc;
+    const bytes = b.prog.global_bytes[0..b.prog.global_size];
+
+    var patch = alloc.alloc(bool, bytes.len) catch return error.OutOfMemory;
+    defer alloc.free(patch);
+    @memset(patch, false);
+    for (b.prog.relocs[0..b.prog.nrelocs]) |r| {
+        var i: u32 = 0;
+        while (i < 4 and r.off + i < bytes.len) : (i += 1) patch[r.off + i] = true;
+    }
+
+    var i: u32 = 0;
+    var data_off: u32 = 0;
+    var bss_off: u32 = 0;
+    while (i < bytes.len) {
+        const start = i;
+        const want_zero = bytes[i] == 0 and !patch[i];
+        var j = i;
+        while (j < bytes.len) {
+            const z = bytes[j] == 0 and !patch[j];
+            if (z != want_zero) break;
+            j += 1;
+        }
+        // Pad to the next 4-byte boundary (with zero bytes, which either kind
+        // can hold) so every run starts where the front end's layout expects
+        // it modulo the alignment of the objects inside it.
+        while (j < bytes.len and j % 4 != 0) j += 1;
+        if (want_zero) {
+            const name = std.fmt.allocPrint(alloc, ".Lgb{d}", .{b.segs.items.len}) catch return error.OutOfMemory;
+            b.segs.append(alloc, .{ .start = start, .len = j - start, .off = bss_off, .bss = true, .name = name }) catch return error.OutOfMemory;
+            bss_off += j - start;
+        } else {
+            const name = std.fmt.allocPrint(alloc, ".Lgd{d}", .{b.segs.items.len}) catch return error.OutOfMemory;
+            b.segs.append(alloc, .{ .start = start, .len = j - start, .off = data_off, .bss = false, .name = name }) catch return error.OutOfMemory;
+            data_off += j - start;
+        }
+        i = j;
+    }
+}
+
 pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program) BuildError![]u8 {
     var b = Builder{ .alloc = alloc, .prog = prog };
 
-    // `.Lglobals`: every global byte of the program, mutable (`char buf[]`
-    // initialisers are written through), so it lives in .data.
-    b.data.appendSlice(alloc, prog.global_bytes[0..prog.global_size]) catch return error.OutOfMemory;
+    try splitGlobals(&b);
+    for (b.segs.items) |g| {
+        if (g.bss) {
+            b.bss_size += g.len;
+        } else {
+            b.data.appendSlice(alloc, prog.global_bytes[g.start .. g.start + g.len]) catch return error.OutOfMemory;
+        }
+    }
     for (prog.gnames[0..prog.ngnames]) |g| {
         b.gsyms.append(alloc, .{ .name = g.name, .off = g.off }) catch return error.OutOfMemory;
     }
@@ -265,15 +340,18 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
     // RV32 only the low 4 bytes are meaningful (kept so the offsets the front
     // end computed still line up).
     for (prog.relocs[0..prog.nrelocs]) |r| {
-        const sym = switch (r.kind) {
-            .data => ".Lglobals",
-            .func => prog.funcs[@intCast(r.to)].name,
+        // `r.off` is the 4-byte pointer slot inside the global blob; `r.to` is
+        // the target (a global offset, or a function index).
+        const slot = b.locate(r.off) orelse return b.fail("relocation slot outside the global blob", .{});
+        if (slot.seg.bss) return b.fail("relocation slot in .bss", .{});
+        const sym: []const u8, const addend: i32 = switch (r.kind) {
+            .data => blk: {
+                const tgt = b.locate(@intCast(r.to)) orelse return b.fail("relocation target outside the global blob", .{});
+                break :blk .{ tgt.seg.name, @as(i32, @intCast(tgt.add)) };
+            },
+            .func => .{ prog.funcs[@intCast(r.to)].name, 0 },
         };
-        const addend: i32 = switch (r.kind) {
-            .data => @intCast(r.to),
-            .func => 0,
-        };
-        b.relocs.append(alloc, .{ .sec = elf32.SEC_DATA, .off = r.off, .kind = .abs32, .sym = sym, .addend = addend }) catch return error.OutOfMemory;
+        b.relocs.append(alloc, .{ .sec = elf32.SEC_DATA, .off = slot.seg.off + slot.add, .kind = .abs32, .sym = sym, .addend = addend }) catch return error.OutOfMemory;
     }
 
     for (prog.funcs[0..prog.nfuncs]) |*f| {
@@ -427,7 +505,8 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
             fn_.store(ins.dst, ACC);
         },
         .gaddr => {
-            try hiLo(fn_, ".Lglobals", @intCast(ins.imm));
+            const loc = b.locate(@intCast(ins.imm)) orelse return b.fail("global address outside the blob", .{});
+            try hiLo(fn_, loc.seg.name, @intCast(loc.add));
             fn_.store(ins.dst, ACC);
         },
         .gsym => {
@@ -890,15 +969,20 @@ fn writeElf(alloc: std.mem.Allocator, name: []const u8, b: *Builder) BuildError!
 
     // Locals first (the ELF writer emits local symbols before global ones and
     // relocation indices assume exactly that order).
-    try syms.append(alloc, .{ .name = ".Lglobals", .value = 0, .size = @intCast(b.data.items.len), .typ = .object, .bind = .local, .shndx = elf32.SEC_DATA });
-    try names.append(alloc, ".Lglobals");
+    for (b.segs.items) |s| {
+        const shndx = if (s.bss) elf32.SEC_BSS else elf32.SEC_DATA;
+        try syms.append(alloc, .{ .name = s.name, .value = s.off, .size = s.len, .typ = .object, .bind = .local, .shndx = shndx });
+        try names.append(alloc, s.name);
+    }
     for (b.funcs.items) |f| {
         if (!f.local) continue;
         try syms.append(alloc, .{ .name = f.name, .value = f.off, .size = f.size, .typ = .func, .bind = .local, .shndx = elf32.SEC_TEXT });
         try names.append(alloc, f.name);
     }
     for (b.gsyms.items) |g| {
-        try syms.append(alloc, .{ .name = g.name, .value = g.off, .size = 0, .typ = .object, .bind = .global, .shndx = elf32.SEC_DATA });
+        const loc = b.locate(g.off) orelse return b.fail("global symbol outside the blob", .{});
+        const shndx = if (loc.seg.bss) elf32.SEC_BSS else elf32.SEC_DATA;
+        try syms.append(alloc, .{ .name = g.name, .value = loc.seg.off + loc.add, .size = 0, .typ = .object, .bind = .global, .shndx = shndx });
         try names.append(alloc, g.name);
     }
     for (b.funcs.items) |f| {
@@ -940,6 +1024,7 @@ fn writeElf(alloc: std.mem.Allocator, name: []const u8, b: *Builder) BuildError!
     return elf32.write(alloc, name, .{
         .text = b.code.items,
         .data = b.data.items,
+        .bss_size = b.bss_size,
         .syms = syms.items,
         .relocs = relocs.items,
     });
