@@ -228,7 +228,21 @@ const Fn = struct {
     }
 
     /// Load value `v` into `r`.
+    ///
+    /// Constants are never given a slot: a literal can be rebuilt wherever it
+    /// is needed (`li` is at most as long as the `lw` that would read it), so
+    /// the definition emits nothing at all and a value folded into a consumer
+    /// (`addi`, immediate store) costs nothing either.
     fn load(self: *Fn, r: Reg, v: u32) void {
+
+        if (constOf(self, v)) |c| {
+            self.li(r, c);
+            return;
+        }
+        if (isNullPtr(self, v)) {
+            self.li(r, 0);
+            return;
+        }
         const off = self.vOff(v);
         var k: u8 = 0;
         while (k < self.nrecent) : (k += 1) {
@@ -546,6 +560,52 @@ fn constOf(fn_: *Fn, v: u32) ?i32 {
     return @truncate(ins.imm);
 }
 
+/// Frame offset of an alloca value: the address is just "sp + k", so nothing
+/// has to be materialised for it.
+fn allocaOff(fn_: *Fn, v: u32) ?i32 {
+    if (v == ir.NO_VAL or v >= fn_.vdef.len) return null;
+    const ii = fn_.vdef[v];
+    if (ii == ir.NO_INST) return null;
+    const ins = fn_.f.insts[ii];
+    if (ins.op != .alloca) return null;
+    return @intCast(fn_.mem_off + 8 * @as(u32, @intCast(ins.imm)));
+}
+
+fn fitsDisp(off: i32) bool {
+    return off >= -2048 and off <= 2047;
+}
+/// Frame offset of a value that is only an address into our own frame:
+/// `alloca`, or a `gep` with a constant index on top of one. Those accesses
+/// can name `sp + k` and skip the address value entirely.
+fn frameOff(fn_: *Fn, v: u32) ?i32 {
+    return frameOffDepth(fn_, v, 0);
+}
+
+fn frameOffDepth(fn_: *Fn, v: u32, depth: u8) ?i32 {
+    if (depth > 6 or v == ir.NO_VAL or v >= fn_.vdef.len) return null;
+    const ii = fn_.vdef[v];
+    if (ii == ir.NO_INST) return null;
+    const ins = fn_.f.insts[ii];
+    switch (ins.op) {
+        .alloca => return @intCast(fn_.mem_off + 8 * @as(u32, @intCast(ins.imm))),
+        .gep => {
+            const c = constOf(fn_, ins.b) orelse return null;
+            const base = frameOffDepth(fn_, ins.a, depth + 1) orelse return null;
+            const d = @as(i64, c) * @as(i64, @truncate(ins.imm));
+            const total = @as(i64, base) + d;
+            if (total < -2048 or total > 2047) return null;
+            return @intCast(total);
+        },
+        else => return null,
+    }
+}
+fn isNullPtr(fn_: *Fn, v: u32) bool {
+    if (v == ir.NO_VAL or v >= fn_.vdef.len) return false;
+    const ii = fn_.vdef[v];
+    if (ii == ir.NO_INST) return false;
+    return fn_.f.insts[ii].op == .pzero;
+}
+
 fn widthOf(t: ir.Type) u8 {
     return switch (t) {
         .i1, .i8 => 1,
@@ -566,8 +626,7 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
     switch (ins.op) {
         .iconst => {
             if (ins.ty == .i64) return b.fail("iconst i64 is not supported yet", .{});
-            fn_.li(ACC, @truncate(ins.imm));
-            fn_.store(ins.dst, ACC);
+            // No slot, no instruction: load rebuilds it where it is used.
         },
         .fconst, .fadd, .fsub, .fmul, .fdiv, .fneg, .fabs, .fsqrt, .ffloor, .fceil, .feq, .fne, .flt, .fle, .fgt, .fge, .sitofp, .uitofp, .fptosi, .fptoui, .fpext, .fptrunc => return b.fail("floating point is not supported yet", .{}),
 
@@ -582,6 +641,10 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
             }
         },
         .alloca => {
+            // The address is still materialised once: a variable used as a
+            // plain pointer several times is cheaper to reload than to rebuild
+            // (and `recent` can serve the reload from the register). Accesses
+            // *through* it skip the slot, see .load/.store.
             fn_.addSp(ACC, @intCast(fn_.mem_off + 8 * @as(u32, @intCast(ins.imm))));
             fn_.store(ins.dst, ACC);
         },
@@ -599,8 +662,7 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
             fn_.store(ins.dst, ACC);
         },
         .pzero => {
-            fn_.li(ACC, 0);
-            fn_.store(ins.dst, ACC);
+            // Null: same as a constant, rebuilt at each use.
         },
         .psub => {
             if (ins.imm == 0) return b.fail("psub with element size 0", .{});
@@ -614,6 +676,17 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
             fn_.store(ins.dst, ACC);
         },
         .gep => {
+            // `&frame[k]` with a constant index is just another frame address.
+            if (frameOff(fn_, ins.a)) |base| {
+                if (constOf(fn_, ins.b)) |c| {
+                    const total = @as(i64, base) + @as(i64, c) * @as(i64, @truncate(ins.imm));
+                    if (total >= -2048 and total <= 2047) {
+                        fn_.put(enc.addi(ACC, enc.sp, @intCast(total)));
+                        fn_.store(ins.dst, ACC);
+                        return;
+                    }
+                }
+            }
             fn_.load(ACC, ins.a);
             if (constOf(fn_, ins.b)) |c| {
                 const off = c * @as(i32, @truncate(ins.imm));
@@ -636,18 +709,41 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
         .load => {
             const mem_ty = if (ins.src_ty != .void) ins.src_ty else ins.ty;
             const uns = (ins.flags & 1) != 0;
-            fn_.load(R0, ins.a);
             const kind: enc.Load = switch (mem_ty) {
                 .i1, .i8 => if (uns or mem_ty == .i1) .lbu else .lb,
                 .i16 => if (uns) .lhu else .lh,
                 .i32, .ptr => .lw,
                 else => return b.fail("load of type {s} is not supported yet", .{@tagName(mem_ty)}),
             };
+            if (frameOff(fn_, ins.a)) |off| {
+                if (fitsDisp(off)) {
+                    fn_.put(enc.load(ACC, enc.sp, off, kind));
+                    fn_.store(ins.dst, ACC);
+                    return;
+                }
+            }
+            fn_.load(R0, ins.a);
             fn_.put(enc.load(ACC, R0, 0, kind));
             fn_.store(ins.dst, ACC);
         },
         .store => {
             const w = widthOf(ins.ty);
+            if (frameOff(fn_, ins.a)) |off| {
+                if (fitsDisp(off)) {
+                    if (constOf(fn_, ins.b)) |c| {
+                        if (w == 4 and c == 0) {
+                            fn_.put(enc.store(enc.zero, enc.sp, off, .sw));
+                            return;
+                        }
+                        fn_.li(TMP, c);
+                        fn_.put(enc.store(TMP, enc.sp, off, swKind(w)));
+                    } else {
+                        fn_.load(R1, ins.b);
+                        fn_.put(enc.store(R1, enc.sp, off, swKind(w)));
+                    }
+                    return;
+                }
+            }
             fn_.load(R0, ins.a);
             if (constOf(fn_, ins.b)) |c| {
                 if (w == 4 and c == 0) {
