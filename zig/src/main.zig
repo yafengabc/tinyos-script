@@ -329,13 +329,12 @@ pub fn main(init: std.process.Init) !void {
         }
         for (sources[0..nsrc]) |path| {
             if (!driver.compileSource(dctx, &g_prog, path)) std.process.exit(1);
-            const obj = driver.objectFrom(dctx, &g_prog, path) orelse std.process.exit(1);
-            const bytes = coff.build(arena, &obj) catch {
-                diag("zsc", 0, "out of memory");
+            const obj_bytes = driver.objectBytes(dctx, &g_prog, path) orelse {
+                diag("zsc", 0, "object emission failed");
                 std.process.exit(1);
             };
             const dst = if (out_path.len > 0) out_path else driver.objectNameFor(dctx, path);
-            if (!driver.writeFile(dctx, dst, bytes)) std.process.exit(1);
+            if (!driver.writeFile(dctx, dst, obj_bytes)) std.process.exit(1);
         }
         return;
     }

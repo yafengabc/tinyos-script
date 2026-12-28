@@ -23,6 +23,7 @@ const om = @import("obj/module.zig");
 const coff = @import("obj/coff.zig");
 const pe = @import("obj/pe.zig");
 const backend = @import("backend/mod.zig");
+const rv32_backend = @import("backend/rv32.zig");
 const target_mod = @import("target.zig");
 
 /// Everything a pipeline stage needs to know about the invocation.
@@ -230,6 +231,18 @@ pub fn objectFrom(ctx: Ctx, prog: *const ir.Program, name: []const u8) ?om.Objec
         _ = obj.addSym(ctx.arena, .{ .name = g.name, .kind = .data, .off = g.off, .global = true });
     }
     return obj;
+}
+
+/// Whole object file bytes for `-c`.  x86 goes through asm text and COFF; rv32
+/// encodes machine code directly and writes ELF32 (no text round trip).
+pub fn objectBytes(ctx: Ctx, prog: *const ir.Program, name: []const u8) ?[]const u8 {
+    switch (ctx.target) {
+        .rv32_tinyos => return rv32_backend.objectBytes(ctx.arena, name, prog),
+        .x86_64_windows => {
+            const obj = objectFrom(ctx, prog, name) orelse return null;
+            return coff.build(ctx.arena, &obj) catch null;
+        },
+    }
 }
 
 pub fn runtimeObject(ctx: Ctx) ?om.Object {

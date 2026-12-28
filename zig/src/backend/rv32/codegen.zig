@@ -1,0 +1,892 @@
+//! Prototype RV32IMC backend for TinyOS (ESP32-C3).
+//!
+//! Size first: every IR value gets a 4-byte slot in the frame, addressed as a
+//! positive offset from `sp`, so nearly every fill/spill becomes `c.lwsp` /
+//! `c.swsp` (2 bytes).  No frame pointer: `sp` never moves inside the body, so
+//! the outgoing stack-argument area lives at the bottom of the same frame.
+//!
+//! Calling convention: RISC-V ilp32 (a0-a7 in registers, the rest at `0(sp)`
+//! of the callee's frame), return value in a0.
+//!
+//! Frame layout (offsets from sp):
+//!   [0, out_max)                 outgoing stack args of the widest call
+//!   [vals_off, +4*nvals)         one slot per IR value
+//!   [mem_off, +8*nmem)           `.alloca` storage
+//!   frame-4                      saved ra
+//!
+//! Local branches and jumps are always 4-byte B/JAL forms, so the layout is
+//! final as soon as an instruction is emitted; fixups are patched at the end of
+//! the function (compressed branches are a later size pass, they would need a
+//! second layout).
+
+const std = @import("std");
+const ir = @import("../../ir/ir.zig");
+const enc = @import("enc.zig");
+const elf32 = @import("../../obj/elf32.zig");
+
+const Inst = enc.Inst;
+const Reg = enc.Reg;
+
+/// Scratch registers.  a0/a1 are also the first two argument registers, which
+/// keeps `call` sequences free of extra copies.
+const R0 = enc.t1; // 6  left operand / address
+const R1 = enc.t2; // 7  right operand
+const ACC = enc.a0; // 10 result
+const TMP = enc.t0; // 5  addresses, wide constants
+const TMP2 = enc.t3; // 28 second address scratch
+
+const NO_LABEL: i32 = -1;
+
+pub const Reloc = struct {
+    sec: u16,
+    off: u32,
+    kind: elf32.R,
+    /// Symbol name (resolved to a symtab index when the object is written).
+    sym: []const u8,
+    addend: i32 = 0,
+};
+
+pub const BuildError = error{ OutOfMemory, Unsupported };
+
+const Builder = struct {
+    alloc: std.mem.Allocator,
+    prog: *const ir.Program,
+    code: std.ArrayListUnmanaged(u8) = .empty,
+    data: std.ArrayListUnmanaged(u8) = .empty,
+    relocs: std.ArrayListUnmanaged(Reloc) = .empty,
+    /// Text symbols (functions) and their offsets, in definition order.
+    funcs: std.ArrayListUnmanaged(SymDef) = .empty,
+    /// Data symbols exported from `.Lglobals`.
+    gsyms: std.ArrayListUnmanaged(SymDef) = .empty,
+    /// External / cross-object symbols referenced by relocations.
+    exts: std.ArrayListUnmanaged([]const u8) = .empty,
+    err: ?[]const u8 = null,
+
+    const SymDef = struct { name: []const u8, off: u32, size: u32 = 0, local: bool = false };
+
+    fn fail(self: *Builder, comptime fmt: []const u8, args: anytype) BuildError {
+        const msg = std.fmt.allocPrint(self.alloc, fmt, args) catch "out of memory";
+        self.err = msg;
+        std.debug.print("zsc: rv32: {s}\n", .{msg});
+        return error.Unsupported;
+    }
+};
+
+/// One function being emitted.
+const Fn = struct {
+    b: *Builder,
+    f: *const ir.Function,
+    nvals: u32,
+    vals_off: u32,
+    mem_off: u32,
+    frame: u32,
+    start: u32,
+    /// Block label offsets, `-1` while undefined.
+    labels: []i32,
+    /// Branch fixups: code offset + target block + condition.
+    fixes: std.ArrayListUnmanaged(Fix) = .empty,
+    /// value id -> instruction index of its definition (iconst folding).
+    vdef: []u32,
+    /// Block currently being emitted, so `brcond` can fall through.
+    cur_blk: u32 = 0,
+
+    const Fix = struct {
+        off: u32,
+        blk: u32,
+        /// `.beq`/`.bne` on a value; `cond_eq` = branch when value == 0.
+        kind: Kind,
+        cond: enc.Cond = .beq,
+        rs1: Reg = 0,
+        rs2: Reg = 0,
+        /// `true` when the emitted form is the unconditional `jal x0` form.
+        jump: bool = false,
+    };
+
+    const Kind = enum { two_reg, zero_test };
+
+    fn pos(self: *const Fn) u32 {
+        return @intCast(self.b.code.items.len);
+    }
+
+    fn put(self: *Fn, i: Inst) void {
+        if (i.len == 0) return;
+        const buf = self.b.alloc;
+        var k: u8 = 0;
+        while (k < i.len) : (k += 1) {
+            self.b.code.append(buf, @truncate(i.bits >> @intCast(8 * k))) catch unreachable;
+        }
+    }
+
+    fn putPair(self: *Fn, p: enc.Pair) void {
+        self.put(p.a);
+        self.put(p.b);
+    }
+
+    fn vOff(self: *const Fn, v: u32) i32 {
+        return @intCast(self.vals_off + 4 * v);
+    }
+
+    /// Load value `v` into `r`.
+    fn load(self: *Fn, r: Reg, v: u32) void {
+        self.put(enc.lwTo(r, enc.sp, self.vOff(v)));
+    }
+
+    fn store(self: *Fn, v: u32, r: Reg) void {
+        self.put(enc.swTo(r, enc.sp, self.vOff(v)));
+    }
+
+    /// Materialise a 32-bit constant in `r`.
+    fn li(self: *Fn, r: Reg, v: i32) void {
+        self.putPair(enc.liWide(r, v));
+    }
+
+    /// `r = sp + off`, for offsets a 12-bit immediate cannot hold.
+    fn addSp(self: *Fn, r: Reg, off: i32) void {
+        if (off >= -2048 and off <= 2047) {
+            self.put(enc.addi(r, enc.sp, off));
+        } else {
+            self.li(TMP, off);
+            self.put(enc.add(r, enc.sp, TMP));
+        }
+    }
+
+    /// `lw r, off(sp)` that works for any offset.
+    fn lwSp(self: *Fn, r: Reg, off: i32) void {
+        if (off >= -2048 and off <= 2047) {
+            self.put(enc.lwTo(r, enc.sp, off));
+        } else {
+            self.addSp(TMP, off);
+            self.put(enc.lwTo(r, TMP, 0));
+        }
+    }
+
+    fn swSp(self: *Fn, r: Reg, off: i32) void {
+        if (off >= -2048 and off <= 2047) {
+            self.put(enc.swTo(r, enc.sp, off));
+        } else {
+            self.addSp(TMP, off);
+            self.put(enc.swTo(r, TMP, 0));
+        }
+    }
+
+    /// Label of a block, created on first reference.
+    fn blkLabel(self: *Fn, blk: u32) i32 {
+        if (blk >= self.labels.len) return NO_LABEL;
+        if (self.labels[blk] == NO_LABEL) {
+            self.labels[blk] = @intCast(self.pos());
+        }
+        return self.labels[blk];
+    }
+
+    fn fixup(self: *Fn, off: u32, blk: u32, kind: Kind, cond: enc.Cond, rs1: Reg, rs2: Reg) void {
+        self.fixes.append(self.b.alloc, .{ .off = off, .blk = blk, .kind = kind, .cond = cond, .rs1 = rs1, .rs2 = rs2 }) catch unreachable;
+    }
+
+    /// Patch every branch of this function now that all blocks have offsets.
+    fn resolve(self: *Fn) BuildError!void {
+        for (self.fixes.items) |fx| {
+            if (fx.blk >= self.labels.len or self.labels[fx.blk] == NO_LABEL) {
+                return self.b.fail("branch to an undefined block {d}", .{fx.blk});
+            }
+            const disp: i32 = @as(i32, self.labels[fx.blk]) - @as(i32, @intCast(fx.off));
+            const p = self.b.code.items[fx.off..][0..4];
+            const word = std.mem.readInt(u32, p, .little);
+            const patched = if (fx.jump) blk: {
+                if (disp < -(1 << 20) or disp >= (1 << 20)) return self.b.fail("jump displacement out of range", .{});
+                break :blk patchJ(word, disp);
+            } else blk: {
+                if (disp < -4096 or disp >= 4096) return self.b.fail("branch displacement out of range ({d} bytes)", .{disp});
+                break :blk patchB(word, disp);
+            };
+            std.mem.writeInt(u32, p, patched, .little);
+        }
+    }
+};
+
+fn patchB(word: u32, disp0: i32) u32 {
+    const disp: u32 = @bitCast(disp0);
+    var w = word & ~(@as(u32, 0xFE000F80));
+    w |= ((disp >> 12) & 1) << 31;
+    w |= ((disp >> 5) & 0x3F) << 25;
+    w |= ((disp >> 1) & 0xF) << 8;
+    w |= ((disp >> 11) & 1) << 7;
+    return w;
+}
+
+fn patchJ(word: u32, disp0: i32) u32 {
+    const disp: u32 = @bitCast(disp0);
+    var w = word & ~(@as(u32, 0xFFFFF000));
+    w |= ((disp >> 20) & 1) << 31;
+    w |= ((disp >> 1) & 0x3FF) << 21;
+    w |= ((disp >> 11) & 1) << 20;
+    w |= ((disp >> 12) & 0xFF) << 12;
+    return w;
+}
+
+// ------------------------------------------------------------------ module
+
+pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program) BuildError![]u8 {
+    var b = Builder{ .alloc = alloc, .prog = prog };
+
+    // `.Lglobals`: every global byte of the program, mutable (`char buf[]`
+    // initialisers are written through), so it lives in .data.
+    b.data.appendSlice(alloc, prog.global_bytes[0..prog.global_size]) catch return error.OutOfMemory;
+    for (prog.gnames[0..prog.ngnames]) |g| {
+        b.gsyms.append(alloc, .{ .name = g.name, .off = g.off }) catch return error.OutOfMemory;
+    }
+    // Pointer-valued initialisers: the IR keeps an 8-byte slot per pointer; on
+    // RV32 only the low 4 bytes are meaningful (kept so the offsets the front
+    // end computed still line up).
+    for (prog.relocs[0..prog.nrelocs]) |r| {
+        const sym = switch (r.kind) {
+            .data => ".Lglobals",
+            .func => prog.funcs[@intCast(r.to)].name,
+        };
+        const addend: i32 = switch (r.kind) {
+            .data => @intCast(r.to),
+            .func => 0,
+        };
+        b.relocs.append(alloc, .{ .sec = elf32.SEC_DATA, .off = r.off, .kind = .abs32, .sym = sym, .addend = addend }) catch return error.OutOfMemory;
+    }
+
+    for (prog.funcs[0..prog.nfuncs]) |*f| {
+        if (!f.defined) continue;
+        // Align each function on 4 bytes: jal targets must be 2-aligned at
+        // least, and the encoder already emits 16-bit instructions.
+        while (b.code.items.len % 4 != 0) b.code.append(alloc, 0) catch return error.OutOfMemory;
+        const start: u32 = @intCast(b.code.items.len);
+        b.funcs.append(alloc, .{ .name = f.name, .off = start, .local = f.local }) catch return error.OutOfMemory;
+        try emitFunc(&b, f);
+    }
+
+    return writeElf(alloc, name, &b);
+}
+
+fn emitFunc(b: *Builder, f: *const ir.Function) BuildError!void {
+    var nvals = f.nvals;
+    if (nvals == 0) nvals = 1;
+
+    // Stack arguments of the widest call in this function.
+    var max_stack: u32 = 0;
+    for (f.insts[0..f.ninst]) |ins| {
+        const nargs: u32 = switch (ins.op) {
+            .call, .call_ind, .printf, .sprintf, .libcall => ins.nargs,
+            else => 0,
+        };
+        if (nargs > 8) max_stack = @max(max_stack, 4 * (nargs - 8));
+    }
+    const out_max: u32 = (max_stack + 15) / 16 * 16;
+    const vals_off: u32 = out_max;
+    const mem_off: u32 = (vals_off + 4 * nvals + 7) / 8 * 8;
+    const frame: u32 = (mem_off + 8 * f.nmem + 4 + 15) / 16 * 16;
+
+    const labels = b.alloc.alloc(i32, f.nblocks) catch return error.OutOfMemory;
+    @memset(labels, NO_LABEL);
+    const vdef = b.alloc.alloc(u32, nvals) catch return error.OutOfMemory;
+    @memset(vdef, ir.NO_INST);
+    for (f.insts[0..f.ninst], 0..) |ins, ii| {
+        if (ins.dst != ir.NO_VAL and ins.dst < nvals) vdef[ins.dst] = @intCast(ii);
+    }
+
+    var fn_ = Fn{ .b = b, .f = f, .nvals = nvals, .vals_off = vals_off, .mem_off = mem_off, .frame = frame, .start = @intCast(b.code.items.len), .labels = labels, .vdef = vdef };
+    defer fn_.fixes.deinit(b.alloc);
+
+    // prologue
+    if (frame > 2047) {
+        fn_.li(TMP, -@as(i32, @intCast(frame)));
+        fn_.put(enc.add(enc.sp, enc.sp, TMP));
+    } else {
+        fn_.put(enc.addi(enc.sp, enc.sp, -@as(i32, @intCast(frame))));
+    }
+    fn_.swSp(enc.ra, @intCast(frame - 4));
+
+    // Body: blocks in index order.  Lowering creates them in source order, so
+    // this matches the x86 backend's layout.
+    var bi: u32 = 0;
+    while (bi < f.nblocks) : (bi += 1) {
+        fn_.cur_blk = bi;
+        _ = fn_.blkLabel(bi);
+        var ii = f.blocks[bi].first;
+        while (ii != ir.NO_INST) {
+            const ins = f.insts[ii];
+            try emitInst(&fn_, ins);
+            ii = ins.next;
+        }
+    }
+
+    // A function that falls off the end returns whatever a0 holds; give it an
+    // epilogue so the bytes are well defined.
+    if (!endsWithRet(f)) epilogue(&fn_);
+
+    try fn_.resolve();
+    const size: u32 = @intCast(b.code.items.len - fn_.start);
+    b.funcs.items[b.funcs.items.len - 1].size = size;
+}
+
+fn endsWithRet(f: *const ir.Function) bool {
+    if (f.nblocks == 0) return false;
+    const last = f.blocks[f.nblocks - 1].last;
+    if (last == ir.NO_INST) return false;
+    const op = f.insts[last].op;
+    return op == .ret or op == .unreach;
+}
+
+fn epilogue(fn_: *Fn) void {
+    fn_.lwSp(enc.ra, @intCast(fn_.frame - 4));
+    fn_.put(enc.addi(enc.sp, enc.sp, @intCast(fn_.frame)));
+    fn_.put(enc.ret());
+}
+
+/// A value's constant, when it is an `iconst` (for immediate folding).
+fn constOf(fn_: *Fn, v: u32) ?i32 {
+    if (v == ir.NO_VAL or v >= fn_.vdef.len) return null;
+    const ii = fn_.vdef[v];
+    if (ii == ir.NO_INST) return null;
+    const ins = fn_.f.insts[ii];
+    if (ins.op != .iconst) return null;
+    if (ins.ty == .i64 or ins.ty == .f32 or ins.ty == .f64) return null;
+    return @truncate(ins.imm);
+}
+
+fn widthOf(t: ir.Type) u8 {
+    return switch (t) {
+        .i1, .i8 => 1,
+        .i16 => 2,
+        .i32, .ptr => 4,
+        else => 0,
+    };
+}
+
+fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
+    const b = fn_.b;
+    // Everything in the 32-bit backend addresses one XLEN-sized slot per value;
+    // 64-bit values need a pair of slots and dedicated lowering, so reject them
+    // loudly instead of computing on a truncated half.
+    if (ins.ty == .i64 or ins.src_ty == .i64) {
+        return b.fail("{s} of type i64 is not supported yet", .{@tagName(ins.op)});
+    }
+    switch (ins.op) {
+        .iconst => {
+            if (ins.ty == .i64) return b.fail("iconst i64 is not supported yet", .{});
+            fn_.li(ACC, @truncate(ins.imm));
+            fn_.store(ins.dst, ACC);
+        },
+        .fconst, .fadd, .fsub, .fmul, .fdiv, .fneg, .fabs, .fsqrt, .ffloor, .fceil, .feq, .fne, .flt, .fle, .fgt, .fge, .sitofp, .uitofp, .fptosi, .fptoui, .fpext, .fptrunc => return b.fail("floating point is not supported yet", .{}),
+
+        .arg => {
+            const i: u32 = @intCast(ins.imm);
+            if (i < 8) {
+                fn_.store(ins.dst, @intCast(10 + i));
+            } else {
+                // Incoming stack argument, right above our frame.
+                fn_.lwSp(ACC, @intCast(fn_.frame + 4 * (i - 8)));
+                fn_.store(ins.dst, ACC);
+            }
+        },
+        .alloca => {
+            fn_.addSp(ACC, @intCast(fn_.mem_off + 8 * @as(u32, @intCast(ins.imm))));
+            fn_.store(ins.dst, ACC);
+        },
+        .gaddr => {
+            try hiLo(fn_, ".Lglobals", @intCast(ins.imm));
+            fn_.store(ins.dst, ACC);
+        },
+        .gsym => {
+            try hiLo(fn_, b.prog.exts[@intCast(ins.imm)], 0);
+            fn_.store(ins.dst, ACC);
+        },
+        .faddr => {
+            try hiLo(fn_, b.prog.funcs[@intCast(ins.imm)].name, 0);
+            fn_.store(ins.dst, ACC);
+        },
+        .pzero => {
+            fn_.li(ACC, 0);
+            fn_.store(ins.dst, ACC);
+        },
+        .psub => {
+            if (ins.imm == 0) return b.fail("psub with element size 0", .{});
+            fn_.load(ACC, ins.a);
+            fn_.load(R1, ins.b);
+            fn_.put(enc.sub(ACC, ACC, R1));
+            if (ins.imm != 1) {
+                fn_.li(R1, @intCast(ins.imm));
+                fn_.put(enc.div(ACC, ACC, R1));
+            }
+            fn_.store(ins.dst, ACC);
+        },
+        .gep => {
+            fn_.load(ACC, ins.a);
+            if (constOf(fn_, ins.b)) |c| {
+                const off = c * @as(i32, @truncate(ins.imm));
+                if (off >= -2048 and off <= 2047) {
+                    fn_.put(enc.addi(ACC, ACC, off));
+                } else {
+                    fn_.li(R1, off);
+                    fn_.put(enc.add(ACC, ACC, R1));
+                }
+            } else {
+                fn_.load(R1, ins.b);
+                if (ins.imm != 1) {
+                    fn_.li(TMP, @intCast(ins.imm));
+                    fn_.put(enc.mul(R1, R1, TMP));
+                }
+                fn_.put(enc.add(ACC, ACC, R1));
+            }
+            fn_.store(ins.dst, ACC);
+        },
+        .load => {
+            const mem_ty = if (ins.src_ty != .void) ins.src_ty else ins.ty;
+            const uns = (ins.flags & 1) != 0;
+            fn_.load(R0, ins.a);
+            const kind: enc.Load = switch (mem_ty) {
+                .i1, .i8 => if (uns or mem_ty == .i1) .lbu else .lb,
+                .i16 => if (uns) .lhu else .lh,
+                .i32, .ptr => .lw,
+                else => return b.fail("load of type {s} is not supported yet", .{@tagName(mem_ty)}),
+            };
+            fn_.put(enc.load(ACC, R0, 0, kind));
+            fn_.store(ins.dst, ACC);
+        },
+        .store => {
+            const w = widthOf(ins.ty);
+            fn_.load(R0, ins.a);
+            if (constOf(fn_, ins.b)) |c| {
+                if (w == 4 and c == 0) {
+                    fn_.put(enc.store(enc.zero, R0, 0, .sw));
+                    return;
+                }
+                fn_.li(TMP, c);
+                fn_.put(enc.store(TMP, R0, 0, swKind(w)));
+            } else {
+                fn_.load(R1, ins.b);
+                fn_.put(enc.store(R1, R0, 0, swKind(w)));
+            }
+        },
+        .memcpy => {
+            const n: u32 = @intCast(ins.imm);
+            if (n == 0) return;
+            // Byte-wise inline copy for tiny objects, otherwise the libc call.
+            if (n <= 4) {
+                fn_.load(R0, ins.b);
+                fn_.load(R1, ins.a);
+                var k: u32 = 0;
+                while (k < n) : (k += 1) {
+                    fn_.put(enc.load(ACC, R0, @intCast(k), .lbu));
+                    fn_.put(enc.store(ACC, R1, @intCast(k), .sb));
+                }
+                return;
+            }
+            fn_.load(enc.a0, ins.a);
+            fn_.load(enc.a1, ins.b);
+            fn_.li(enc.a2, @intCast(n));
+            try emitCallSym(fn_, "memcpy", ir.NO_VAL);
+        },
+
+        .add, .sub, .mul, .b_and, .b_or, .b_xor, .shl, .ashr, .lshr, .sdiv, .srem, .udiv, .urem => {
+            const l = constOf(fn_, ins.a);
+            const rv = constOf(fn_, ins.b);
+            // Immediate forms: addi / andi / ori / xori / slli / srli / srai.
+            if (rv) |r| {
+            if (r >= -2048 and r <= 2047) switch (ins.op) {
+                .add => {
+                    fn_.load(ACC, ins.a);
+                    fn_.put(enc.addi(ACC, ACC, r));
+                    fn_.store(ins.dst, ACC);
+                    return;
+                },
+                .b_and => {
+                    fn_.load(ACC, ins.a);
+                    fn_.put(enc.andi(ACC, ACC, r));
+                    fn_.store(ins.dst, ACC);
+                    return;
+                },
+                .b_or => {
+                    fn_.load(ACC, ins.a);
+                    fn_.put(enc.ori(ACC, ACC, r));
+                    fn_.store(ins.dst, ACC);
+                    return;
+                },
+                .b_xor => {
+                    fn_.load(ACC, ins.a);
+                    fn_.put(enc.xori(ACC, ACC, r));
+                    fn_.store(ins.dst, ACC);
+                    return;
+                },
+                else => {},
+            };
+            if (r >= 0 and r < 32) switch (ins.op) {
+                .shl => {
+                    fn_.load(ACC, ins.a);
+                    fn_.put(enc.slli(ACC, ACC, @intCast(r)));
+                    fn_.store(ins.dst, ACC);
+                    return;
+                },
+                .lshr => {
+                    fn_.load(ACC, ins.a);
+                    fn_.put(enc.srli(ACC, ACC, @intCast(r)));
+                    fn_.store(ins.dst, ACC);
+                    return;
+                },
+                .ashr => {
+                    fn_.load(ACC, ins.a);
+                    fn_.put(enc.srai(ACC, ACC, @intCast(r)));
+                    fn_.store(ins.dst, ACC);
+                    return;
+                },
+                else => {},
+            };
+            }
+            fn_.load(ACC, ins.a);
+            if (l) |lv| {
+            if (lv == 0 and (ins.op == .add or ins.op == .b_or or ins.op == .b_xor)) {
+                fn_.load(ACC, ins.b);
+                fn_.store(ins.dst, ACC);
+                return;
+            }
+            }
+            fn_.load(R1, ins.b);
+            const i = switch (ins.op) {
+                .add => enc.add(ACC, ACC, R1),
+                .sub => enc.sub(ACC, ACC, R1),
+                .mul => enc.mul(ACC, ACC, R1),
+                .b_and => enc.bitAnd(ACC, ACC, R1),
+                .b_or => enc.bitOr(ACC, ACC, R1),
+                .b_xor => enc.xor(ACC, ACC, R1),
+                .shl => enc.sll(ACC, ACC, R1),
+                .ashr => enc.sra(ACC, ACC, R1),
+                .lshr => enc.srl(ACC, ACC, R1),
+                .sdiv => enc.div(ACC, ACC, R1),
+                .srem => enc.rem(ACC, ACC, R1),
+                .udiv => enc.divu(ACC, ACC, R1),
+                .urem => enc.remu(ACC, ACC, R1),
+                else => unreachable,
+            };
+            fn_.put(i);
+            fn_.store(ins.dst, ACC);
+        },
+        .neg => {
+            fn_.load(ACC, ins.a);
+            fn_.put(enc.sub(ACC, enc.zero, ACC));
+            fn_.store(ins.dst, ACC);
+        },
+        .bnot => {
+            fn_.load(ACC, ins.a);
+            fn_.put(enc.xori(ACC, ACC, -1));
+            fn_.store(ins.dst, ACC);
+        },
+        .not => {
+            fn_.load(ACC, ins.a);
+            fn_.put(enc.xori(ACC, ACC, 1));
+            fn_.store(ins.dst, ACC);
+        },
+        .zext => {
+            fn_.load(ACC, ins.a);
+            fn_.put(enc.andi(ACC, ACC, 1));
+            fn_.store(ins.dst, ACC);
+        },
+        .ext => {
+            const bits: u32 = @intCast(ins.imm);
+            const uns = (ins.flags & 1) != 0;
+            fn_.load(ACC, ins.a);
+            switch (bits) {
+                1 => fn_.put(enc.andi(ACC, ACC, 1)),
+                8, 16 => {
+                    const sh: u5 = @intCast(32 - bits);
+                    if (uns) {
+                        fn_.put(enc.slli(ACC, ACC, sh));
+                        fn_.put(enc.srli(ACC, ACC, sh));
+                    } else {
+                        fn_.put(enc.slli(ACC, ACC, sh));
+                        fn_.put(enc.srai(ACC, ACC, sh));
+                    }
+                },
+                32, 64 => {},
+                else => return b.fail("ext to {d} bits is not supported", .{bits}),
+            }
+            fn_.store(ins.dst, ACC);
+        },
+        .eq, .ne, .slt, .sle, .sgt, .sge, .ult, .ule, .ugt, .uge,
+        .peq, .pne, .plt, .ple, .pgt, .pge => {
+            fn_.load(R0, ins.a);
+            fn_.load(R1, ins.b);
+            const op = ins.op;
+            const signed = signedCmp(op);
+            if (op == .eq or op == .ne or op == .peq or op == .pne) {
+                fn_.put(enc.xor(ACC, R0, R1));
+                if (op == .eq or op == .peq) {
+                    fn_.put(enc.sltiu(ACC, ACC, 1));
+                } else {
+                    fn_.put(enc.sltu(ACC, enc.zero, ACC));
+                }
+            } else {
+                // a < b -> slt(a,b); a > b -> slt(b,a); a <= b -> !slt(b,a);
+                // a >= b -> !slt(a,b).
+                const shape = cmpShape(op);
+                if (shape.swap) {
+                    if (signed) fn_.put(enc.slt(ACC, R1, R0)) else fn_.put(enc.sltu(ACC, R1, R0));
+                } else {
+                    if (signed) fn_.put(enc.slt(ACC, R0, R1)) else fn_.put(enc.sltu(ACC, R0, R1));
+                }
+                if (shape.invert) fn_.put(enc.xori(ACC, ACC, 1));
+            }
+            fn_.store(ins.dst, ACC);
+        },
+        .br => {
+            const off: u32 = fn_.pos();
+            fn_.put(enc.jal(enc.zero, 0));
+            fn_.fixup(off, ins.target, .two_reg, .beq, 0, 0);
+            fn_.fixes.items[fn_.fixes.items.len - 1].jump = true;
+        },
+        .brcond => {
+            fn_.load(ACC, ins.a);
+            // Blocks are emitted in index order, so the fall-through block is
+            // `cur_blk + 1`: branch on whichever target is not that one.
+            const next_blk = fn_.cur_blk + 1;
+            if (ins.target == next_blk) {
+                const off: u32 = fn_.pos();
+                fn_.put(enc.branch(.beq, ACC, enc.zero, 0));
+                fn_.fixup(off, ins.target2, .zero_test, .beq, ACC, 0);
+            } else {
+                const off: u32 = fn_.pos();
+                fn_.put(enc.branch(.bne, ACC, enc.zero, 0));
+                fn_.fixup(off, ins.target, .zero_test, .bne, ACC, 0);
+                if (ins.target2 != next_blk) {
+                    const o2: u32 = fn_.pos();
+                    fn_.put(enc.jal(enc.zero, 0));
+                    fn_.fixup(o2, ins.target2, .two_reg, .beq, 0, 0);
+                    fn_.fixes.items[fn_.fixes.items.len - 1].jump = true;
+                }
+            }
+        },
+        .ret => {
+            if (ins.a != ir.NO_VAL and ins.ty != .void) {
+                fn_.load(ACC, ins.a);
+            }
+            epilogue(fn_);
+        },
+        .unreach => fn_.put(enc.ebreak),
+
+        .call => {
+            const callee = b.prog.funcs[@intCast(ins.imm)];
+            const nargs: u32 = ins.nargs;
+            var i: u32 = 0;
+            while (i < nargs) : (i += 1) {
+                const v = ins.args[i];
+                if (i < 8) {
+                    fn_.load(@intCast(10 + i), v);
+                } else {
+                    fn_.load(ACC, v);
+                    fn_.swSp(ACC, @intCast(4 * (i - 8)));
+                }
+            }
+            try emitCallSym(fn_, callee.name, ins.dst);
+        },
+        .call_ind => {
+            const nargs: u32 = ins.nargs;
+            var i: u32 = 0;
+            while (i < nargs) : (i += 1) {
+                const v = ins.args[i];
+                if (i < 8) {
+                    fn_.load(@intCast(10 + i), v);
+                } else {
+                    fn_.load(ACC, v);
+                    fn_.swSp(ACC, @intCast(4 * (i - 8)));
+                }
+            }
+            fn_.load(TMP2, ins.a);
+            fn_.put(enc.jalr(enc.ra, TMP2, 0));
+            if (ins.dst != ir.NO_VAL) fn_.store(ins.dst, ACC);
+        },
+        .printf => {
+            if (ins.imm != 0) return b.fail("printf with 64-bit arguments is not supported yet", .{});
+            const nargs: u32 = 1 + @as(u32, ins.nargs);
+            fn_.load(enc.a0, ins.a);
+            var i: u32 = 0;
+            while (i < ins.nargs) : (i += 1) {
+                const v = ins.args[i];
+                const slot = i + 1;
+                if (slot < 8) {
+                    fn_.load(@intCast(10 + slot), v);
+                } else {
+                    fn_.load(ACC, v);
+                    fn_.swSp(ACC, @intCast(4 * (slot - 8)));
+                }
+            }
+            _ = nargs;
+            try emitCallSym(fn_, "printf", ins.dst);
+        },
+        .sprintf => {
+            if (ins.imm != 0) return b.fail("sprintf with 64-bit arguments is not supported yet", .{});
+            fn_.load(enc.a0, ins.a);
+            fn_.load(enc.a1, ins.b);
+            var i: u32 = 0;
+            while (i < ins.nargs) : (i += 1) {
+                const v = ins.args[i];
+                const slot = i + 2;
+                if (slot < 8) {
+                    fn_.load(@intCast(10 + slot), v);
+                } else {
+                    fn_.load(ACC, v);
+                    fn_.swSp(ACC, @intCast(4 * (slot - 8)));
+                }
+            }
+            try emitCallSym(fn_, "sprintf", ins.dst);
+        },
+        .puts, .putchar => {
+            fn_.load(enc.a0, ins.a);
+            // TinyOS: `puts` returns void, `putchar` returns int.
+            try emitCallSym(fn_, if (ins.op == .puts) "puts" else "putchar", ins.dst);
+        },
+        .libcall => {
+            const f = @as(ir.LibFn, @enumFromInt(ins.imm));
+            var i: u32 = 0;
+            while (i < ins.nargs) : (i += 1) {
+                const v = ins.args[i];
+                if (i < 8) {
+                    fn_.load(@intCast(10 + i), v);
+                } else {
+                    fn_.load(ACC, v);
+                    fn_.swSp(ACC, @intCast(4 * (i - 8)));
+                }
+            }
+            try emitCallSym(fn_, ir.libFnName(f), ins.dst);
+        },
+        .va_start, .va_arg => return b.fail("varargs helpers are not supported yet", .{}),
+    }
+}
+
+fn swKind(w: u8) enc.Store {
+    return switch (w) {
+        1 => .sb,
+        2 => .sh,
+        else => .sw,
+    };
+}
+
+fn signedCmp(op: ir.Op) bool {
+    return switch (op) {
+        .slt, .sle, .sgt, .sge, .plt, .ple, .pgt, .pge => true,
+        else => false,
+    };
+}
+
+fn isLess(op: ir.Op) bool {
+    return switch (op) {
+        .slt, .ult, .plt => true,
+        else => false,
+    };
+}
+
+fn isGreater(op: ir.Op) bool {
+    return switch (op) {
+        .sgt, .ugt, .pgt => true,
+        else => false,
+    };
+}
+
+fn isOrEqual(op: ir.Op) bool {
+    return switch (op) {
+        .sle, .sge, .ule, .uge, .ple, .pge => true,
+        else => false,
+    };
+}
+
+/// How an ordered comparison maps onto `slt`: operands swapped, result
+/// inverted (RISC-V has no `sle`/`sge` instruction).
+fn cmpShape(op: ir.Op) struct { swap: bool, invert: bool } {
+    return switch (op) {
+        .slt, .ult, .plt => .{ .swap = false, .invert = false },
+        .sgt, .ugt, .pgt => .{ .swap = true, .invert = false },
+        .sle, .ule, .ple => .{ .swap = true, .invert = true },
+        .sge, .uge, .pge => .{ .swap = false, .invert = true },
+        else => .{ .swap = false, .invert = false },
+    };
+}
+
+/// `a0 = sym + addend`, as a `lui`/`addi` pair with two relocations.  Both
+/// words are 4 bytes on purpose: a placeholder must be the same size as the
+/// final instruction, so the compressed `li` shortcut cannot be used here.
+fn hiLo(fn_: *Fn, sym: []const u8, addend: i32) BuildError!void {
+    const b = fn_.b;
+    fn_.put(enc.lui(ACC, 0));
+    b.relocs.append(b.alloc, .{ .sec = elf32.SEC_TEXT, .off = fn_.pos() - 4, .kind = .hi20, .sym = sym, .addend = addend }) catch return error.OutOfMemory;
+    fn_.put(enc.addi(ACC, ACC, 0));
+    b.relocs.append(b.alloc, .{ .sec = elf32.SEC_TEXT, .off = fn_.pos() - 4, .kind = .lo12_i, .sym = sym, .addend = addend }) catch return error.OutOfMemory;
+}
+
+fn emitCallSym(fn_: *Fn, sym: []const u8, dst: u32) BuildError!void {
+    const b = fn_.b;
+    const off: u32 = fn_.pos();
+    fn_.put(enc.jal(enc.ra, 0));
+    b.relocs.append(b.alloc, .{ .sec = elf32.SEC_TEXT, .off = off, .kind = .jal, .sym = sym }) catch return error.OutOfMemory;
+    if (dst != ir.NO_VAL) fn_.store(dst, ACC);
+}
+
+// -------------------------------------------------------------------- ELF
+
+fn writeElf(alloc: std.mem.Allocator, name: []const u8, b: *Builder) BuildError![]u8 {
+    var syms = std.ArrayListUnmanaged(elf32.Sym).empty;
+    defer syms.deinit(alloc);
+    var names = std.ArrayListUnmanaged([]const u8).empty;
+    defer names.deinit(alloc);
+
+    // Locals first (the ELF writer emits local symbols before global ones and
+    // relocation indices assume exactly that order).
+    try syms.append(alloc, .{ .name = ".Lglobals", .value = 0, .size = @intCast(b.data.items.len), .typ = .object, .bind = .local, .shndx = elf32.SEC_DATA });
+    try names.append(alloc, ".Lglobals");
+    for (b.funcs.items) |f| {
+        if (!f.local) continue;
+        try syms.append(alloc, .{ .name = f.name, .value = f.off, .size = f.size, .typ = .func, .bind = .local, .shndx = elf32.SEC_TEXT });
+        try names.append(alloc, f.name);
+    }
+    for (b.gsyms.items) |g| {
+        try syms.append(alloc, .{ .name = g.name, .value = g.off, .size = 0, .typ = .object, .bind = .global, .shndx = elf32.SEC_DATA });
+        try names.append(alloc, g.name);
+    }
+    for (b.funcs.items) |f| {
+        if (f.local) continue;
+        try syms.append(alloc, .{ .name = f.name, .value = f.off, .size = f.size, .typ = .func, .bind = .global, .shndx = elf32.SEC_TEXT });
+        try names.append(alloc, f.name);
+    }
+
+    // Undefined symbols referenced by relocations.
+    for (b.relocs.items) |r| {
+        var found = false;
+        for (names.items) |n| {
+            if (std.mem.eql(u8, n, r.sym)) {
+                found = true;
+                break;
+            }
+        }
+        if (found) continue;
+        try syms.append(alloc, .{ .name = r.sym, .value = 0, .typ = .notype, .bind = .global, .shndx = 0 });
+        try names.append(alloc, r.sym);
+    }
+
+    var relocs = std.ArrayListUnmanaged(elf32.Reloc).empty;
+    defer relocs.deinit(alloc);
+    for (b.relocs.items) |r| {
+        var idx: u32 = 0;
+        var hit = false;
+        for (names.items, 0..) |n, i| {
+            if (std.mem.eql(u8, n, r.sym)) {
+                idx = @intCast(i);
+                hit = true;
+                break;
+            }
+        }
+        if (!hit) return error.Unsupported;
+        try relocs.append(alloc, .{ .sec = r.sec, .off = r.off, .kind = r.kind, .sym = idx, .addend = r.addend });
+    }
+
+    return elf32.write(alloc, name, .{
+        .text = b.code.items,
+        .data = b.data.items,
+        .syms = syms.items,
+        .relocs = relocs.items,
+    });
+}
+
+pub fn errText(b: *const Builder) []const u8 {
+    return b.err orelse "";
+}
