@@ -3874,3 +3874,96 @@ branchPass 的 `cmp/setcc/movzx/test/jnz → cmp/jcc` 折叠以 `cmp` 打头，
 真正的值→寄存器分配器（把 `reg ← mem` 5,635 条压下去），或 mem2reg + phi。
 两项都是后端重构量级，不是 peephole 能解决的。8.49.4 的层次顺序仍然成立，
 优先级按体积重排为：`removeUnreachableBlocks` → mem2reg → phi 感知分配。
+
+## 8.51 rv32 口径：三个 TinyOS 程序对 clang -Oz（2026-12-30）
+
+#### 8.51.1 为什么换成 rv32
+
+x86-64 只是宿主测试台。板上是 ESP32-C3（RV32IMC），所以体积要按**目标架构**衡量：
+`--target=riscv32-unknown-elf -march=rv32imc -mabi=ilp32 -mcmodel=medany
+-ffreestanding -fno-builtin -fno-pic -Oz`，源码用 TinyOS 自己的三个真实程序
+（`user/rvm/rvm.c`、`user/rcc/rcc.c`、`user/csc/csc.c`），`size` 只取裸 ELF 的
+`.text/.data/.bss`（LZ4TOS 信封另算，差距在 RAWELF 内存窗口，不在信封）。
+
+zsc 侧：`zsc -c --target=rv32 --i64-narrow -I<include> -I<kernel> -I<user>`
+（`rcc.c` 另加 `-DRCC_ARCH_RV32`）。`--i64-narrow` 是明确取舍：32 位目标没有
+64 位寄存器对，把 32→64 加宽、`long long` 与装得下 32 位的 `LL` 字面量折叠成
+32 位；只用于"编译宿主上写的程序"，不保证超范围值的运行语义。
+
+#### 8.51.2 基线
+
+| 程序 | clang `.text` | zsc `.text` | 倍数 |
+|---|---:|---:|---:|
+| rvm.c | 9,418 | 77,982 | **8.28×** |
+| rcc.c | 37,544 | 209,702 | **5.59×** |
+| csc.c | 44,049 | 274,214 | **6.23×** |
+
+数据段（同一轮）：
+
+| 程序 | clang data / bss | zsc data / bss |
+|---|---|---|
+| rvm | 4 / 17,508 | 740 / 17,605 |
+| rcc | 12 / 79,128 | 803 / 79,304 |
+| csc | 8 / 44,816 | 5,196 / 45,307 |
+
+`data` 的差量主要是字符串字面量还留在 `.data`（`.rodata` 仍为空），不影响 RAM。
+
+#### 8.51.3 本轮落地：两块（都不是代码生成）
+
+1. **零填充全局块进 `.bss`**。原来把整个 `global_bytes[0..global_size]`
+   一股脑写进 `.data`，`static RIR ir[IR_MAX]` 这类零初始化数组全变成文件镜像：
+   rcc 的 `.data` 一度是 **720,107 B**（clang 12 B）。现在按"零/非零"切 run
+   （run 尾补齐到 4 字节，段内偏移与前端布局同余 4），零 run → `.bss`
+   （`SHT_NOBITS`），非零 run 留 `.data`，每 run 一个局部符号，指针初值仍走
+   relocation。rcc `.data` 720,107 → 803，`.text` 不变。
+
+2. **预定义目标宏**。pp 之前没有任何内置宏，TinyOS 里 `#if defined(__riscv)`
+   全部走了宿主分支：rcc 的 label/PC 表按 `LABEL_MAX 131072 / PC_MAX 65536`
+   算，bss 719,304（clang 79,128），**板上 RAM 要 9 倍**。driver 现在在用户
+   `-D` 之前注入 `__riscv`、`__riscv_xlen 32`、`__riscv_float_abi_soft`、
+   `__SIZEOF_{POINTER,INT,LONG,LONG_LONG,SIZE_T}__`。bss 回到 79,304。
+
+#### 8.51.4 本轮落地：发射层 store→load 转发
+
+槽位是单赋值的，所以 `sw r, slot` 之后该槽的内容仍是 `r`，直到 `r` 被重写。
+`Fn` 记最近 4 组 (slot, reg)：后面的 `lw r, slot` 直接省掉（同寄存器）或出
+`mv`（换寄存器）。失效点：写 `rd` 的指令（从已发射机器码的 rd 字段解出）、
+块标签、分支、`jal/jalr`。
+
+| | rvm | rcc | csc |
+|---|---:|---:|---:|
+| 转发前 | 83,688 | 224,828 | 297,672 |
+| 转发后 | **77,982** | **209,702** | **274,214** |
+| | −6.8% | −6.7% | −7.9% |
+
+#### 8.51.5 差距在哪（objdump 实测）
+
+rvm.c 22,307 条指令（clang 约 2,350 条）：
+
+| 指令 | 条数 | 占比 |
+|---|---:|---:|
+| `sw` | 6,658 | 29.8% |
+| `lw` | 6,635 | 29.7% |
+| `mv` | 1,840 | 8.2% |
+| `li` | 1,687 | 7.6% |
+| `j` | 1,006 | 4.5% |
+
+**接近 60% 是槽位访存**：每个 IR 值一个栈槽，每次使用重新 load。这和 x86 侧
+§8.50.2 的诊断完全一致 —— 8.50 的 `mov` 里 5,635 条是 `reg ← mem`。转发只能吃掉
+"存完立刻取"这一层，剩下的必须靠**值驻留寄存器 + 真正的分配器**（或 mem2reg +
+phi）。指令数（9.5×）是主项，平均编码长度（≈3.5 B vs clang 4.0 B）不是。
+
+#### 8.51.6 闸门
+
+`rv32test.py` 34 passed / 0 failed / 58 skipped（SKIP 全是"程序写 stdout"，
+还没有 rv32 libc，不是后端缺陷）；`cmp_flow ALL MATCH`、`e2e 92 passed`、
+`verify_bench ALL OUTPUTS MATCH`。
+
+#### 8.51.7 下一步（按收益排序）
+
+1. **块内值→寄存器驻留**：把活跃临时值留在 `t*`/`s*`，只在基本块出口与调用点
+   溢出（需要 per-value liveness，`ir/dom.zig` 已有的 CFG 可直接用）。目标是把
+   60% 的 `sw/lw` 压到 15% 以下 —— 这是唯一能接近 clang 量级的动作。
+2. **`--i64` 真支持**：目前只能靠 `--i64-narrow` 绕过，缺 64 位 load/store 与
+   算术；TinyOS 的 `int64_t` 局部（csc 的词法累加）会踩到。
+3. `.rodata`：字符串字面量与常量表从 `.data` 挪出去（不影响 RAM，但影响镜像）。
