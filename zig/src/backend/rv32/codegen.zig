@@ -317,6 +317,14 @@ const Fn = struct {
         self.put(enc.lwTo(r, enc.sp, off));
     }
 
+    /// Register that actually holds `v` once `load(r, v)` has run: ACC wins when
+    /// the value is already there, because that load costs nothing.
+    fn held(self: *const Fn, r: Reg, v: u32) Reg {
+        if (r == ACC) return ACC;
+        if (v == self.acc_val) return ACC;
+        return r;
+    }
+
     fn store(self: *Fn, v: u32, r: Reg) void {
         if (r == ACC) {
             // Keep it in ACC; the slot write happens only if ACC is reused
@@ -744,6 +752,26 @@ fn isNullPtr(fn_: *Fn, v: u32) bool {
     return fn_.f.insts[ii].op == .pzero;
 }
 
+/// The R-type form of a binary op: `rd = x <op> y`.
+fn binopEnc(op: ir.Op, rd: Reg, x: Reg, y: Reg) Inst {
+    return switch (op) {
+        .add => enc.add(rd, x, y),
+        .sub => enc.sub(rd, x, y),
+        .mul => enc.mul(rd, x, y),
+        .b_and => enc.bitAnd(rd, x, y),
+        .b_or => enc.bitOr(rd, x, y),
+        .b_xor => enc.xor(rd, x, y),
+        .shl => enc.sll(rd, x, y),
+        .ashr => enc.sra(rd, x, y),
+        .lshr => enc.srl(rd, x, y),
+        .sdiv => enc.div(rd, x, y),
+        .srem => enc.rem(rd, x, y),
+        .udiv => enc.divu(rd, x, y),
+        .urem => enc.remu(rd, x, y),
+        else => unreachable,
+    };
+}
+
 fn widthOf(t: ir.Type) u8 {
     return switch (t) {
         .i1, .i8 => 1,
@@ -860,8 +888,9 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
                     return;
                 }
             }
-            fn_.load(R0, ins.a);
-            fn_.put(enc.load(ACC, R0, 0, kind));
+            const base = fn_.held(R0, ins.a);
+            fn_.load(base, ins.a);
+            fn_.put(enc.load(ACC, base, 0, kind));
             fn_.store(ins.dst, ACC);
         },
         .store => {
@@ -876,23 +905,26 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
                         fn_.li(TMP, c);
                         fn_.put(enc.store(TMP, enc.sp, off, swKind(w)));
                     } else {
-                        fn_.load(R1, ins.b);
-                        fn_.put(enc.store(R1, enc.sp, off, swKind(w)));
+                        const val = fn_.held(R1, ins.b);
+                        fn_.load(val, ins.b);
+                        fn_.put(enc.store(val, enc.sp, off, swKind(w)));
                     }
                     return;
                 }
             }
-            fn_.load(R0, ins.a);
+            const base = fn_.held(R0, ins.a);
+            fn_.load(base, ins.a);
             if (constOf(fn_, ins.b)) |c| {
                 if (w == 4 and c == 0) {
-                    fn_.put(enc.store(enc.zero, R0, 0, .sw));
+                    fn_.put(enc.store(enc.zero, base, 0, .sw));
                     return;
                 }
                 fn_.li(TMP, c);
-                fn_.put(enc.store(TMP, R0, 0, swKind(w)));
+                fn_.put(enc.store(TMP, base, 0, swKind(w)));
             } else {
-                fn_.load(R1, ins.b);
-                fn_.put(enc.store(R1, R0, 0, swKind(w)));
+                const val = fn_.held(R1, ins.b);
+                fn_.load(val, ins.b);
+                fn_.put(enc.store(val, base, 0, swKind(w)));
             }
         },
         .memcpy => {
@@ -969,6 +1001,16 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
                 else => {},
             };
             }
+            if (ins.b == fn_.acc_val and ins.a != fn_.acc_val) {
+                // The right operand is already in ACC: keep it there and fetch
+                // the left one into a temp instead, so the store that `a` would
+                // force never happens.
+                fn_.load(ACC, ins.b); // no-op, but it counts this read
+                fn_.load(R1, ins.a);
+                fn_.put(binopEnc(ins.op, ACC, R1, ACC));
+                fn_.store(ins.dst, ACC);
+                return;
+            }
             fn_.load(ACC, ins.a);
             if (l) |lv| {
             if (lv == 0 and (ins.op == .add or ins.op == .b_or or ins.op == .b_xor)) {
@@ -978,23 +1020,7 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
             }
             }
             fn_.load(R1, ins.b);
-            const i = switch (ins.op) {
-                .add => enc.add(ACC, ACC, R1),
-                .sub => enc.sub(ACC, ACC, R1),
-                .mul => enc.mul(ACC, ACC, R1),
-                .b_and => enc.bitAnd(ACC, ACC, R1),
-                .b_or => enc.bitOr(ACC, ACC, R1),
-                .b_xor => enc.xor(ACC, ACC, R1),
-                .shl => enc.sll(ACC, ACC, R1),
-                .ashr => enc.sra(ACC, ACC, R1),
-                .lshr => enc.srl(ACC, ACC, R1),
-                .sdiv => enc.div(ACC, ACC, R1),
-                .srem => enc.rem(ACC, ACC, R1),
-                .udiv => enc.divu(ACC, ACC, R1),
-                .urem => enc.remu(ACC, ACC, R1),
-                else => unreachable,
-            };
-            fn_.put(i);
+            fn_.put(binopEnc(ins.op, ACC, ACC, R1));
             fn_.store(ins.dst, ACC);
         },
         .neg => {
@@ -1040,12 +1066,14 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
         },
         .eq, .ne, .slt, .sle, .sgt, .sge, .ult, .ule, .ugt, .uge,
         .peq, .pne, .plt, .ple, .pgt, .pge => {
-            fn_.load(R0, ins.a);
-            fn_.load(R1, ins.b);
+            const ra = fn_.held(R0, ins.a);
+            fn_.load(ra, ins.a);
+            const rb = fn_.held(R1, ins.b);
+            fn_.load(rb, ins.b);
             const op = ins.op;
             const signed = signedCmp(op);
             if (op == .eq or op == .ne or op == .peq or op == .pne) {
-                fn_.put(enc.xor(ACC, R0, R1));
+                fn_.put(enc.xor(ACC, ra, rb));
                 if (op == .eq or op == .peq) {
                     fn_.put(enc.sltiu(ACC, ACC, 1));
                 } else {
@@ -1056,9 +1084,9 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
                 // a >= b -> !slt(a,b).
                 const shape = cmpShape(op);
                 if (shape.swap) {
-                    if (signed) fn_.put(enc.slt(ACC, R1, R0)) else fn_.put(enc.sltu(ACC, R1, R0));
+                    if (signed) fn_.put(enc.slt(ACC, rb, ra)) else fn_.put(enc.sltu(ACC, rb, ra));
                 } else {
-                    if (signed) fn_.put(enc.slt(ACC, R0, R1)) else fn_.put(enc.sltu(ACC, R0, R1));
+                    if (signed) fn_.put(enc.slt(ACC, ra, rb)) else fn_.put(enc.sltu(ACC, ra, rb));
                 }
                 if (shape.invert) fn_.put(enc.xori(ACC, ACC, 1));
             }
