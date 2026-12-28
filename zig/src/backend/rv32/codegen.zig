@@ -571,44 +571,33 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
         @memset(counts, 0);
         const rem = alloc.alloc(u32, nv) catch return error.OutOfMemory;
         const touched = alloc.alloc(bool, nv) catch return error.OutOfMemory;
-        @memset(touched, false);
-        {
-            const scratch = alloc.alloc(u8, f.ninst + 8) catch return error.OutOfMemory;
-            @memset(scratch, 0);
-            // The measuring pass emits real bytes and relocations; only the
-            // counts are wanted, so the buffer and the relocation list both
-            // have to be rolled back to where they were.
-            const relocs = b.relocs.items.len;
-            _ = try emitFunc(&b, f, scratch, counts, true, &.{}, 0, touched);
-            b.code.shrinkRetainingCapacity(start);
-            b.relocs.shrinkRetainingCapacity(relocs);
-        }
-        // Only the values that actually reached memory get a slot; the rest all
-        // share one dummy slot at the end. Order the real slots by descending
-        // access count: `c.lwsp`/`c.swsp` reach only the first 252 bytes of the
-        // frame, so putting the hottest values there turns their `lw`/`sw` into
-        // 2-byte instructions.
+        const grow = alloc.alloc(bool, nv) catch return error.OutOfMemory;
         const order = alloc.alloc(u32, nv) catch return error.OutOfMemory;
-        var nused: u32 = 0;
-        for (touched, 0..) |tc, i| {
-            if (!tc) continue;
-            order[nused] = @intCast(i);
-            nused += 1;
-        }
-        {
-            var i: u32 = 1;
-            while (i < nused) : (i += 1) {
-                const v = order[i];
-                const c = counts[v];
-                var j = i;
-                while (j > 0 and counts[order[j - 1]] < c) : (j -= 1) order[j] = order[j - 1];
-                order[j] = v;
-            }
-        }
-        const nslot = nused + 1; // one dummy slot past the real ones
         const slot = alloc.alloc(u32, nv) catch return error.OutOfMemory;
-        @memset(slot, nused);
-        for (order[0..nused], 0..) |v, r| slot[v] = @intCast(r);
+        // Only the values that actually reach memory get a slot; the rest all
+        // share one dummy slot past the real ones (see `layoutSlots`). Whether a
+        // value reaches memory depends on the layout, because the offsets feed
+        // the store/load forwarding, so iterate until the set stops growing —
+        // same convergence trick as the branch relaxation below.
+        var nslot: u32 = 0;
+        var pass: u32 = 0;
+        while (pass < 4) : (pass += 1) {
+            @memset(counts, 0);
+            const probe = if (pass == 0) touched else grow;
+            @memset(probe, false);
+            try countPass(&b, f, start, counts, if (pass == 0) &.{} else slot, if (pass == 0) 0 else nslot, probe);
+            if (pass != 0) {
+                var grew = false;
+                for (grow, 0..) |g, i| {
+                    if (g and !touched[i]) {
+                        touched[i] = true;
+                        grew = true;
+                    }
+                }
+                if (!grew) break;
+            }
+            nslot = layoutSlots(touched, counts, order, slot);
+        }
 
         var round: u32 = 0;
         while (true) {
@@ -622,6 +611,43 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
     }
 
     return writeElf(alloc, name, &b);
+}
+
+/// One measuring pass: emit into a throwaway buffer, keep only the read counts
+/// (and, when `touched` is given, which values reached memory). The code buffer
+/// and the relocation list are rolled back to `start`.
+fn countPass(b: *Builder, f: *const ir.Function, start: u32, counts: []u32, slot: []const u32, nslot: u32, touched: []bool) BuildError!void {
+    const scratch = b.alloc.alloc(u8, f.ninst + 8) catch return error.OutOfMemory;
+    @memset(scratch, 0);
+    const relocs = b.relocs.items.len;
+    _ = try emitFunc(b, f, scratch, counts, true, slot, nslot, touched);
+    b.code.shrinkRetainingCapacity(start);
+    b.relocs.shrinkRetainingCapacity(relocs);
+}
+
+/// Slot numbers for one function: only the touched values get a real slot, and
+/// those are ordered by descending access count so the hottest ones sit in the
+/// low offsets `c.lwsp`/`c.swsp` can reach. Everything else — values that never
+/// reach memory — shares the dummy slot just past the last real one. Returns
+/// the number of slots the frame has to reserve.
+fn layoutSlots(touched: []const bool, counts: []const u32, order: []u32, slot: []u32) u32 {
+    var nused: u32 = 0;
+    for (touched, 0..) |tc, i| {
+        if (!tc) continue;
+        order[nused] = @intCast(i);
+        nused += 1;
+    }
+    var i: u32 = 1;
+    while (i < nused) : (i += 1) {
+        const v = order[i];
+        const c = counts[v];
+        var j = i;
+        while (j > 0 and counts[order[j - 1]] < c) : (j -= 1) order[j] = order[j - 1];
+        order[j] = v;
+    }
+    @memset(slot, nused);
+    for (order[0..nused], 0..) |v, r| slot[v] = @intCast(r);
+    return nused + 1;
 }
 
 fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8, rem: []u32, counting: bool, slot: []const u32, nslot: u32, touched: ?[]bool) BuildError!bool {
