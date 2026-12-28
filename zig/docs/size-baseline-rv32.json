@@ -1,0 +1,14 @@
+{
+  "ifexpr": 562,
+  "loops": 166,
+  "crc32": 244,
+  "fib": 80,
+  "calls": 374,
+  "arith": 144,
+  "unsigned": 158,
+  "spill": 468,
+  "sort": 390,
+  "sieve": 328,
+  "matmul": 452,
+  "globals": 368
+}

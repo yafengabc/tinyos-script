@@ -15,6 +15,7 @@ const parser_mod = @import("c/parser.zig");
 const ir = @import("ir/ir.zig");
 const lower_mod = @import("ir/lower.zig");
 const inl = @import("ir/pass/inl.zig");
+const fold = @import("ir/pass/fold.zig");
 const fwd = @import("ir/pass/fwd.zig");
 const cse = @import("ir/pass/cse.zig");
 const memfwd = @import("ir/pass/memfwd.zig");
@@ -253,6 +254,12 @@ fn runPasses(prog: *ir.Program) void {
     // and only codegen has to understand phis. rv32 only for now: the x86
     // backend's local/register passes are built on the slot model.
     if (target_mod.ptr_bits == 32 and !mem2reg.disabled) for (prog.funcs[0..prog.nfuncs]) |*f| mem2reg.run(f);
+    // Folding goes last so it sees what every rewrite above produced: before
+    // mem2reg a local is a `load` of its slot, and a `load` is not a constant, so
+    // folding there matched almost nothing. After mem2reg (and after the
+    // forwarding passes on targets that keep slots) the operands really are
+    // `iconst`s. Its own DCE then drops what the rewrites orphaned.
+    if (!fold.disabled) for (prog.funcs[0..prog.nfuncs]) |*f| fold.run(f);
     if (!fmtfold.disabled) fmtfold.run(prog);
 }
 

@@ -16,6 +16,7 @@ const std = @import("std");
 const codegen = @import("backend/x86/codegen.zig");
 const peep = @import("backend/x86/peep.zig");
 const inl = @import("ir/pass/inl.zig");
+const fold = @import("ir/pass/fold.zig");
 const fwd = @import("ir/pass/fwd.zig");
 const cse = @import("ir/pass/cse.zig");
 const memfwd = @import("ir/pass/memfwd.zig");
@@ -76,6 +77,7 @@ pub fn apply(l: Level) void {
     inl.max_per_callee = 8;
     inl.max_per_func = 32;
     inl.prune_disabled = false;
+    fold.disabled = false;
     fwd.disabled = false;
     fwd.noop_conv = true;
     thread.disabled = false;
@@ -114,6 +116,7 @@ pub fn apply(l: Level) void {
         // in declaration order.  Fastest to compile, code is naive (and much
         // bigger) but must still pass the whole e2e suite.
         .O0 => {
+            fold.disabled = true;
             fwd.disabled = true;
             memfwd.disabled = true;
             thread.disabled = true;
@@ -129,11 +132,15 @@ pub fn apply(l: Level) void {
         // ~0.5 KB of image but b_loop-style hot loops lose 2x without it, so
         // turning it off belongs to the size levels (Os/Oz), not to O1.
         .O1 => {
+            // New passes start on the size levels only: -O2 must stay
+            // byte-identical to the §8.45 images.
+            fold.disabled = true;
             codegen.no_align = false;
         },
         // Reference level == the §8.45 defaults: inlining on, loop heads
         // padded to 32 B.
         .O2 => {
+            fold.disabled = true;
             inl.disabled = false;
             codegen.no_align = false;
         },
