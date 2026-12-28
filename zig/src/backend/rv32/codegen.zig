@@ -140,6 +140,13 @@ const Fn = struct {
     /// The counts come from a measuring pass over the same emitter (`count`),
     /// which is exact by construction.
     acc_val: u32 = ir.NO_VAL,
+    /// An alloca/`&frame[i]` address is `sp + off`, i.e. *recomputable*: it never
+    /// needs a slot, and it only needs the `addi` if somebody asks for the
+    /// register.  Most consumers are `load`/`store` through it, which already
+    /// take the `off(sp)` path, so materialising it eagerly just left a dead
+    /// `addi a0, sp, N` in front of nearly every frame access.
+    acc_fr: ?i32 = null,
+    fr_val: u32 = ir.NO_VAL,
     rem: []u32 = &.{},
     /// Slot index of each value (a permutation of `0..nvals`), filled from the
     /// access counts so the hottest values sit in the low frame offsets that
@@ -184,6 +191,25 @@ const Fn = struct {
     /// A deferred value has to reach its slot before ACC is overwritten, and
     /// before control leaves the straight-line run.
     fn before(self: *Fn, i: Inst) void {
+        if (self.acc_fr != null) {
+            // The frame address is pure arithmetic on sp: dropping it emits
+            // nothing, so any write to ACC (or a control transfer) just forgets
+            // which value it stood for.
+            if (i.len == 4) {
+                const op = i.bits & 0x7f;
+                if (op == 0x63 or op == 0x6f or op == 0x67) {
+                    self.forgetFrame();
+                    return;
+                }
+                if (op == 0x23) return;
+                if (@as(Reg, @truncate((i.bits >> 7) & 0x1f)) == ACC) self.forgetFrame();
+                return;
+            }
+            if (i.len == 2) {
+                if (cWrites(i, ACC) or cControl(i)) self.forgetFrame();
+            }
+            return;
+        }
         if (self.acc_val == ir.NO_VAL) return;
         if (i.len == 4) {
             const op = i.bits & 0x7f;
@@ -233,6 +259,10 @@ const Fn = struct {
     }
 
     fn flushAcc(self: *Fn) void {
+        if (self.acc_fr != null) {
+            self.forgetFrame();
+            return;
+        }
         const v = self.acc_val;
         if (v == ir.NO_VAL) return;
         self.acc_val = ir.NO_VAL;
@@ -317,6 +347,18 @@ const Fn = struct {
         if (self.count) |u| {
             if (v < u.len) u[v] += 1;
         }
+        if (self.acc_fr) |off| {
+            if (v == self.fr_val) {
+                // First reader that actually wants the register: pay the
+                // `addi` now, and let ACC keep the result if that was the ask.
+                self.addSp(r, off);
+                if (r == ACC) {
+                    self.acc_fr = null;
+                    self.acc_val = v;
+                }
+                return;
+            }
+        }
         if (v == self.acc_val) {
             // Already in ACC: nothing to fetch, and this read brings the value
             // one step closer to being dead (so its store may never happen).
@@ -332,6 +374,20 @@ const Fn = struct {
         if (isNullPtr(self, v)) {
             self.li(r, 0);
             return;
+        }
+        // A frame address is never stored anywhere: rebuild it rather than
+        // reading a slot it does not have.
+        if (frameOff(self, v)) |fr| {
+            // Only worth rebuilding when `off(sp)` fits an immediate: a far
+            // offset would cost `li`+`add` every time, so those keep their slot.
+            if (fitsDisp(fr)) {
+                self.addSp(r, fr);
+                if (r == ACC) {
+                    self.acc_fr = null;
+                    self.acc_val = v;
+                }
+                return;
+            }
         }
         const off = self.vOff(v);
         var k: u8 = 0;
@@ -372,9 +428,21 @@ const Fn = struct {
         self.putPair(enc.liWide(r, v));
     }
 
+    /// Note that `v` means `sp + off`, without emitting anything yet.
+    fn setFrame(self: *Fn, v: u32, off: i32) void {
+        self.flushAcc();
+        self.acc_val = ir.NO_VAL;
+        self.acc_fr = off;
+        self.fr_val = v;
+    }
+
+    fn forgetFrame(self: *Fn) void {
+        self.acc_fr = null;
+        self.fr_val = ir.NO_VAL;
+    }
+
     /// `r = sp + off`, for offsets a 12-bit immediate cannot hold.
-    fn addSp(self: *Fn, r: Reg, off: i32) void {
-        if (off >= -2048 and off <= 2047) {
+    fn addSp(self: *Fn, r: Reg, off: i32) void {        if (off >= -2048 and off <= 2047) {
             self.put(enc.addi(r, enc.sp, off));
         } else {
             self.li(TMP, off);
@@ -829,6 +897,7 @@ fn epilogue(fn_: *Fn) void {
     // The frame is about to go away, so a value still sitting in ACC has no
     // slot left to be written to (and nothing can read it after a return).
     fn_.acc_val = ir.NO_VAL;
+    fn_.forgetFrame();
     fn_.lwSp(enc.ra, @intCast(fn_.frame - 4));
     fn_.put(enc.addi(enc.sp, enc.sp, @intCast(fn_.frame)));
     fn_.put(enc.ret());
@@ -1003,12 +1072,18 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
             }
         },
         .alloca => {
-            // The address is still materialised once: a variable used as a
-            // plain pointer several times is cheaper to reload than to rebuild
-            // (and `recent` can serve the reload from the register). Accesses
-            // *through* it skip the slot, see .load/.store.
-            fn_.addSp(ACC, @intCast(fn_.mem_off + 8 * @as(u32, @intCast(ins.imm))));
-            fn_.store(ins.dst, ACC);
+            // The address is `sp + off`, which every consumer can fold into an
+            // `off(sp)` operand, so nothing is emitted until a reader asks for
+            // the register itself. Far offsets would cost `li`+`add` on every
+            // rebuild, so they keep the old behaviour (one materialisation, one
+            // slot).
+            const off: i32 = @intCast(fn_.mem_off + 8 * @as(u32, @intCast(ins.imm)));
+            if (fitsDisp(off)) {
+                fn_.setFrame(ins.dst, off);
+            } else {
+                fn_.addSp(ACC, off);
+                fn_.store(ins.dst, ACC);
+            }
         },
         .gaddr => {
             const loc = b.locate(@intCast(ins.imm)) orelse return b.fail("global address outside the blob", .{});
@@ -1043,8 +1118,7 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
                 if (constOf(fn_, ins.b)) |c| {
                     const total = @as(i64, base) + @as(i64, c) * @as(i64, @truncate(ins.imm));
                     if (total >= -2048 and total <= 2047) {
-                        fn_.put(enc.addi(ACC, enc.sp, @intCast(total)));
-                        fn_.store(ins.dst, ACC);
+                        fn_.setFrame(ins.dst, @intCast(total));
                         return;
                     }
                 }
