@@ -33,6 +33,8 @@ const fmtfold = @import("ir/pass/fmtfold.zig");
 const inl = @import("ir/pass/inl.zig");
 const asmz = @import("backend/x86/asm.zig");
 const backend = @import("backend/mod.zig");
+const rv32_codegen = @import("backend/rv32/codegen.zig");
+const rv32_regalloc = @import("backend/rv32/regalloc.zig");
 const driver = @import("driver.zig");
 const opt = @import("opt.zig");
 const coff = @import("obj/coff.zig");
@@ -242,6 +244,11 @@ pub fn main(init: std.process.Init) !void {
             thread.disabled = true;
         } else if (std.mem.eql(u8, a, "--no-cse")) {
             cse.disabled = true;
+        } else if (std.mem.eql(u8, a, "--regalloc-trace")) {
+            rv32_regalloc.verbose = true;
+        } else if (std.mem.eql(u8, a, "--no-regalloc")) {
+            rv32_codegen.regalloc_on = false;
+            std.debug.print("zsc: rv32 register allocation off\n", .{});
         } else if (std.mem.eql(u8, a, "--no-cse-loads")) {
             cse.no_loads = true;
         } else if (std.mem.eql(u8, a, "--dbg-bhome")) {
@@ -587,3 +594,4 @@ fn legacy(io: Io, arena: std.mem.Allocator, args: []const []const u8) !void {
     std.process.exit(2);
 }
 // dbg
+

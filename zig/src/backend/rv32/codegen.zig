@@ -10,9 +10,15 @@
 //!
 //! Frame layout (offsets from sp):
 //!   [0, out_max)                 outgoing stack args of the widest call
-//!   [vals_off, +4*nvals)         one slot per IR value
+//!   out_max                      saved ra
+//!   out_max+4 ..                 callee-saved registers the allocator used
+//!   [vals_off, +4*nslots)        value slots (only values that reach memory)
 //!   [mem_off, +8*nmem)           `.alloca` storage
-//!   frame-4                      saved ra
+//!
+//! `ra` and the callee-saved registers sit at the *bottom* of the frame for a
+//! reason: those offsets stay under 252, so each save/restore is a 2-byte
+//! `c.swsp`/`c.lwsp` no matter how big the rest of the frame is (rvm's `main`
+//! needs 130 KiB, where every larger offset costs a `lui`+`addi`+`add`).
 //!
 //! Local branches and jumps are always 4-byte B/JAL forms, so the layout is
 //! final as soon as an instruction is emitted; fixups are patched at the end of
@@ -23,6 +29,7 @@ const std = @import("std");
 const ir = @import("../../ir/ir.zig");
 const enc = @import("enc.zig");
 const slots = @import("slots.zig");
+const regalloc = @import("regalloc.zig");
 const elf32 = @import("../../obj/elf32.zig");
 
 const Inst = enc.Inst;
@@ -109,6 +116,8 @@ const Fn = struct {
     vals_off: u32,
     mem_off: u32,
     frame: u32,
+    /// Offset of the `ra` save slot (callee-saved registers follow it).
+    save_base: u32,
     start: u32,
     /// Block label offsets, `-1` while undefined.
     labels: []i32,
@@ -160,6 +169,11 @@ const Fn = struct {
     /// layout can skip the rest.
     touched: ?[]bool = null,
     count: ?[]u32 = null,
+    /// Home register of each value (`regalloc.NONE` = it lives in a slot).
+    home: []const u8 = &.{},
+    /// Callee-saved registers the allocation handed out; the prologue saves
+    /// them just below `ra` and the epilogue restores them.
+    sused: u16 = 0,
 
     const Fix = struct {
         off: u32,
@@ -267,6 +281,12 @@ const Fn = struct {
         if (v == ir.NO_VAL) return;
         self.acc_val = ir.NO_VAL;
         if (self.count == null and dse and v < self.rem.len and self.rem[v] == 0) return;
+        if (self.homeOf(v)) |h| {
+            // The value lives in a register: this is a move, not a spill, and
+            // the frame never grows a slot for it.
+            self.put(enc.mv(h, ACC));
+            return;
+        }
         self.markTouched(v);
         const off = self.vOff(v);
         self.putRaw(enc.swTo(ACC, enc.sp, off));
@@ -337,6 +357,51 @@ const Fn = struct {
         return @intCast(self.vals_off + 4 * s);
     }
 
+    /// Register holding `v` for its whole live range, if the allocator gave it
+    /// one. `null` means the value lives in a slot (the old model).
+    fn homeOf(self: *const Fn, v: u32) ?Reg {
+        if (v >= self.home.len) return null;
+        const h = self.home[v];
+        if (h == regalloc.NONE) return null;
+        return @intCast(h);
+    }
+
+    /// Register a definition of `v` should be computed into: its home, else ACC.
+    fn defReg(self: *const Fn, v: u32) Reg {
+        return self.homeOf(v) orelse ACC;
+    }
+
+    /// Register that already holds `v` for a *read*, without emitting anything:
+    /// ACC when the value still sits there (the deferred-store path), its home
+    /// otherwise, `null` when the caller has to fetch it with `load`.
+    fn regOf(self: *Fn, v: u32) ?Reg {
+        if (v == self.acc_val) return ACC;
+        return self.homeOf(v);
+    }
+
+    /// Register `v` is readable from, materialising it when necessary. The
+    /// whole point of the allocator is that this usually emits nothing: the
+    /// consumer takes the home register as its `rs1`/`rs2` directly.
+    fn readReg(self: *Fn, v: u32, prefer: Reg) Reg {
+        if (v == self.acc_val) {
+            // Counted exactly like `load` counts the same read: the deferred
+            // store is only dropped when *every* read was served here.
+            if (self.count) |u| {
+                if (v < u.len) u[v] += 1;
+            }
+            if (self.count == null and v < self.rem.len and self.rem[v] > 0) self.rem[v] -= 1;
+            return ACC;
+        }
+        if (self.homeOf(v)) |h| {
+            if (self.count) |u| {
+                if (v < u.len) u[v] += 1;
+            }
+            return h;
+        }
+        self.load(prefer, v);
+        return prefer;
+    }
+
     /// Load value `v` into `r`.
     ///
     /// Constants are never given a slot: a literal can be rebuilt wherever it
@@ -397,6 +462,13 @@ const Fn = struct {
             if (e.reg != r) self.put(enc.mv(r, e.reg));
             return;
         }
+        // A value with a home never reached a slot in the first place: its
+        // register is the only copy, so hand out a move (or nothing at all when
+        // the consumer can take the home register itself).
+        if (self.homeOf(v)) |h| {
+            if (r != h) self.put(enc.mv(r, h));
+            return;
+        }
         self.markTouched(v);
         self.put(enc.lwTo(r, enc.sp, off));
     }
@@ -410,6 +482,17 @@ const Fn = struct {
     }
 
     fn store(self: *Fn, v: u32, r: Reg) void {
+        if (self.homeOf(v)) |h| {
+            if (r == ACC) {
+                // Same deferral as the slot path: ACC serves the next reader for
+                // free, and the home is written when ACC is reused.
+                self.flushAcc();
+                self.acc_val = v;
+                return;
+            }
+            if (r != h) self.put(enc.mv(h, r));
+            return;
+        }
         if (r == ACC) {
             // Keep it in ACC; the slot write happens only if ACC is reused
             // while the value is still live (`flushAcc`).
@@ -737,10 +820,14 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
         const touched = alloc.alloc(bool, nv) catch return error.OutOfMemory;
         const grow = alloc.alloc(bool, nv) catch return error.OutOfMemory;
         const slot = alloc.alloc(u32, nv) catch return error.OutOfMemory;
+        // Which values live in a register for their whole range. Computed once
+        // per function, before any emission: the counting passes and the final
+        // pass must agree on it, or the branch-form memoisation drifts.
+        const ra_plan = if (regalloc_on) regalloc.build(alloc, f) catch return error.OutOfMemory else regalloc.Plan{ .home = &.{} };
         // First pass: an identity layout, only to learn which values reach
         // memory at all. The rest never occupy a slot.
         @memset(touched, false);
-        try countPass(&b, f, start, counts, &.{}, 0, touched);
+        try countPass(&b, f, start, counts, &.{}, 0, touched, ra_plan.home, ra_plan.sused);
         // Colour the touched values into as few slots as possible, then verify
         // the layout: a value may only start reaching memory because of the new
         // offsets, and it needs a real slot of its own. The set only grows, so
@@ -752,7 +839,7 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
         while (pass < 3) : (pass += 1) {
             @memset(counts, 0);
             @memset(grow, false);
-            try countPass(&b, f, start, counts, slot, nslot, grow);
+            try countPass(&b, f, start, counts, slot, nslot, grow, ra_plan.home, ra_plan.sused);
             var grew = false;
             for (grow, 0..) |g, i| {
                 if (g and !touched[i]) {
@@ -797,7 +884,7 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
         while (true) {
             @memcpy(rem, counts);
             b.code.shrinkRetainingCapacity(start);
-            const changed = try emitFunc(&b, f, modes, rem, false, slot, nslot, null);
+            const changed = try emitFunc(&b, f, modes, rem, false, slot, nslot, null, ra_plan.home, ra_plan.sused);
             round += 1;
             if (!changed or round >= 8) break;
         }
@@ -810,11 +897,11 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
 /// One measuring pass: emit into a throwaway buffer, keep only the read counts
 /// (and, when `touched` is given, which values reached memory). The code buffer
 /// and the relocation list are rolled back to `start`.
-fn countPass(b: *Builder, f: *const ir.Function, start: u32, counts: []u32, slot: []const u32, nslot: u32, touched: []bool) BuildError!void {
+fn countPass(b: *Builder, f: *const ir.Function, start: u32, counts: []u32, slot: []const u32, nslot: u32, touched: []bool, home: []const u8, sused: u16) BuildError!void {
     const scratch = b.alloc.alloc(u8, f.ninst + 8) catch return error.OutOfMemory;
     @memset(scratch, 0);
     const relocs = b.relocs.items.len;
-    _ = try emitFunc(b, f, scratch, counts, true, slot, nslot, touched);
+    _ = try emitFunc(b, f, scratch, counts, true, slot, nslot, touched, home, sused);
     b.code.shrinkRetainingCapacity(start);
     b.relocs.shrinkRetainingCapacity(relocs);
 }
@@ -828,7 +915,7 @@ fn applyPlan(slot: []u32, plan: slots.Plan) void {
     }
 }
 
-fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8, rem: []u32, counting: bool, slot: []const u32, nslot: u32, touched: ?[]bool) BuildError!bool {
+fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8, rem: []u32, counting: bool, slot: []const u32, nslot: u32, touched: ?[]bool, home: []const u8, sused: u16) BuildError!bool {
     var nvals = f.nvals;
     if (nvals == 0) nvals = 1;
 
@@ -842,10 +929,17 @@ fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8, rem: []u32, countin
         if (nargs > 8) max_stack = @max(max_stack, 4 * (nargs - 8));
     }
     const out_max: u32 = (max_stack + 15) / 16 * 16;
-    const vals_off: u32 = out_max;
+    // `ra` and the callee-saved registers live directly above the outgoing
+    // argument area, not below `ra` at the top of the frame: those offsets stay
+    // inside 0..252, so each save/restore is a 2-byte `c.swsp`/`c.lwsp` even
+    // when the function's own slots need 130 KiB of frame (rvm's `main`).
+    const nsaved: u32 = @popCount(sused);
+    const save_base: u32 = out_max;
+    const save_bytes: u32 = 4 + 4 * nsaved;
+    const vals_off: u32 = save_base + save_bytes;
     const nslots: u32 = if (nslot != 0) nslot else nvals;
     const mem_off: u32 = (vals_off + 4 * nslots + 7) / 8 * 8;
-    const frame: u32 = (mem_off + 8 * f.nmem + 4 + 15) / 16 * 16;
+    const frame: u32 = (mem_off + 8 * f.nmem + 15) / 16 * 16;
 
     const labels = b.alloc.alloc(i32, f.nblocks) catch return error.OutOfMemory;
     @memset(labels, NO_LABEL);
@@ -855,7 +949,7 @@ fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8, rem: []u32, countin
         if (ins.dst != ir.NO_VAL and ins.dst < nvals) vdef[ins.dst] = @intCast(ii);
     }
 
-    var fn_ = Fn{ .b = b, .f = f, .nvals = nvals, .vals_off = vals_off, .mem_off = mem_off, .frame = frame, .start = @intCast(b.code.items.len), .labels = labels, .vdef = vdef, .modes = modes, .rem = rem, .slot = slot, .nslot = nslots, .touched = touched, .count = if (counting) rem else null };
+    var fn_ = Fn{ .b = b, .f = f, .nvals = nvals, .vals_off = vals_off, .mem_off = mem_off, .frame = frame, .save_base = save_base, .start = @intCast(b.code.items.len), .labels = labels, .vdef = vdef, .modes = modes, .rem = rem, .slot = slot, .nslot = nslots, .touched = touched, .count = if (counting) rem else null, .home = home, .sused = sused };
     defer fn_.fixes.deinit(b.alloc);
 
     // prologue
@@ -865,7 +959,16 @@ fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8, rem: []u32, countin
     } else {
         fn_.put(enc.addi(enc.sp, enc.sp, -@as(i32, @intCast(frame))));
     }
-    fn_.swSp(enc.ra, @intCast(frame - 4));
+    fn_.swSp(enc.ra, @intCast(save_base));
+    {
+        var j: u32 = 0;
+        var i: u4 = 0;
+        while (i < regalloc.saved_pool.len) : (i += 1) {
+            if (sused & (@as(u16, 1) << i) == 0) continue;
+            fn_.swSp(@intCast(regalloc.saved_pool[i]), @intCast(save_base + 4 + 4 * j));
+            j += 1;
+        }
+    }
 
     // Body: blocks in index order.  Lowering creates them in source order, so
     // this matches the x86 backend's layout.
@@ -902,7 +1005,23 @@ fn epilogue(fn_: *Fn) void {
     // slot left to be written to (and nothing can read it after a return).
     fn_.acc_val = ir.NO_VAL;
     fn_.forgetFrame();
-    fn_.lwSp(enc.ra, @intCast(fn_.frame - 4));
+    // Restore the callee-saved registers the allocator used, last first, then
+    // `ra` (still at `frame-4`).
+    {
+        const nsaved: u32 = @popCount(fn_.sused);
+        var j: u32 = nsaved;
+        // Reverse of the prologue's assignment: the last `s` register saved
+        // sits at the lowest offset, so walk the pool downwards and let `j`
+        // step down with it.
+        var i: u4 = regalloc.saved_pool.len;
+        while (i > 0) {
+            i -= 1;
+            if (fn_.sused & (@as(u16, 1) << i) == 0) continue;
+            j -= 1;
+            fn_.lwSp(@intCast(regalloc.saved_pool[i]), @intCast(fn_.save_base + 4 + 4 * j));
+        }
+    }
+    fn_.lwSp(enc.ra, @intCast(fn_.save_base));
     fn_.put(enc.addi(enc.sp, enc.sp, @intCast(fn_.frame)));
     fn_.put(enc.ret());
 }
@@ -910,6 +1029,10 @@ fn epilogue(fn_: *Fn) void {
 /// Drop a deferred store when nothing reads the value afterwards. Set false to
 /// keep every store (useful when bisecting a miscompile here).
 var dse: bool = true;
+
+/// Global register allocation (`regalloc.zig`). `--no-regalloc` turns it off to
+/// A/B a layout against the slot-only model.
+pub var regalloc_on: bool = true;
 
 /// Does a compressed (2-byte) instruction write register `r`?
 fn cWrites(i: Inst, r: Reg) bool {
@@ -1155,17 +1278,17 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
                 .i32, .ptr => .lw,
                 else => return b.fail("load of type {s} is not supported yet", .{@tagName(mem_ty)}),
             };
+            const rd = fn_.defReg(ins.dst);
             if (frameOff(fn_, ins.a)) |off| {
                 if (fitsDisp(off)) {
-                    fn_.put(ldTo(ACC, enc.sp, off, kind));
-                    fn_.store(ins.dst, ACC);
+                    fn_.put(ldTo(rd, enc.sp, off, kind));
+                    fn_.store(ins.dst, rd);
                     return;
                 }
             }
-            const base = fn_.held(R0, ins.a);
-            fn_.load(base, ins.a);
-            fn_.put(ldTo(ACC, base, 0, kind));
-            fn_.store(ins.dst, ACC);
+            const base = fn_.readReg(ins.a, R0);
+            fn_.put(ldTo(rd, base, 0, kind));
+            fn_.store(ins.dst, rd);
         },
         .store => {
             const w = widthOf(ins.ty);
@@ -1179,15 +1302,13 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
                         fn_.li(TMP, c);
                         fn_.put(stTo(TMP, enc.sp, off, swKind(w)));
                     } else {
-                        const val = fn_.held(R1, ins.b);
-                        fn_.load(val, ins.b);
+                        const val = fn_.readReg(ins.b, R1);
                         fn_.put(stTo(val, enc.sp, off, swKind(w)));
                     }
                     return;
                 }
             }
-            const base = fn_.held(R0, ins.a);
-            fn_.load(base, ins.a);
+            const base = fn_.readReg(ins.a, R0);
             if (constOf(fn_, ins.b)) |c| {
                 if (w == 4 and c == 0) {
                     fn_.put(enc.swTo(enc.zero, base, 0));
@@ -1196,8 +1317,7 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
                 fn_.li(TMP, c);
                 fn_.put(stTo(TMP, base, 0, swKind(w)));
             } else {
-                const val = fn_.held(R1, ins.b);
-                fn_.load(val, ins.b);
+                const val = fn_.readReg(ins.b, R1);
                 fn_.put(stTo(val, base, 0, swKind(w)));
             }
         },
@@ -1222,149 +1342,152 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
         },
 
         .add, .sub, .mul, .b_and, .b_or, .b_xor, .shl, .ashr, .lshr, .sdiv, .srem, .udiv, .urem => {
+            // Destination and operands come from the allocator: `rd` is the
+            // value's home (or ACC), and a read usually needs no code at all
+            // because the consumer takes the home register as `rs1`/`rs2`.
+            const rd = fn_.defReg(ins.dst);
             const l = constOf(fn_, ins.a);
             const rv = constOf(fn_, ins.b);
             // Immediate forms: addi / andi / ori / xori / slli / srli / srai.
             if (rv) |r| {
             if (r >= -2048 and r <= 2047) switch (ins.op) {
                 .add => {
-                    fn_.load(ACC, ins.a);
-                    fn_.put(enc.addi(ACC, ACC, r));
-                    fn_.store(ins.dst, ACC);
+                    const ra = fn_.readReg(ins.a, ACC);
+                    fn_.put(enc.addi(rd, ra, r));
+                    fn_.store(ins.dst, rd);
                     return;
                 },
                 .b_and => {
-                    fn_.load(ACC, ins.a);
-                    fn_.put(enc.andi(ACC, ACC, r));
-                    fn_.store(ins.dst, ACC);
+                    const ra = fn_.readReg(ins.a, ACC);
+                    fn_.put(enc.andi(rd, ra, r));
+                    fn_.store(ins.dst, rd);
                     return;
                 },
                 .b_or => {
-                    fn_.load(ACC, ins.a);
-                    fn_.put(enc.ori(ACC, ACC, r));
-                    fn_.store(ins.dst, ACC);
+                    const ra = fn_.readReg(ins.a, ACC);
+                    fn_.put(enc.ori(rd, ra, r));
+                    fn_.store(ins.dst, rd);
                     return;
                 },
                 .b_xor => {
-                    fn_.load(ACC, ins.a);
-                    fn_.put(enc.xori(ACC, ACC, r));
-                    fn_.store(ins.dst, ACC);
+                    const ra = fn_.readReg(ins.a, ACC);
+                    fn_.put(enc.xori(rd, ra, r));
+                    fn_.store(ins.dst, rd);
                     return;
                 },
                 else => {},
             };
             if (r >= 0 and r < 32) switch (ins.op) {
                 .shl => {
-                    fn_.load(ACC, ins.a);
-                    fn_.put(enc.slli(ACC, ACC, @intCast(r)));
-                    fn_.store(ins.dst, ACC);
+                    const ra = fn_.readReg(ins.a, ACC);
+                    fn_.put(enc.slli(rd, ra, @intCast(r)));
+                    fn_.store(ins.dst, rd);
                     return;
                 },
                 .lshr => {
-                    fn_.load(ACC, ins.a);
-                    fn_.put(enc.srli(ACC, ACC, @intCast(r)));
-                    fn_.store(ins.dst, ACC);
+                    const ra = fn_.readReg(ins.a, ACC);
+                    fn_.put(enc.srli(rd, ra, @intCast(r)));
+                    fn_.store(ins.dst, rd);
                     return;
                 },
                 .ashr => {
-                    fn_.load(ACC, ins.a);
-                    fn_.put(enc.srai(ACC, ACC, @intCast(r)));
-                    fn_.store(ins.dst, ACC);
+                    const ra = fn_.readReg(ins.a, ACC);
+                    fn_.put(enc.srai(rd, ra, @intCast(r)));
+                    fn_.store(ins.dst, rd);
                     return;
                 },
                 else => {},
             };
             }
-            if (ins.b == fn_.acc_val and ins.a != fn_.acc_val) {
-                // The right operand is already in ACC: keep it there and fetch
-                // the left one into a temp instead, so the store that `a` would
-                // force never happens.
-                fn_.load(ACC, ins.b); // no-op, but it counts this read
-                fn_.load(R1, ins.a);
-                fn_.put(binopEnc(ins.op, ACC, R1, ACC));
-                fn_.store(ins.dst, ACC);
-                return;
-            }
-            fn_.load(ACC, ins.a);
             if (l) |lv| {
             if (lv == 0 and (ins.op == .add or ins.op == .b_or or ins.op == .b_xor)) {
-                fn_.load(ACC, ins.b);
-                fn_.store(ins.dst, ACC);
+                // x + 0 / x | 0 / x ^ 0.
+                const rb = fn_.readReg(ins.b, rd);
+                if (rb != rd) fn_.put(enc.mv(rd, rb));
+                fn_.store(ins.dst, rd);
                 return;
             }
             }
-            fn_.load(R1, ins.b);
-            fn_.put(binopEnc(ins.op, ACC, ACC, R1));
-            fn_.store(ins.dst, ACC);
+            const b_reg = fn_.regOf(ins.b);
+            // Never fetch into ACC while it still holds the other operand.
+            const ra = fn_.readReg(ins.a, if (b_reg != null and b_reg.? == ACC) R1 else ACC);
+            const rb = fn_.readReg(ins.b, if (ra == ACC) R1 else ACC);
+            fn_.put(binopEnc(ins.op, rd, ra, rb));
+            fn_.store(ins.dst, rd);
         },
         .neg => {
-            fn_.load(ACC, ins.a);
-            fn_.put(enc.sub(ACC, enc.zero, ACC));
-            fn_.store(ins.dst, ACC);
+            const rd = fn_.defReg(ins.dst);
+            const ra = fn_.readReg(ins.a, ACC);
+            fn_.put(enc.sub(rd, enc.zero, ra));
+            fn_.store(ins.dst, rd);
         },
         .bnot => {
-            fn_.load(ACC, ins.a);
-            fn_.put(enc.xori(ACC, ACC, -1));
-            fn_.store(ins.dst, ACC);
+            const rd = fn_.defReg(ins.dst);
+            const ra = fn_.readReg(ins.a, ACC);
+            fn_.put(enc.xori(rd, ra, -1));
+            fn_.store(ins.dst, rd);
         },
         .not => {
-            fn_.load(ACC, ins.a);
-            fn_.put(enc.xori(ACC, ACC, 1));
-            fn_.store(ins.dst, ACC);
+            const rd = fn_.defReg(ins.dst);
+            const ra = fn_.readReg(ins.a, ACC);
+            fn_.put(enc.xori(rd, ra, 1));
+            fn_.store(ins.dst, rd);
         },
         .zext => {
-            fn_.load(ACC, ins.a);
-            fn_.put(enc.andi(ACC, ACC, 1));
-            fn_.store(ins.dst, ACC);
+            const rd = fn_.defReg(ins.dst);
+            const ra = fn_.readReg(ins.a, ACC);
+            fn_.put(enc.andi(rd, ra, 1));
+            fn_.store(ins.dst, rd);
         },
         .ext => {
             const bits: u32 = @intCast(ins.imm);
             const uns = (ins.flags & 1) != 0;
-            fn_.load(ACC, ins.a);
+            const rd = fn_.defReg(ins.dst);
+            const ra = fn_.readReg(ins.a, rd);
             switch (bits) {
-                1 => fn_.put(enc.andi(ACC, ACC, 1)),
+                1 => fn_.put(enc.andi(rd, ra, 1)),
                 8, 16 => {
                     const sh: u5 = @intCast(32 - bits);
                     if (uns) {
-                        fn_.put(enc.slli(ACC, ACC, sh));
-                        fn_.put(enc.srli(ACC, ACC, sh));
+                        fn_.put(enc.slli(rd, ra, sh));
+                        fn_.put(enc.srli(rd, rd, sh));
                     } else {
-                        fn_.put(enc.slli(ACC, ACC, sh));
-                        fn_.put(enc.srai(ACC, ACC, sh));
+                        fn_.put(enc.slli(rd, ra, sh));
+                        fn_.put(enc.srai(rd, rd, sh));
                     }
                 },
                 32, 64 => {},
                 else => return b.fail("ext to {d} bits is not supported", .{bits}),
             }
-            fn_.store(ins.dst, ACC);
+            fn_.store(ins.dst, rd);
         },
         .eq, .ne, .slt, .sle, .sgt, .sge, .ult, .ule, .ugt, .uge,
         .peq, .pne, .plt, .ple, .pgt, .pge => {
-            const ra = fn_.held(R0, ins.a);
-            fn_.load(ra, ins.a);
-            const rb = fn_.held(R1, ins.b);
-            fn_.load(rb, ins.b);
+            const rd = fn_.defReg(ins.dst);
+            const b_reg = fn_.regOf(ins.b);
+            const ra = fn_.readReg(ins.a, if (b_reg != null and b_reg.? == ACC) R1 else ACC);
+            const rb = fn_.readReg(ins.b, if (ra == ACC) R1 else ACC);
             const op = ins.op;
             const signed = signedCmp(op);
             if (op == .eq or op == .ne or op == .peq or op == .pne) {
-                fn_.put(enc.xor(ACC, ra, rb));
+                fn_.put(enc.xor(rd, ra, rb));
                 if (op == .eq or op == .peq) {
-                    fn_.put(enc.sltiu(ACC, ACC, 1));
+                    fn_.put(enc.sltiu(rd, rd, 1));
                 } else {
-                    fn_.put(enc.sltu(ACC, enc.zero, ACC));
+                    fn_.put(enc.sltu(rd, enc.zero, rd));
                 }
             } else {
                 // a < b -> slt(a,b); a > b -> slt(b,a); a <= b -> !slt(b,a);
                 // a >= b -> !slt(a,b).
                 const shape = cmpShape(op);
                 if (shape.swap) {
-                    if (signed) fn_.put(enc.slt(ACC, rb, ra)) else fn_.put(enc.sltu(ACC, rb, ra));
+                    if (signed) fn_.put(enc.slt(rd, rb, ra)) else fn_.put(enc.sltu(rd, rb, ra));
                 } else {
-                    if (signed) fn_.put(enc.slt(ACC, ra, rb)) else fn_.put(enc.sltu(ACC, ra, rb));
+                    if (signed) fn_.put(enc.slt(rd, ra, rb)) else fn_.put(enc.sltu(rd, ra, rb));
                 }
-                if (shape.invert) fn_.put(enc.xori(ACC, ACC, 1));
+                if (shape.invert) fn_.put(enc.xori(rd, rd, 1));
             }
-            fn_.store(ins.dst, ACC);
+            fn_.store(ins.dst, rd);
         },
         .br => {
             // Falling into the next block costs nothing: do not emit the jump.
@@ -1382,7 +1505,9 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
             }
         },
         .brcond => {
-            fn_.load(ACC, ins.a);
+            // Branch straight off the value's home register when it has one:
+            // no `lw`/`mv` and no ACC copy at all (`bnez s2, ...`).
+            const rc = fn_.readReg(ins.a, ACC);
             // Blocks are emitted in index order, so the fall-through block is
             // `cur_blk + 1`: branch on whichever target is not that one.
             const next_blk = fn_.cur_blk + 1;
@@ -1395,8 +1520,8 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
             if (fn_.nextMode() == 0) {
                 fn_.flushAcc();
                 const off: u32 = fn_.pos();
-                fn_.put(enc.branch(cond, ACC, enc.zero, 0));
-                fn_.fixup(off, jump_blk, .zero_test, cond, ACC, 0, s);
+                fn_.put(enc.branch(cond, rc, enc.zero, 0));
+                fn_.fixup(off, jump_blk, .zero_test, cond, rc, 0, s);
             } else {
                 // `b<inverted> .+8` then `jal x0, target`: the conditional part
                 // is fully resolved here, only the jal needs patching.
@@ -1405,7 +1530,7 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
                     .bne => .beq,
                     else => unreachable,
                 };
-                fn_.put(enc.branch(inv, ACC, enc.zero, 8));
+                fn_.put(enc.branch(inv, rc, enc.zero, 8));
                 const o2: u32 = fn_.pos();
                 fn_.put(enc.jal(enc.zero, 0));
                 fn_.fixup(o2, jump_blk, .two_reg, .beq, 0, 0, s);
@@ -1665,3 +1790,6 @@ fn writeElf(alloc: std.mem.Allocator, name: []const u8, b: *Builder) BuildError!
 pub fn errText(b: *const Builder) []const u8 {
     return b.err orelse "";
 }
+
+
+

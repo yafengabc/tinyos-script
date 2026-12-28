@@ -179,7 +179,10 @@ pub fn ori(rd: Reg, rs1: Reg, imm: i32) Inst {
     return w(itype(imm, rs1, 0x6, rd, 0x13));
 }
 pub fn andi(rd: Reg, rs1: Reg, imm: i32) Inst {
-    if (rvc and compressibleReg(rd) and imm >= -32 and imm <= 31)
+    // `c.andi` only encodes one register: it is `andi rd, rd, imm`. Requiring
+    // rd == rs1 keeps the compressed form honest now that the emitter can pick
+    // a destination that differs from its source (register allocation).
+    if (rvc and rd == rs1 and compressibleReg(rd) and imm >= -32 and imm <= 31)
         return h(0x8001 | (0b10 << 10) | (@as(u32, rd - 8) << 7) |
             (@as(u32, @bitCast(imm & 0x1F)) << 2) | (@as(u32, @bitCast((imm >> 5) & 1)) << 12));
     return w(itype(imm, rs1, 0x7, rd, 0x13));
