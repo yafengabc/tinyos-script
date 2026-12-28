@@ -16,6 +16,7 @@ const ir = @import("ir/ir.zig");
 const lower_mod = @import("ir/lower.zig");
 const inl = @import("ir/pass/inl.zig");
 const fwd = @import("ir/pass/fwd.zig");
+const cse = @import("ir/pass/cse.zig");
 const reassoc = @import("ir/pass/reassoc.zig");
 const licm = @import("ir/pass/licm.zig");
 const fmtfold = @import("ir/pass/fmtfold.zig");
@@ -231,8 +232,12 @@ pub fn compileText(
 /// IR-level optimization passes, in the one order that is known to be correct
 /// (inlining first: it clones bodies that the later passes then see).
 fn runPasses(prog: *ir.Program) void {
+    // rv32 materialises a constant at each use, so CSE may merge equal ones;
+    // the x86 backend folds a constant into its single consumer and cannot.
+    cse.merge_consts = target_mod.ptr_bits == 32;
     inl.run(prog); // self-guarded; also prunes when inlining is off
     if (!fwd.disabled) for (prog.funcs[0..prog.nfuncs]) |*f| fwd.run(f);
+    if (!cse.disabled) for (prog.funcs[0..prog.nfuncs]) |*f| cse.run(f);
     if (!reassoc.disabled) {
         for (prog.funcs[0..prog.nfuncs]) |*f| {
             _ = reassoc.run(f);

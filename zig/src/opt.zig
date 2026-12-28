@@ -17,6 +17,7 @@ const codegen = @import("backend/x86/codegen.zig");
 const peep = @import("backend/x86/peep.zig");
 const inl = @import("ir/pass/inl.zig");
 const fwd = @import("ir/pass/fwd.zig");
+const cse = @import("ir/pass/cse.zig");
 const reassoc = @import("ir/pass/reassoc.zig");
 const fmtfold = @import("ir/pass/fmtfold.zig");
 const licm = @import("ir/pass/licm.zig");
@@ -75,6 +76,8 @@ pub fn apply(l: Level) void {
     inl.prune_disabled = false;
     fwd.disabled = false;
     fwd.noop_conv = true;
+    cse.disabled = false;
+    cse.no_loads = false;
     reassoc.disabled = false;
     fmtfold.disabled = false;
     fmtfold.simple_disabled = false;
@@ -108,6 +111,7 @@ pub fn apply(l: Level) void {
         // bigger) but must still pass the whole e2e suite.
         .O0 => {
             fwd.disabled = true;
+            cse.disabled = true;
             reassoc.disabled = true;
             fmtfold.disabled = true;
             peep.disabled = true;

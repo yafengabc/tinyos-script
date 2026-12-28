@@ -26,6 +26,7 @@ const peep = @import("backend/x86/peep.zig");
 const licm = @import("ir/pass/licm.zig");
 const reassoc = @import("ir/pass/reassoc.zig");
 const fwd = @import("ir/pass/fwd.zig");
+const cse = @import("ir/pass/cse.zig");
 const fmtfold = @import("ir/pass/fmtfold.zig");
 const inl = @import("ir/pass/inl.zig");
 const asmz = @import("backend/x86/asm.zig");
@@ -233,6 +234,10 @@ pub fn main(init: std.process.Init) !void {
             licm.trace = true;
         } else if (std.mem.eql(u8, a, "--no-fwd")) {
             fwd.disabled = true;
+        } else if (std.mem.eql(u8, a, "--no-cse")) {
+            cse.disabled = true;
+        } else if (std.mem.eql(u8, a, "--no-cse-loads")) {
+            cse.no_loads = true;
         } else if (std.mem.eql(u8, a, "--dbg-bhome")) {
             x64.dbg_bhome = true;
         } else if (std.mem.startsWith(u8, a, "--dump-asm=")) {

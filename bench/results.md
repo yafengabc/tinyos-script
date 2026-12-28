@@ -4423,3 +4423,49 @@ alloca 单位是 **8 字节**（`lower.allocVar()` = `allocMem(8)`，不管这�
 剩下的 4.6 倍条数只能靠**生成更少的指令**——要么做跨块的寄存器驻留（把值留在
 寄存器里，只在 CFG 汇合处溢出），要么做中端优化（CSE、冗余载入消除、强度削减）。
 两条都是"改模型"，不是"加一条 peephole"。
+
+### 8.51.20 块内 CSE（+ 冗余载入消除）：rvm −3.1%，两个 bug 都值得记
+
+新增 `zig/src/ir/pass/cse.zig`，`-O` 档位表里挂 `cse`（`--no-cse`、`--no-cse-loads`
+两个开关留作 A/B）。做法是**只看一个块、向前扫一遍**：纯运算（算术/比较/位/类型
+转换/`gep`/`pzero`…）用 (op, ty, src_ty, a, b, imm) 做键，命中就把结果值别名到
+先算过的那个；`store`/`call`/`call_ind`/`memcpy`/`printf`/`sprintf`/`libcall`/
+`puts`/`putchar`/`va_*` 一律清空 load 表，所以 load 只在"中间没可能写内存"时复用。
+别名是全局改写操作数 + 按 `uses==0` 摘链，套路沿用 `fwd.zig`。
+
+体积（rv32，裸 ELF `.text`）：
+
+| 程序 | 改动前 | CSE 后 | 变化 |
+|---|---|---|---|
+| rvm | 37,298 | **36,142** | −1,156（−3.1%） |
+| rcc | 91,278 | **90,738** | −540（−0.6%） |
+| csc | 127,658 | **126,334** | −1,324（−1.0%） |
+
+闸门：e2e 92 passed / 0 failed、rv32test 53 passed / 0 failed / 39 skipped、
+cmp_flow ALL MATCH（0 skipped）。编译开销测不出来（csc 全管线 337 ms，把其它
+pass 全关 265 ms，开不开 CSE 都在噪声里）。
+
+**bug 1（语义）：barrier 判断被 `dst == NO_VAL` 提前跳过。** 第一版把清空 load 表
+的检查写在 `if (ins.dst == NO_VAL) continue;` 之后，而 `store` 没有结果值，于是
+一次 `store` 之后仍然复用 store 之前的 load。4 个 e2e 用例（bitfield1/globaltypes/
+switch/types1）立刻挂掉。检查必须排在任何 `dst` 判断之前——这一条现在写进了文件头。
+
+**bug 2（后端，不是 pass）：`iconst` 合并把 x86 后端打歪了。** 修掉 bug 1 后剩
+`switch` 一个（exit 92 vs 88），关掉 load CSE 仍然挂 → 二分到纯 CSE。逐 case 对比
+发现每个 `classify(x)` 单独编都对，只有放进循环里 `classify(4)` 返回 9 而不是 5
+（差的那 4 正好是循环变量）。IR 文本 A/B 后唯一的差别是 `main` 里两个 `iconst 0`
+合并成一个、`classify` 里两个 `iconst 0` 合并成一个并多出一个读者。
+
+根因在 x86 后端：`peep` 把 `%c = iconst` 折进**唯一**的那个消费者，这个值的槽从
+来不写；寄存器分析里也明写 `.iconst => return null // peep folds constants into
+the op itself`。于是常量一旦有两个读者，第二个读者读到的是那个槽被别的值复用后
+的残留（这里正好是 `%13 iconst 4`）。**rv32 后端在每次使用处重新 `li`，没有这个
+假设**。
+
+处理：`iconst` 默认不进纯表，`cse.merge_consts` 由 driver 按 `ptr_bits == 32`
+打开——rv32 允许合并常量，x86 不允许。代价只有 rv32 上 100 / 164 / 392 字节
+（关掉是 36,242 / 90,902 / 126,726）。x86 那侧的假设没去动，因为 x64 只是测试台，
+而真正该修的是"常量有两个读者"这件事本身——留作后续。
+
+剩下的量：CSE 只能吃掉**块内**重复，而 `main` 的槽位往返（7,800 字节）大多跨块，
+所以下一刀还得落在"把值留在寄存器里"或者"减少进入槽的值的数量"上。
