@@ -2143,7 +2143,7 @@ pub const Lower = struct {
         while (i < bytes.len) : (i += 1) self.prog.global_bytes[goff + i] = bytes[i];
         self.prog.global_bytes[goff + bytes.len] = 0;
         self.prog.global_size = goff + @as(u32, @intCast(bytes.len)) + 1;
-        if (!self.prog.addGObj(goff, @as(u32, @intCast(bytes.len)) + 1)) {
+        if (!self.prog.addGObjRO(goff, @as(u32, @intCast(bytes.len)) + 1, 1)) {
             self.fail(0, "out of memory for global extents", .{});
             return null;
         }

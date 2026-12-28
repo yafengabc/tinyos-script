@@ -379,12 +379,25 @@ pub const Program = struct {
     pub const GObj = struct {
         off: u32,
         size: u32,
+        /// Immutable: the bytes may live in `.rodata`, which keeps them out of
+        /// the loaded data image.
+        ro: bool = false,
+        /// Required start alignment inside whatever section holds the bytes.
+        al: u16 = 4,
     };
 
     pub fn addGObj(self: *Program, off: u32, size: u32) bool {
+        return self.addGObjEx(off, size, false, 4);
+    }
+
+    pub fn addGObjRO(self: *Program, off: u32, size: u32, al: u16) bool {
+        return self.addGObjEx(off, size, true, al);
+    }
+
+    fn addGObjEx(self: *Program, off: u32, size: u32, ro: bool, al: u16) bool {
         if (size == 0) return true;
         if (!pool.ensure(GObj, self.alloc, &self.gobjs, self.ngobjs, @as(usize, self.ngobjs) + 1)) return false;
-        self.gobjs[self.ngobjs] = .{ .off = off, .size = size };
+        self.gobjs[self.ngobjs] = .{ .off = off, .size = size, .ro = ro, .al = al };
         self.ngobjs += 1;
         return true;
     }

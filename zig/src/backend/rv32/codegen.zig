@@ -54,6 +54,7 @@ const Builder = struct {
     prog: *const ir.Program,
     code: std.ArrayListUnmanaged(u8) = .empty,
     data: std.ArrayListUnmanaged(u8) = .empty,
+    rodata: std.ArrayListUnmanaged(u8) = .empty,
     relocs: std.ArrayListUnmanaged(Reloc) = .empty,
     /// Text symbols (functions) and their offsets, in definition order.
     funcs: std.ArrayListUnmanaged(SymDef) = .empty,
@@ -77,6 +78,10 @@ const Builder = struct {
         /// Offset of the run inside its own section.
         off: u32,
         bss: bool,
+        /// Whole run is immutable, so it can go to `.rodata` instead of `.data`.
+        ro: bool = false,
+        /// Alignment every object in the run needs; run starts are padded to it.
+        al: u16 = 4,
         name: []const u8,
     };
 
@@ -507,6 +512,7 @@ fn splitGlobals(b: *Builder) BuildError!void {
     }
     var i: u32 = 0;
     var data_off: u32 = 0;
+    var ro_off: u32 = 0;
     var bss_off: u32 = 0;
     while (i < bytes.len) {
         const start = i;
@@ -539,13 +545,60 @@ fn splitGlobals(b: *Builder) BuildError!void {
                 break;
             }
         }
+        // A run is immutable only when every object it overlaps is: the whole
+        // slice is copied verbatim to one section, so one mutable byte forces
+        // it to `.data`.  When the objects disagree, cut the run at the first
+        // object that differs (object boundaries are always safe cut points,
+        // the leftover becomes the next run) instead of dragging both into
+        // `.data`.
+        var ro = false;
+        var any_obj = false;
+        var first_ro = false;
+        var conflict: u32 = 0;
+        var run_align: u16 = 1;
+        for (b.prog.gobjs[0..b.prog.ngobjs]) |o| {
+            if (o.off < j and start < o.off + o.size) {
+                if (!any_obj) {
+                    any_obj = true;
+                    first_ro = o.ro;
+                } else if (o.ro != first_ro and o.off > start and o.off < j) {
+                    if (conflict == 0 or o.off < conflict) conflict = o.off;
+                }
+                if (o.al > run_align) run_align = o.al;
+            }
+        }
+        if (conflict != 0) {
+            j = conflict;
+            all_zero = true;
+            run_align = 1;
+            for (b.prog.gobjs[0..b.prog.ngobjs]) |o| {
+                if (o.off < j and start < o.off + o.size and o.al > run_align) run_align = o.al;
+            }
+            for (bytes[start..j], start..) |ch, k| {
+                if (ch != 0 or patch[k]) {
+                    all_zero = false;
+                    break;
+                }
+            }
+        }
+        ro = any_obj and first_ro;
+        if (run_align > 16) run_align = 16;
         if (all_zero) {
             const name = std.fmt.allocPrint(alloc, ".Lgb{d}", .{b.segs.items.len}) catch return error.OutOfMemory;
             b.segs.append(alloc, .{ .start = start, .len = j - start, .off = bss_off, .bss = true, .name = name }) catch return error.OutOfMemory;
             bss_off += j - start;
+        } else if (ro) {
+            // Pad to the strictest alignment any object in the run needs; the
+            // runs are copies of the blob, so a misaligned start would move
+            // every object inside them.
+            ro_off = (ro_off + run_align - 1) / run_align * run_align;
+            const name = std.fmt.allocPrint(alloc, ".Lgr{d}", .{b.segs.items.len}) catch return error.OutOfMemory;
+            b.segs.append(alloc, .{ .start = start, .len = j - start, .off = ro_off, .bss = false, .ro = true, .al = run_align, .name = name }) catch return error.OutOfMemory;
+            ro_off += j - start;
         } else {
+            data_off = (data_off + run_align - 1) / run_align * run_align;
             const name = std.fmt.allocPrint(alloc, ".Lgd{d}", .{b.segs.items.len}) catch return error.OutOfMemory;
-            b.segs.append(alloc, .{ .start = start, .len = j - start, .off = data_off, .bss = false, .name = name }) catch return error.OutOfMemory;
+            b.segs.append(alloc, .{ .start = start, .len = j - start, .off = data_off, .bss = false, .al = run_align, .name = name }) catch return error.OutOfMemory;
             data_off += j - start;
         }
         i = j;
@@ -565,9 +618,11 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
     for (b.segs.items) |g| {
         if (g.bss) {
             b.bss_size += g.len;
-        } else {
-            b.data.appendSlice(alloc, prog.global_bytes[g.start .. g.start + g.len]) catch return error.OutOfMemory;
+            continue;
         }
+        const dst = if (g.ro) &b.rodata else &b.data;
+        while (dst.items.len < g.off) dst.append(alloc, 0) catch return error.OutOfMemory;
+        dst.appendSlice(alloc, prog.global_bytes[g.start .. g.start + g.len]) catch return error.OutOfMemory;
     }
     for (prog.gnames[0..prog.ngnames]) |g| {
         b.gsyms.append(alloc, .{ .name = g.name, .off = g.off }) catch return error.OutOfMemory;
@@ -584,7 +639,7 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
             },
             .func => .{ prog.funcs[@intCast(r.to)].name, 0 },
         };
-        b.relocs.append(alloc, .{ .sec = elf32.SEC_DATA, .off = slot.seg.off + slot.add, .kind = .abs32, .sym = sym, .addend = addend }) catch return error.OutOfMemory;
+        b.relocs.append(alloc, .{ .sec = if (slot.seg.ro) elf32.SEC_RODATA else elf32.SEC_DATA, .off = slot.seg.off + slot.add, .kind = .abs32, .sym = sym, .addend = addend }) catch return error.OutOfMemory;
     }
 
     for (prog.funcs[0..prog.nfuncs]) |*f| {
@@ -1449,6 +1504,12 @@ fn emitCallSym(fn_: *Fn, sym: []const u8, dst: u32) BuildError!void {
 
 // -------------------------------------------------------------------- ELF
 
+fn segShndx(s: Builder.Seg) u16 {
+    if (s.bss) return elf32.SEC_BSS;
+    if (s.ro) return elf32.SEC_RODATA;
+    return elf32.SEC_DATA;
+}
+
 fn writeElf(alloc: std.mem.Allocator, name: []const u8, b: *Builder) BuildError![]u8 {
     var syms = std.ArrayListUnmanaged(elf32.Sym).empty;
     defer syms.deinit(alloc);
@@ -1458,8 +1519,7 @@ fn writeElf(alloc: std.mem.Allocator, name: []const u8, b: *Builder) BuildError!
     // Locals first (the ELF writer emits local symbols before global ones and
     // relocation indices assume exactly that order).
     for (b.segs.items) |s| {
-        const shndx = if (s.bss) elf32.SEC_BSS else elf32.SEC_DATA;
-        try syms.append(alloc, .{ .name = s.name, .value = s.off, .size = s.len, .typ = .object, .bind = .local, .shndx = shndx });
+        try syms.append(alloc, .{ .name = s.name, .value = s.off, .size = s.len, .typ = .object, .bind = .local, .shndx = segShndx(s) });
         try names.append(alloc, s.name);
     }
     for (b.funcs.items) |f| {
@@ -1469,8 +1529,7 @@ fn writeElf(alloc: std.mem.Allocator, name: []const u8, b: *Builder) BuildError!
     }
     for (b.gsyms.items) |g| {
         const loc = b.locate(g.off) orelse return b.fail("global symbol outside the blob", .{});
-        const shndx = if (loc.seg.bss) elf32.SEC_BSS else elf32.SEC_DATA;
-        try syms.append(alloc, .{ .name = g.name, .value = loc.seg.off + loc.add, .size = 0, .typ = .object, .bind = .global, .shndx = shndx });
+        try syms.append(alloc, .{ .name = g.name, .value = loc.seg.off + loc.add, .size = 0, .typ = .object, .bind = .global, .shndx = segShndx(loc.seg.*) });
         try names.append(alloc, g.name);
     }
     for (b.funcs.items) |f| {
@@ -1511,6 +1570,7 @@ fn writeElf(alloc: std.mem.Allocator, name: []const u8, b: *Builder) BuildError!
 
     return elf32.write(alloc, name, .{
         .text = b.code.items,
+        .rodata = b.rodata.items,
         .data = b.data.items,
         .bss_size = b.bss_size,
         .syms = syms.items,
