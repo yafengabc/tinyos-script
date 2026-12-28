@@ -139,6 +139,13 @@ const Fn = struct {
     /// access counts so the hottest values sit in the low frame offsets that
     /// `c.lwsp`/`c.swsp` can reach.  Empty means the identity permutation.
     slot: []const u32 = &.{},
+    /// Slots the frame actually reserves. Values that never reach memory share
+    /// the dummy slot just past the last real one, so the frame does not have to
+    /// grow a slot per IR value.
+    nslot: u32 = 0,
+    /// Counting pass only: marks the values that end up in memory, so the final
+    /// layout can skip the rest.
+    touched: ?[]bool = null,
     count: ?[]u32 = null,
 
     const Fix = struct {
@@ -211,11 +218,18 @@ const Fn = struct {
 
     /// Write the deferred value out, unless its last reader has already been
     /// served (then the slot is never read again and the store is dead).
+    /// Record that `v` needs a real memory slot.
+    fn markTouched(self: *Fn, v: u32) void {
+        const tc = self.touched orelse return;
+        if (v < tc.len) tc[v] = true;
+    }
+
     fn flushAcc(self: *Fn) void {
         const v = self.acc_val;
         if (v == ir.NO_VAL) return;
         self.acc_val = ir.NO_VAL;
         if (self.count == null and dse and v < self.rem.len and self.rem[v] == 0) return;
+        self.markTouched(v);
         const off = self.vOff(v);
         self.putRaw(enc.swTo(ACC, enc.sp, off));
         self.remember(off, ACC);
@@ -319,6 +333,7 @@ const Fn = struct {
             if (e.reg != r) self.put(enc.mv(r, e.reg));
             return;
         }
+        self.markTouched(v);
         self.put(enc.lwTo(r, enc.sp, off));
     }
 
@@ -339,6 +354,7 @@ const Fn = struct {
             return;
         }
         const off = self.vOff(v);
+        self.markTouched(v);
         self.put(enc.swTo(r, enc.sp, off));
         self.remember(off, r);
     }
@@ -554,6 +570,8 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
         const counts = alloc.alloc(u32, nv) catch return error.OutOfMemory;
         @memset(counts, 0);
         const rem = alloc.alloc(u32, nv) catch return error.OutOfMemory;
+        const touched = alloc.alloc(bool, nv) catch return error.OutOfMemory;
+        @memset(touched, false);
         {
             const scratch = alloc.alloc(u8, f.ninst + 8) catch return error.OutOfMemory;
             @memset(scratch, 0);
@@ -561,18 +579,25 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
             // counts are wanted, so the buffer and the relocation list both
             // have to be rolled back to where they were.
             const relocs = b.relocs.items.len;
-            _ = try emitFunc(&b, f, scratch, counts, true, &.{});
+            _ = try emitFunc(&b, f, scratch, counts, true, &.{}, 0, touched);
             b.code.shrinkRetainingCapacity(start);
             b.relocs.shrinkRetainingCapacity(relocs);
         }
-        // Order the slots by descending access count: `c.lwsp`/`c.swsp` reach
-        // only the first 252 bytes of the frame, so putting the hottest values
-        // there turns their `lw`/`sw` into 2-byte instructions.
+        // Only the values that actually reached memory get a slot; the rest all
+        // share one dummy slot at the end. Order the real slots by descending
+        // access count: `c.lwsp`/`c.swsp` reach only the first 252 bytes of the
+        // frame, so putting the hottest values there turns their `lw`/`sw` into
+        // 2-byte instructions.
         const order = alloc.alloc(u32, nv) catch return error.OutOfMemory;
-        for (order, 0..) |*o, i| o.* = @intCast(i);
+        var nused: u32 = 0;
+        for (touched, 0..) |tc, i| {
+            if (!tc) continue;
+            order[nused] = @intCast(i);
+            nused += 1;
+        }
         {
             var i: u32 = 1;
-            while (i < nv) : (i += 1) {
+            while (i < nused) : (i += 1) {
                 const v = order[i];
                 const c = counts[v];
                 var j = i;
@@ -580,14 +605,16 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
                 order[j] = v;
             }
         }
+        const nslot = nused + 1; // one dummy slot past the real ones
         const slot = alloc.alloc(u32, nv) catch return error.OutOfMemory;
-        for (order, 0..) |v, r| slot[v] = @intCast(r);
+        @memset(slot, nused);
+        for (order[0..nused], 0..) |v, r| slot[v] = @intCast(r);
 
         var round: u32 = 0;
         while (true) {
             @memcpy(rem, counts);
             b.code.shrinkRetainingCapacity(start);
-            const changed = try emitFunc(&b, f, modes, rem, false, slot);
+            const changed = try emitFunc(&b, f, modes, rem, false, slot, nslot, null);
             round += 1;
             if (!changed or round >= 8) break;
         }
@@ -597,7 +624,7 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
     return writeElf(alloc, name, &b);
 }
 
-fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8, rem: []u32, counting: bool, slot: []const u32) BuildError!bool {
+fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8, rem: []u32, counting: bool, slot: []const u32, nslot: u32, touched: ?[]bool) BuildError!bool {
     var nvals = f.nvals;
     if (nvals == 0) nvals = 1;
 
@@ -612,7 +639,8 @@ fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8, rem: []u32, countin
     }
     const out_max: u32 = (max_stack + 15) / 16 * 16;
     const vals_off: u32 = out_max;
-    const mem_off: u32 = (vals_off + 4 * nvals + 7) / 8 * 8;
+    const nslots: u32 = if (nslot != 0) nslot else nvals;
+    const mem_off: u32 = (vals_off + 4 * nslots + 7) / 8 * 8;
     const frame: u32 = (mem_off + 8 * f.nmem + 4 + 15) / 16 * 16;
 
     const labels = b.alloc.alloc(i32, f.nblocks) catch return error.OutOfMemory;
@@ -623,7 +651,7 @@ fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8, rem: []u32, countin
         if (ins.dst != ir.NO_VAL and ins.dst < nvals) vdef[ins.dst] = @intCast(ii);
     }
 
-    var fn_ = Fn{ .b = b, .f = f, .nvals = nvals, .vals_off = vals_off, .mem_off = mem_off, .frame = frame, .start = @intCast(b.code.items.len), .labels = labels, .vdef = vdef, .modes = modes, .rem = rem, .slot = slot, .count = if (counting) rem else null };
+    var fn_ = Fn{ .b = b, .f = f, .nvals = nvals, .vals_off = vals_off, .mem_off = mem_off, .frame = frame, .start = @intCast(b.code.items.len), .labels = labels, .vdef = vdef, .modes = modes, .rem = rem, .slot = slot, .nslot = nslots, .touched = touched, .count = if (counting) rem else null };
     defer fn_.fixes.deinit(b.alloc);
 
     // prologue
