@@ -17,8 +17,8 @@ const lexer = @import("c/lexer.zig");
 const astm = @import("c/ast.zig");
 const pp_mod = @import("c/pp.zig");
 const parser_mod = @import("c/parser.zig");
-const ir = @import("ir/ir.zig");
-const dom = @import("ir/dom.zig");
+const tg = @import("target.zig");
+const ir = @import("ir/ir.zig");const dom = @import("ir/dom.zig");
 const lower_mod = @import("ir/lower.zig");
 const interp = @import("ir/interp.zig");
 const x64 = @import("backend/x86/codegen.zig");
@@ -98,6 +98,35 @@ pub fn main(init: std.process.Init) !void {
     var do_asm = false;
     var dump_asm: []const u8 = "";
     var do_pp = false;
+    // `-I` search directories for #include; C sources are limited to a few
+    // hundred translation units, so a fixed table is plenty.
+    var incdirs_buf: [64][]const u8 = undefined;
+    var ninc: usize = 0;
+    // `-D NAME[=VALUE]` becomes a `#define` line fed to the preprocessor.
+    var defs_buf: [64][]const u8 = undefined;
+    var ndef: usize = 0;
+
+    const addDefine = struct {
+        fn call(alloc: std.mem.Allocator, buf: *[64][]const u8, n: *usize, spec: []const u8) void {
+            if (spec.len == 0 or n.* >= buf.len) return;
+            const eq = std.mem.indexOfScalar(u8, spec, '=');
+            const line = if (eq) |p|
+                std.fmt.allocPrint(alloc, "#define {s} {s}", .{ spec[0..p], spec[p + 1 ..] }) catch return
+            else
+                std.fmt.allocPrint(alloc, "#define {s} 1", .{spec}) catch return;
+            buf[n.*] = line;
+            n.* += 1;
+        }
+    }.call;
+
+    const addIncDir = struct {
+        fn call(buf: *[64][]const u8, n: *usize, dir: []const u8) void {
+            if (dir.len == 0) return;
+            if (n.* >= buf.len) return;
+            buf[n.*] = dir;
+            n.* += 1;
+        }
+    }.call;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -115,6 +144,24 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(2);
             }
             out_path = args[i];
+        } else if (std.mem.eql(u8, a, "-I")) {
+            i += 1;
+            if (i >= args.len) {
+                diag("zsc", 0, "missing argument after -I");
+                std.process.exit(2);
+            }
+            addIncDir(&incdirs_buf, &ninc, args[i]);
+        } else if (std.mem.startsWith(u8, a, "-I") and a.len > 2) {
+            addIncDir(&incdirs_buf, &ninc, a[2..]);
+        } else if (std.mem.eql(u8, a, "-D")) {
+            i += 1;
+            if (i >= args.len) {
+                diag("zsc", 0, "missing argument after -D");
+                std.process.exit(2);
+            }
+            addDefine(arena, &defs_buf, &ndef, args[i]);
+        } else if (std.mem.startsWith(u8, a, "-D") and a.len > 2) {
+            addDefine(arena, &defs_buf, &ndef, a[2..]);
         } else if (std.mem.eql(u8, a, "--no-peep")) {
             peep.disabled = true;
         } else if (std.mem.eql(u8, a, "--no-gep-fold")) {
@@ -196,9 +243,10 @@ pub fn main(init: std.process.Init) !void {
                 std.debug.print("zsc: unsupported target '{s}' (have: x86_64-windows)\n", .{want});
                 std.process.exit(2);
             };
+        } else if (std.mem.eql(u8, a, "--i64-narrow")) {
+            tg.narrow_i64 = true;
         } else if (std.mem.eql(u8, a, "--no-inl")) {
-            inl.disabled = true;
-        } else if (std.mem.eql(u8, a, "--no-inl-prune")) {
+            inl.disabled = true;        } else if (std.mem.eql(u8, a, "--no-inl-prune")) {
             inl.prune_disabled = true;
         } else if (std.mem.startsWith(u8, a, "--inl-max=")) {
             inl.max_insts = std.fmt.parseInt(u32, a["--inl-max=".len..], 10) catch inl.max_insts;
@@ -287,7 +335,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const dctx = driver.Ctx{ .io = io, .arena = arena, .target = target };
+    const dctx = driver.Ctx{ .io = io, .arena = arena, .target = target, .incdirs = incdirs_buf[0..ninc], .prelude = defs_buf[0..ndef] };
     driver.setTargetWidths(target);
 
     if (do_pp) {
@@ -297,6 +345,8 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             };
             var pp = pp_mod.Pp.init(io, arena, outbuf);
+            pp.incdirs = dctx.incdirs;
+            pp.ptr_bits = target.ptrBits();
             const src = pp.run(path) orelse std.process.exit(1);
             Io.File.stdout().writeStreamingAll(io, src) catch {};
         }
@@ -382,10 +432,70 @@ pub fn main(init: std.process.Init) !void {
 
 fn legacy(io: Io, arena: std.mem.Allocator, args: []const []const u8) !void {
     const cmd = args[1];
-    const dctx = driver.Ctx{ .io = io, .arena = arena };
     const paths = try arena.alloc([]const u8, args.len);
     var nsrc: usize = 0;
     var out_path: []const u8 = "";
+    // The debug subcommands share the driver's `-I`/`--target=` spelling so a
+    // rv32 translation unit can be dumped with exactly the same flags as `-c`.
+    var incdirs_buf: [64][]const u8 = undefined;
+    var ninc: usize = 0;
+    var defs_buf: [64][]const u8 = undefined;
+    var ndef: usize = 0;
+    var first_src: usize = 2;
+    var k: usize = 2;
+    while (k < args.len) : (k += 1) {
+        const a = args[k];
+        if (std.mem.eql(u8, a, "-I")) {
+            if (k + 1 < args.len) {
+                k += 1;
+                if (ninc < incdirs_buf.len) {
+                    incdirs_buf[ninc] = args[k];
+                    ninc += 1;
+                }
+            }
+            continue;
+        }
+        if (std.mem.startsWith(u8, a, "-I") and a.len > 2) {
+            if (ninc < incdirs_buf.len) {
+                incdirs_buf[ninc] = a[2..];
+                ninc += 1;
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, a, "-D")) {
+            if (k + 1 < args.len) {
+                k += 1;
+                if (ndef < defs_buf.len and args[k].len > 0) {
+                    defs_buf[ndef] = std.fmt.allocPrint(arena, "#define {s}", .{args[k]}) catch continue;
+                    ndef += 1;
+                }
+            }
+            continue;
+        }
+        if (std.mem.startsWith(u8, a, "-D") and a.len > 2) {
+            if (ndef < defs_buf.len) {
+                defs_buf[ndef] = std.fmt.allocPrint(arena, "#define {s}", .{a[2..]}) catch continue;
+                ndef += 1;
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--i64-narrow")) {
+            tg.narrow_i64 = true;
+            continue;
+        }
+        if (std.mem.startsWith(u8, a, "--target=")) {
+            const want = a["--target=".len..];
+            target = backend.parseTarget(want) orelse {
+                std.debug.print("zsc: unsupported target '{s}'\n", .{want});
+                std.process.exit(2);
+            };
+            continue;
+        }
+        break;
+    }
+    first_src = k;
+    const dctx = driver.Ctx{ .io = io, .arena = arena, .target = target, .incdirs = incdirs_buf[0..ninc], .prelude = defs_buf[0..ndef] };
+    driver.setTargetWidths(target);
     if (std.mem.eql(u8, cmd, "asm")) {
         if (args.len < 4) {
             usage();
@@ -398,7 +508,7 @@ fn legacy(io: Io, arena: std.mem.Allocator, args: []const []const u8) !void {
             nsrc += 1;
         }
     } else {
-        var i: usize = 2;
+        var i: usize = first_src;
         while (i < args.len) : (i += 1) {
             paths[nsrc] = args[i];
             nsrc += 1;
@@ -416,12 +526,14 @@ fn legacy(io: Io, arena: std.mem.Allocator, args: []const []const u8) !void {
                 std.process.exit(1);
             };
             var pp = pp_mod.Pp.init(io, arena, outbuf);
+            pp.incdirs = dctx.incdirs;
+            pp.ptr_bits = target.ptrBits();
             const src = pp.run(path) orelse std.process.exit(1);
             Io.File.stdout().writeStreamingAll(io, src) catch {};
         }
         return;
     }
-    if (!driver.compileInto(dctx, &g_prog, paths[0..nsrc], false, false)) std.process.exit(1);
+    if (!driver.compileInto(dctx, &g_prog, paths[0..nsrc], true, false)) std.process.exit(1);
 
     if (std.mem.eql(u8, cmd, "ir")) {
         var total_inst: usize = 0;

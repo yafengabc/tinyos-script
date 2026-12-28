@@ -42,6 +42,7 @@ pub const NodeKind = enum(u8) {
     str_lit,
     fnum,
     cast,
+    compound_lit,
     member,
     block,
     call_ptr,

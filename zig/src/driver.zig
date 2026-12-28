@@ -31,6 +31,10 @@ pub const Ctx = struct {
     io: Io,
     arena: std.mem.Allocator,
     target: backend.Target = .x86_64_windows,
+    /// `-I` include search directories, handed to the preprocessor.
+    incdirs: []const []const u8 = &.{},
+    /// `-D` macros, already spelled as `#define` lines for the preprocessor.
+    prelude: []const []const u8 = &.{},
 
     pub fn be(self: Ctx) *const backend.Backend {
         return backend.get(self.target);
@@ -105,6 +109,9 @@ pub fn compileInto(
             return false;
         };
         var pp = pp_mod.Pp.init(ctx.io, ctx.arena, outbuf);
+        pp.incdirs = ctx.incdirs;
+        pp.prelude = ctx.prelude;
+        pp.ptr_bits = target_mod.ptr_bits;
         const src = pp.run(path) orelse return false;
 
         var toks: []lexer.Token = &.{};
@@ -156,6 +163,9 @@ pub fn compileText(
         return false;
     };
     var pp = pp_mod.Pp.init(ctx.io, ctx.arena, outbuf);
+    pp.incdirs = ctx.incdirs;
+    pp.ptr_bits = target_mod.ptr_bits;
+    pp.prelude = ctx.prelude;
     const src = pp.runText(name, text) orelse return false;
 
     var toks: []lexer.Token = &.{};

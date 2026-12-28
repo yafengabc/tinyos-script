@@ -49,6 +49,14 @@ const F64 = CTy{ .bits = 64, .signed = true, .float_ = true };
 fn ptrdiffCty() CTy {
     return .{ .bits = tg.ptr_bits, .signed = true };
 }
+/// `size_t` follows the target's pointer width, exactly as the built-in
+/// headers spell it (see pp.builtinText).
+fn sizeTCty() CTy {
+    return .{ .bits = tg.ptr_bits, .signed = false };
+}
+fn sizeTIr() ir.Type {
+    return if (tg.ptr_bits == 32) .i32 else .i64;
+}
 fn ctyOf(bits: u8, unsigned: bool, is_float: bool) CTy {
     if (is_float) return .{ .bits = bits, .signed = true, .float_ = true };
     return .{ .bits = bits, .signed = !unsigned };
@@ -190,6 +198,9 @@ pub const Lower = struct {
     allow_undef: bool = false,
     failed: bool = false,
     err_line: u32 = 0,
+    /// Line of the statement currently being lowered, used for diagnostics
+    /// raised deep inside expression helpers that never see an AST node.
+    stmt_line: u32 = 0,
     msg_buf: [200]u8 = undefined,
     msg_len: usize = 0,
 
@@ -2015,7 +2026,7 @@ pub const Lower = struct {
             return self.emitValT(.{ .op = .load, .ty = .ptr, .src_ty = .ptr, .a = addr }, .ptr, obj);
         }
         if (obj.struct_id != 0) {
-            self.fail(0, "struct value used where a scalar is expected", .{});
+            self.fail(self.stmt_line, "struct value used where a scalar is expected", .{});
             return ir.NO_VAL;
         }
         if (obj.float_) {
@@ -2997,6 +3008,32 @@ pub const Lower = struct {
                 const off = self.internString(n.name_off, n.name_len) orelse return ir.NO_VAL;
                 return self.emitValT(.{ .op = .gaddr, .imm = @intCast(off) }, .ptr, self.ptrCty(ctyOf(8, false, false)));
             },
+            .compound_lit => {
+                // `(T){...}`: an unnamed local object, initialized in place.
+                // Aggregates yield their address (the usual struct-value
+                // convention), scalars yield a loaded value.
+                var ct = ctyOfT(n.ty_bits, n.ty_unsigned, n.ty_float, n.struct_id);
+                ct.arr_dims = n.arr_dims;
+                ct.arr_ndims = n.arr_ndims;
+                const bytes = self.ctySize(ct);
+                if (bytes == 0) {
+                    self.fail(n.line, "compound literal of incomplete type", .{});
+                    return ir.NO_VAL;
+                }
+                const addr = self.allocMem(bytes);
+                if (self.failed) return ir.NO_VAL;
+                if (ct.struct_id != 0 and !self.ast.structs[ct.struct_id - 1].is_union) {
+                    self.lowerLocalInit(addr, ct, n.a, n.line);
+                } else {
+                    self.lowerLocalScalarNode(addr, ct, n.a, n.line);
+                }
+                if (self.failed) return ir.NO_VAL;
+                if (ct.struct_id != 0 or ct.arr_ndims > 0) {
+                    self.val_cty[addr] = ct;
+                    return addr;
+                }
+                return self.emitValT(.{ .op = .load, .ty = memIr(ct), .src_ty = memIr(ct), .a = addr }, valIr(ct), ct);
+            },
             .cast => {
                 const v = self.genExpr(n.a);
                 if (self.failed) return ir.NO_VAL;
@@ -3044,6 +3081,15 @@ pub const Lower = struct {
                     if (self.failed) return ir.NO_VAL;
                     return self.castTo(wide, wide_cty, base);
                 }
+                // 32-bit targets have no 64-bit registers: with
+                // `--i64-narrow` a widen-cast of a 32-bit value stays 32-bit
+                // arithmetic (the value must fit, which is what such casts are
+                // used for — range checks written defensively).
+                if (tg.narrow_i64 and !src.ptr and !src.float_ and src.bits <= 32 and
+                    !base.ptr and !base.float_ and base.bits == 64)
+                {
+                    return self.castTo(v, src, CTy{ .bits = 32, .signed = src.signed });
+                }
                 const cv = self.castTo(v, src, base);
                 if (self.failed) {
                     self.fail(n.line, "unsupported cast", .{});
@@ -3059,6 +3105,11 @@ pub const Lower = struct {
                     if (lv.array) {
                         self.val_cty[lv.addr] = self.decayCty(self.lvCty(lv));
                         return lv.addr;
+                    }
+                    // A struct is never loaded through a register: the value of a
+                    // struct lvalue is its address, tagged with the struct type.
+                    if (lv.ty.struct_id != 0 and !lv.ty.ptr) {
+                        return self.emitValT(.{ .op = .ext, .a = lv.addr, .imm = 64 }, .ptr, lv.ty);
                     }
                     return self.emitLoad(lv.addr, lv.ty);
                 }
@@ -3506,6 +3557,10 @@ pub const Lower = struct {
 
     fn lowerCall(self: *Lower, n: *const Node) u32 {
         const name = self.src[n.name_off .. n.name_off + n.name_len];
+        if (std.mem.eql(u8, name, "__builtin_unreachable")) {
+            if (!self.terminated(self.cur_blk)) self.emitVoid(.{ .op = .unreach });
+            return ir.NO_VAL;
+        }
         if (self.findFunc(name)) |callee| {
             // User-defined functions take priority; an undefined prototype of a known builtin
             // falls through to the builtin lowering so both native and interp work.
@@ -3742,7 +3797,6 @@ pub const Lower = struct {
             self.fail(n.line, "library function expects {d} arguments, got {d}", .{ want_n, count });
             return null;
         }
-        const u64_ty = CTy{ .bits = 64, .signed = false };
         const void_ptr = self.ptrCty(.{ .bits = 0, .signed = false });
         var args: [ir.MAX_ARGS]u32 = @splat(ir.NO_VAL);
         var ptypes: [ir.MAX_ARGS]ir.Type = @splat(.i32);
@@ -3787,10 +3841,10 @@ pub const Lower = struct {
                         if (!self.failed) self.fail(n.line, "invalid size argument to library function", .{});
                         return ir.NO_VAL;
                     }
-                    const cv = self.castTo(v, self.val_cty[v], u64_ty);
+                    const cv = self.castTo(v, self.val_cty[v], sizeTCty());
                     if (self.failed) return ir.NO_VAL;
                     args[k] = cv;
-                    ptypes[k] = .i64;
+                    ptypes[k] = sizeTIr();
                 },
                 .int_ => {
                     const v = self.genExpr(arg_node);
@@ -3834,16 +3888,16 @@ pub const Lower = struct {
                 irty = .ptr;
             },
             .strlen => {
-                rcty = u64_ty;
-                irty = .i64;
+                rcty = sizeTCty();
+                irty = sizeTIr();
             },
             .strcpy, .strncpy, .strcat, .strchr, .strncat, .strrchr, .strpbrk, .strstr, .strtok => {
                 rcty = self.ptrCty(.{ .bits = 8, .signed = true });
                 irty = .ptr;
             },
             .strspn, .strcspn => {
-                rcty = u64_ty;
-                irty = .i64;
+                rcty = sizeTCty();
+                irty = sizeTIr();
             },
             .strtoul => {
                 rcty = CTy{ .bits = 32, .signed = false };
@@ -4455,6 +4509,15 @@ pub const Lower = struct {
     fn lowerStmt(self: *Lower, node: u32) void {
         if (self.failed or node == NO_NODE or node == astm.NO_NODE) return;
         const n = &self.ast.nodes[node];
+        self.stmt_line = n.line;
+        // `__builtin_unreachable();` ends the block: nothing after it can run.
+        if (n.kind == .call) {
+            const nm = self.src[n.name_off .. n.name_off + n.name_len];
+            if (std.mem.eql(u8, nm, "__builtin_unreachable")) {
+                if (!self.terminated(self.cur_blk)) self.emitVoid(.{ .op = .unreach });
+                return;
+            }
+        }
         switch (n.kind) {
             .block => {
                 const mark = self.nsyms;

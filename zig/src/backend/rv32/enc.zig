@@ -402,8 +402,10 @@ pub const Pair = struct { a: Inst, b: Inst = none };
 pub fn liWide(rd: Reg, v: i32) Pair {
     if (rvc and rd != 0 and v >= -32 and v <= 31) return .{ .a = cLi(rd, v) };
     if (fits(v, 12)) return .{ .a = addi(rd, zero, v) };
-    const hi: i32 = (v + 0x800) >> 12;
-    const lo: i32 = v - (hi << 12);
+    // 64-bit intermediate so the +0x800 carry does not overflow near INT_MAX.
+    const wide: i64 = @as(i64, v) + 0x800;
+    const hi: i32 = @intCast(wide >> 12);
+    const lo: i32 = @intCast(@as(i64, v) - (@as(i64, hi) << 12));
     var out = Pair{ .a = lui(rd, @as(u32, @bitCast(hi)) & 0xFFFFF) };
     if (lo != 0) out.b = addi(rd, rd, lo);
     return out;

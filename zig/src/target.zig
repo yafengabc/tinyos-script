@@ -9,6 +9,12 @@
 
 pub var ptr_bits: u8 = 64;
 
+/// `--i64-narrow`: a widen-cast of a 32-bit integer stays 32-bit arithmetic.
+/// Only meaningful on 32-bit targets, where 64-bit values cost a register pair
+/// the backend does not model; code that uses such casts as overflow guards is
+/// still correct as long as the values fit (range checks, size arithmetic).
+pub var narrow_i64: bool = false;
+
 pub fn ptrBytes() u32 {
     return ptr_bits / 8;
 }

@@ -89,6 +89,14 @@ const Fn = struct {
     vdef: []u32,
     /// Block currently being emitted, so `brcond` can fall through.
     cur_blk: u32 = 0,
+    /// Per-branch-site form: 0 = short `b<cond>` (B-type, ±4 KiB),
+    /// 1 = long `b<inverted> .+8; jal x0` (J-type, ±1 MiB). The emitter runs
+    /// several times per function and `resolve` flips sites that turned out
+    /// to reach too far, so the layout converges like an assembler's
+    /// branch relaxation.
+    modes: []u8,
+    site: u32 = 0,
+    changed: bool = false,
 
     const Fix = struct {
         off: u32,
@@ -100,6 +108,8 @@ const Fn = struct {
         rs2: Reg = 0,
         /// `true` when the emitted form is the unconditional `jal x0` form.
         jump: bool = false,
+        /// Index into `modes` of the branch site this fixup belongs to.
+        site: u32 = 0,
     };
 
     const Kind = enum { two_reg, zero_test };
@@ -178,11 +188,21 @@ const Fn = struct {
         return self.labels[blk];
     }
 
-    fn fixup(self: *Fn, off: u32, blk: u32, kind: Kind, cond: enc.Cond, rs1: Reg, rs2: Reg) void {
-        self.fixes.append(self.b.alloc, .{ .off = off, .blk = blk, .kind = kind, .cond = cond, .rs1 = rs1, .rs2 = rs2 }) catch unreachable;
+    /// Form of the next branch site (0 = short, 1 = long); consumes one site.
+    fn nextMode(self: *Fn) u8 {
+        const i = self.site;
+        self.site += 1;
+        if (i >= self.modes.len) return 0;
+        return self.modes[i];
+    }
+
+    fn fixup(self: *Fn, off: u32, blk: u32, kind: Kind, cond: enc.Cond, rs1: Reg, rs2: Reg, site: u32) void {
+        self.fixes.append(self.b.alloc, .{ .off = off, .blk = blk, .kind = kind, .cond = cond, .rs1 = rs1, .rs2 = rs2, .site = site }) catch unreachable;
     }
 
     /// Patch every branch of this function now that all blocks have offsets.
+    /// A short-form conditional branch whose target is out of B-range is
+    /// switched to the long form and the function is re-emitted.
     fn resolve(self: *Fn) BuildError!void {
         for (self.fixes.items) |fx| {
             if (fx.blk >= self.labels.len or self.labels[fx.blk] == NO_LABEL) {
@@ -191,14 +211,21 @@ const Fn = struct {
             const disp: i32 = @as(i32, self.labels[fx.blk]) - @as(i32, @intCast(fx.off));
             const p = self.b.code.items[fx.off..][0..4];
             const word = std.mem.readInt(u32, p, .little);
-            const patched = if (fx.jump) blk: {
-                if (disp < -(1 << 20) or disp >= (1 << 20)) return self.b.fail("jump displacement out of range", .{});
-                break :blk patchJ(word, disp);
-            } else blk: {
-                if (disp < -4096 or disp >= 4096) return self.b.fail("branch displacement out of range ({d} bytes)", .{disp});
-                break :blk patchB(word, disp);
-            };
-            std.mem.writeInt(u32, p, patched, .little);
+            if (fx.jump) {
+                if (disp < -(1 << 20) or disp >= (1 << 20))
+                    return self.b.fail("jump displacement out of range ({d} bytes)", .{disp});
+                std.mem.writeInt(u32, p, patchJ(word, disp), .little);
+                continue;
+            }
+            if (disp < -4096 or disp >= 4096) {
+                if (fx.site < self.modes.len and self.modes[fx.site] == 0) {
+                    self.modes[fx.site] = 1;
+                    self.changed = true;
+                    continue;
+                }
+                return self.b.fail("branch displacement out of range ({d} bytes)", .{disp});
+            }
+            std.mem.writeInt(u32, p, patchB(word, disp), .little);
         }
     }
 };
@@ -256,13 +283,26 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
         while (b.code.items.len % 4 != 0) b.code.append(alloc, 0) catch return error.OutOfMemory;
         const start: u32 = @intCast(b.code.items.len);
         b.funcs.append(alloc, .{ .name = f.name, .off = start, .local = f.local }) catch return error.OutOfMemory;
-        try emitFunc(&b, f);
+        const fi = b.funcs.items.len - 1;
+        // Branch relaxation: emit, and whenever a short conditional branch
+        // turns out to reach further than ±4 KiB, widen that site and emit the
+        // function again. Form decisions are memoised, so this converges.
+        const modes = alloc.alloc(u8, f.ninst + 8) catch return error.OutOfMemory;
+        @memset(modes, 0);
+        var round: u32 = 0;
+        while (true) {
+            b.code.shrinkRetainingCapacity(start);
+            const changed = try emitFunc(&b, f, modes);
+            round += 1;
+            if (!changed or round >= 8) break;
+        }
+        b.funcs.items[fi].size = @intCast(b.code.items.len - start);
     }
 
     return writeElf(alloc, name, &b);
 }
 
-fn emitFunc(b: *Builder, f: *const ir.Function) BuildError!void {
+fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8) BuildError!bool {
     var nvals = f.nvals;
     if (nvals == 0) nvals = 1;
 
@@ -288,7 +328,7 @@ fn emitFunc(b: *Builder, f: *const ir.Function) BuildError!void {
         if (ins.dst != ir.NO_VAL and ins.dst < nvals) vdef[ins.dst] = @intCast(ii);
     }
 
-    var fn_ = Fn{ .b = b, .f = f, .nvals = nvals, .vals_off = vals_off, .mem_off = mem_off, .frame = frame, .start = @intCast(b.code.items.len), .labels = labels, .vdef = vdef };
+    var fn_ = Fn{ .b = b, .f = f, .nvals = nvals, .vals_off = vals_off, .mem_off = mem_off, .frame = frame, .start = @intCast(b.code.items.len), .labels = labels, .vdef = vdef, .modes = modes };
     defer fn_.fixes.deinit(b.alloc);
 
     // prologue
@@ -319,8 +359,7 @@ fn emitFunc(b: *Builder, f: *const ir.Function) BuildError!void {
     if (!endsWithRet(f)) epilogue(&fn_);
 
     try fn_.resolve();
-    const size: u32 = @intCast(b.code.items.len - fn_.start);
-    b.funcs.items[b.funcs.items.len - 1].size = size;
+    return fn_.changed;
 }
 
 fn endsWithRet(f: *const ir.Function) bool {
@@ -363,7 +402,7 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
     // 64-bit values need a pair of slots and dedicated lowering, so reject them
     // loudly instead of computing on a truncated half.
     if (ins.ty == .i64 or ins.src_ty == .i64) {
-        return b.fail("{s} of type i64 is not supported yet", .{@tagName(ins.op)});
+        return b.fail("{s} of type i64 is not supported yet (in function {s})", .{ @tagName(ins.op), fn_.f.name });
     }
     switch (ins.op) {
         .iconst => {
@@ -633,8 +672,10 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
         },
         .br => {
             const off: u32 = fn_.pos();
+            const s: u32 = fn_.site;
+            _ = fn_.nextMode();
             fn_.put(enc.jal(enc.zero, 0));
-            fn_.fixup(off, ins.target, .two_reg, .beq, 0, 0);
+            fn_.fixup(off, ins.target, .two_reg, .beq, 0, 0, s);
             fn_.fixes.items[fn_.fixes.items.len - 1].jump = true;
         },
         .brcond => {
@@ -642,20 +683,37 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
             // Blocks are emitted in index order, so the fall-through block is
             // `cur_blk + 1`: branch on whichever target is not that one.
             const next_blk = fn_.cur_blk + 1;
-            if (ins.target == next_blk) {
+            // `jumpTo` = the block that needs an unconditional jump. In the
+            // short form the conditional branch skips straight to it; in the
+            // long form it branches over a `jal` instead.
+            const jump_blk: u32 = if (ins.target == next_blk) ins.target2 else ins.target;
+            const cond: enc.Cond = if (ins.target == next_blk) .beq else .bne;
+            const s: u32 = fn_.site;
+            if (fn_.nextMode() == 0) {
                 const off: u32 = fn_.pos();
-                fn_.put(enc.branch(.beq, ACC, enc.zero, 0));
-                fn_.fixup(off, ins.target2, .zero_test, .beq, ACC, 0);
+                fn_.put(enc.branch(cond, ACC, enc.zero, 0));
+                fn_.fixup(off, jump_blk, .zero_test, cond, ACC, 0, s);
             } else {
-                const off: u32 = fn_.pos();
-                fn_.put(enc.branch(.bne, ACC, enc.zero, 0));
-                fn_.fixup(off, ins.target, .zero_test, .bne, ACC, 0);
-                if (ins.target2 != next_blk) {
-                    const o2: u32 = fn_.pos();
-                    fn_.put(enc.jal(enc.zero, 0));
-                    fn_.fixup(o2, ins.target2, .two_reg, .beq, 0, 0);
-                    fn_.fixes.items[fn_.fixes.items.len - 1].jump = true;
-                }
+                // `b<inverted> .+8` then `jal x0, target`: the conditional part
+                // is fully resolved here, only the jal needs patching.
+                const inv: enc.Cond = switch (cond) {
+                    .beq => .bne,
+                    .bne => .beq,
+                    else => unreachable,
+                };
+                fn_.put(enc.branch(inv, ACC, enc.zero, 8));
+                const o2: u32 = fn_.pos();
+                fn_.put(enc.jal(enc.zero, 0));
+                fn_.fixup(o2, jump_blk, .two_reg, .beq, 0, 0, s);
+                fn_.fixes.items[fn_.fixes.items.len - 1].jump = true;
+            }
+            if (ins.target != next_blk and ins.target2 != next_blk) {
+                const o3: u32 = fn_.pos();
+                const s3: u32 = fn_.site;
+                _ = fn_.nextMode();
+                fn_.put(enc.jal(enc.zero, 0));
+                fn_.fixup(o3, ins.target2, .two_reg, .beq, 0, 0, s3);
+                fn_.fixes.items[fn_.fixes.items.len - 1].jump = true;
             }
         },
         .ret => {

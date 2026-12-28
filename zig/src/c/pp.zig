@@ -152,6 +152,14 @@ pub const Pp = struct {
     active: [MAX_EXPAND_DEPTH][]const u8 = undefined,
     nactive: u32 = 0,
     depth: u32 = 0,
+    /// `-I` search directories, tried after the including file's own directory.
+    incdirs: []const []const u8 = &.{},
+    /// Target pointer width, so the built-in `size_t`/`ptrdiff_t` typedefs are
+    /// XLEN-wide instead of always 64-bit.
+    ptr_bits: u8 = 64,
+    /// `-D` command-line macros, already spelled as `#define NAME value` lines;
+    /// they are fed to the preprocessor ahead of the translation unit.
+    prelude: []const []const u8 = &.{},
     diag_path: []const u8 = "",
     diag_line: u32 = 0,
 
@@ -169,8 +177,22 @@ pub const Pp = struct {
     }
 
     pub fn run(self: *Pp, path: []const u8) ?[]const u8 {
+        if (!self.runPrelude()) return null;
         if (!self.processFile(path)) return null;
         return self.out[0..self.out_len];
+    }
+
+    /// Define the `-D` macros before anything is read from disk. The output is
+    /// empty for a pure `#define`, so feeding it through `processText` leaves
+    /// the translation unit text unchanged.
+    fn runPrelude(self: *Pp) bool {
+        if (self.prelude.len == 0) return true;
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        for (self.prelude) |d| {
+            buf.appendSlice(self.alloc, d) catch return false;
+            buf.append(self.alloc, '\n') catch return false;
+        }
+        return self.processText(buf.items, "<command-line>");
     }
 
     /// Like `run`, but the translation unit text comes from memory (used for the
@@ -181,6 +203,7 @@ pub const Pp = struct {
             self.err(path, 0, "include nesting too deep");
             return null;
         }
+        if (!self.runPrelude()) return null;
         const text = self.stripComments(raw, path) orelse return null;
         self.depth += 1;
         const ok = self.processText(text, path);
@@ -279,19 +302,96 @@ pub const Pp = struct {
         return c.parent and c.active_branch;
     }
 
+    /// Built-in headers spell `size_t`/`ptrdiff_t` as 64-bit; on a 32-bit
+    /// target they must be XLEN-wide, both for correctness and so that a
+    /// project header defining the same typedef stays identical (C11 6.7p3).
+    fn builtinText(self: *Pp, text: []const u8) []const u8 {
+        if (self.ptr_bits == 64) return text;
+        const a = std.mem.replaceOwned(u8, self.alloc, text, "unsigned long long size_t", "unsigned int size_t") catch return text;
+        return std.mem.replaceOwned(u8, self.alloc, a, "long long ptrdiff_t", "int ptrdiff_t") catch a;
+    }
+
+    /// Drop GNU `__attribute__ ((...))` specifiers. Everything they carry
+    /// (noreturn, packed, aligned, ...) is a hint this compiler has no model
+    /// for, so the honest treatment is to remove them rather than let them
+    /// break the declaration. String and character literals are copied
+    /// verbatim, so a literal spelling the keyword is untouched.
+    fn stripAttributes(self: *Pp, text: []const u8) ?[]const u8 {
+        const kw = "__attribute__";
+        if (std.mem.indexOf(u8, text, kw) == null) return text;
+        const buf = self.alloc.alloc(u8, text.len) catch return null;
+        var w: usize = 0;
+        var i: usize = 0;
+        while (i < text.len) {
+            const c = text[i];
+            if (c == '"' or c == '\'') {
+                const q = c;
+                buf[w] = c;
+                w += 1;
+                i += 1;
+                while (i < text.len) {
+                    if (text[i] == '\\' and i + 1 < text.len) {
+                        buf[w] = text[i];
+                        buf[w + 1] = text[i + 1];
+                        w += 2;
+                        i += 2;
+                        continue;
+                    }
+                    const ch = text[i];
+                    buf[w] = ch;
+                    w += 1;
+                    i += 1;
+                    if (ch == q) break;
+                }
+                continue;
+            }
+            if (c == '_' and i + kw.len <= text.len and std.mem.eql(u8, text[i .. i + kw.len], kw)) {
+                var j = i + kw.len;
+                while (j < text.len and (text[j] == ' ' or text[j] == '\t' or text[j] == '\n' or text[j] == '\r')) j += 1;
+                if (j < text.len and text[j] == '(') {
+                    var depth: u32 = 0;
+                    while (j < text.len) : (j += 1) {
+                        if (text[j] == '(') {
+                            depth += 1;
+                        } else if (text[j] == ')') {
+                            depth -= 1;
+                            if (depth == 0) {
+                                j += 1;
+                                break;
+                            }
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            buf[w] = c;
+            w += 1;
+            i += 1;
+        }
+        return buf[0..w];
+    }
+
     fn processFile(self: *Pp, path: []const u8) bool {
+        const r = self.processFileIfReadable(path) orelse {
+            var buf: [240]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "cannot read file", .{}) catch "cannot read file";
+            self.err(path, 0, msg);
+            return false;
+        };
+        return r;
+    }
+
+    /// Read and preprocess `path`; null means the file does not exist (no
+    /// diagnostic), so `#include` can fall through to the next search dir.
+    fn processFileIfReadable(self: *Pp, path: []const u8) ?bool {
         if (self.depth >= MAX_INCLUDE_DEPTH) {
             self.err(path, 0, "include nesting too deep");
             return false;
         }
         if (self.isOnce(path)) return true;
-        const raw = Io.Dir.cwd().readFileAlloc(self.io, path, self.alloc, .limited(64 << 20)) catch |e| {
-            var buf: [240]u8 = undefined;
-            const msg = std.fmt.bufPrint(&buf, "cannot read file: {s}", .{@errorName(e)}) catch "cannot read file";
-            self.err(path, 0, msg);
-            return false;
-        };
-        const text = self.stripComments(raw, path) orelse return false;
+        const raw = Io.Dir.cwd().readFileAlloc(self.io, path, self.alloc, .limited(64 << 20)) catch return null;
+        const text = self.stripAttributes(self.stripComments(raw, path) orelse return false) orelse return false;
         self.depth += 1;
         const ok = self.processText(text, path);
         self.depth -= 1;
@@ -598,9 +698,24 @@ pub const Pp = struct {
         }
         if (stdhdr.find(inc)) |htext| {
             const label = std.fmt.allocPrint(self.alloc, "<{s}>", .{inc}) catch return false;
-            return self.processText(htext, label);
+            const src_text = self.stripAttributes(self.builtinText(htext)) orelse htext;
+            return self.processText(src_text, label);
         }
-        return self.processFile(resolved);
+        // The including file's own directory first, then every -I directory.
+        if (self.processFileIfReadable(resolved)) |r| return r;
+        if (!absolute) {
+            for (self.incdirs) |search| {
+                const cand = std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ search, inc }) catch {
+                    self.err(cur_path, line_no, "out of memory");
+                    return false;
+                };
+                if (self.processFileIfReadable(cand)) |r| return r;
+            }
+        }
+        var buf: [240]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "cannot read file: {s}", .{inc}) catch "cannot read file";
+        self.err(cur_path, line_no, msg);
+        return false;
     }
 
     fn handleDefine(self: *Pp, path: []const u8, line_no: u32, line: []const u8, after_kw: usize) bool {

@@ -206,7 +206,7 @@ pub const Parser = struct {
         const t = self.toks[idx];
         return switch (t.kind) {
             .kw_int, .kw_char, .kw_short, .kw_long, .kw_unsigned, .kw_signed, .kw_float, .kw_double, .kw_struct, .kw_union, .kw_enum, .kw_const, .kw_void, .kw_static, .kw_extern, .kw_inline, .kw_volatile, .kw_register, .kw_auto => true,
-            .ident => self.findTypedef(self.strOf(t)) != null or std.mem.eql(u8, t.text, "va_list"),
+            .ident => self.findTypedef(self.strOf(t)) != null or std.mem.eql(u8, t.text, "va_list") or std.mem.eql(u8, t.text, "__builtin_va_list"),
             else => false,
         };
     }
@@ -805,7 +805,12 @@ if (!self.expect(.lparen, "'(' for function pointer parameters")) return false;
                     ts.bits = 64;
                     ts.is_float = true;
                 } else if (self.accept(.kw_long)) {
-                    ts.bits = 64;
+                    // `--i64-narrow` (32-bit targets only): the back end has no
+                    // 64-bit register pairs, so `long long` becomes a 32-bit
+                    // integer. Values beyond 32 bits are silently truncated;
+                    // the flag exists to measure/vet code, not to run programs
+                    // that need the wider range.
+                    ts.bits = if (target.narrow_i64) 32 else 64;
                     _ = self.accept(.kw_int);
                 } else {
                     ts.bits = 32; // Win64 LLP64: long is 32-bit
@@ -813,7 +818,7 @@ if (!self.expect(.lparen, "'(' for function pointer parameters")) return false;
                 }
             },
             else => {
-                if (self.cur().kind == .ident and std.mem.eql(u8, self.cur().text, "va_list")) {
+                if (self.cur().kind == .ident and (std.mem.eql(u8, self.cur().text, "va_list") or std.mem.eql(u8, self.cur().text, "__builtin_va_list"))) {
                     _ = self.bump();
                     ts.bits = 8;
                     ts.unsigned = false;
@@ -864,6 +869,10 @@ if (!self.expect(.lparen, "'(' for function pointer parameters")) return false;
 
     pub fn parseProgram(self: *Parser) void {
         while (!self.failed and !self.check(.eof)) {
+            if (self.check(.kw_static_assert)) {
+                _ = self.parseStaticAssert();
+                continue;
+            }
             if (self.check(.kw_typedef)) {
                 self.parseTypedefDef();
                 continue;
@@ -1093,7 +1102,13 @@ if (!self.expect(.lparen, "'(' for function pointer parameters")) return false;
                 if (!self.accept(.comma)) break;
                 continue;
             }
-            if (self.findTypedef(nstr) != null) {
+            if (self.findTypedef(nstr)) |existing| {
+                // C11 6.7p3: an identical typedef may be repeated, and real
+                // headers (TinyOS types.h vs stddef.h) rely on it.
+                if (self.sameTypedef(existing, base, tdepth, tdims, tndims)) {
+                    if (!self.accept(.comma)) break;
+                    continue;
+                }
                 self.fail(nt.line, "duplicate typedef '{s}'", .{self.ast.slice(self.src, nstr)});
                 return;
             }
@@ -1121,8 +1136,22 @@ if (!self.expect(.lparen, "'(' for function pointer parameters")) return false;
         if (!self.expect(.semi, "';' after typedef")) return;
     }
 
-    fn parseStructBody(self: *Parser, tag_str: Str, tag_line: u32, is_union: bool) ?u16 {
-        var sid: u16 = 0;
+    /// Is a repeated `typedef` the same type as the one already in scope?
+    fn sameTypedef(self: *const Parser, ex: astm.TypeDef, base: TypeSpec, depth: u8, dims: [astm.MAX_ARR_DIMS]u32, ndims: u8) bool {
+        _ = self;
+        if (ex.is_func or ex.fptr or base.fptr) return false;
+        if (ex.bits != base.bits or ex.unsigned != base.unsigned) return false;
+        if (ex.is_float != base.is_float or ex.is_struct != base.is_struct) return false;
+        if (ex.is_void != base.is_void or ex.struct_id != base.struct_id) return false;
+        if (ex.ptr_depth != depth or ex.arr_ndims != ndims) return false;
+        var k: usize = 0;
+        while (k < ndims) : (k += 1) {
+            if (ex.arr_dims[k] != dims[k]) return false;
+        }
+        return true;
+    }
+
+    fn parseStructBody(self: *Parser, tag_str: Str, tag_line: u32, is_union: bool) ?u16 {        var sid: u16 = 0;
         if (tag_str.len > 0) {
             if (self.findStruct(tag_str, is_union)) |existing| {
                 const ex = &self.ast.structs[existing - 1];
@@ -1367,6 +1396,32 @@ if (!self.expect(.lparen, "'(' for function pointer parameters")) return false;
                         self.fail(fname_line, "struct exceeds {d} bytes", .{astm.MAX_STRUCT_BYTES});
                         return null;
                     }
+                }
+                // C11 6.7.2.1p13: an unnamed member of struct/union type is an
+                // anonymous member; its own members become members of the
+                // enclosing aggregate (promoted, at the anonymous member's
+                // offset). Reusing FieldDef copies keeps the whole back end
+                // unaware of the construct.
+                if (!is_bitfield and fstr.len == 0 and fdepth == 0 and !is_fptr and !is_array and
+                    base.is_struct and base.struct_id != 0 and base.struct_id != sid)
+                {
+                    const inner = self.ast.structs[base.struct_id - 1];
+                    if (!inner.complete) {
+                        self.fail(fname_line, "anonymous member has incomplete struct type", .{});
+                        return null;
+                    }
+                    if (!self.ast.ensureStructFields(@as(usize, sid - 1), @as(usize, sd.nfields) + @as(usize, inner.nfields))) {
+                        self.fail(fname_line, "out of memory for struct fields", .{});
+                        return null;
+                    }
+                    var j: u32 = 0;
+                    while (j < inner.nfields) : (j += 1) {
+                        var nf = inner.fields[j];
+                        nf.offset += field_off;
+                        sd.fields[sd.nfields] = nf;
+                        sd.nfields += 1;
+                    }
+                    break;
                 }
                 if (!self.ast.ensureStructFields(@as(usize, sid - 1), @as(usize, sd.nfields) + 1)) {
                     self.fail(fname_line, "out of memory for struct fields", .{});
@@ -1685,9 +1740,14 @@ if (!self.expect(.lparen, "'(' for function pointer parameters")) return false;
                 unsigned = true;
             }
         }
+        if (target.narrow_i64 and bits == 64 and v <= 0xffffffff) {
+            // `--i64-narrow`: a 64-bit literal that still fits 32 bits is typed
+            // 32-bit so the 32-bit backend can materialize it.
+            bits = 32;
+            unsigned = unsigned or v > 0x7fffffff;
+        }
         return .{ .v = v, .bits = bits, .unsigned = unsigned };
     }
-
     fn numText(self: *Parser, t: Token) ?i64 {
         const lit = self.parseIntLit(t) orelse return null;
         if (lit.v > 0x7fffffffffffffff) {
@@ -2089,8 +2149,37 @@ if (!self.expect(.lparen, "'(' for function pointer parameters")) return false;
         return self.mk(.{ .kind = .decl_group, .line = t.line, .a = first });
     }
 
+    /// `_Static_assert ( constant-expression , string-literal ) ;` — nothing is
+    /// emitted; the condition is diagnosed only when it folds to a constant
+    /// here (conditions using sizeof or anything else unmodelled are skipped
+    /// instead of guessed at).
+    fn parseStaticAssert(self: *Parser) bool {
+        const t = self.bump();
+        if (!self.expect(.lparen, "'(' after _Static_assert")) return false;
+        const cond = self.parseAssignExpr();
+        if (self.failed) return false;
+        var msg: Str = .{ .off = 0, .len = 0 };
+        if (self.accept(.comma)) {
+            if (self.check(.str)) msg = self.strOf(self.bump());
+        }
+        if (!self.expect(.rparen, "')'")) return false;
+        if (!self.expect(.semi, "';'")) return false;
+        var v: i32 = 0;
+        if (self.evalConstNode(cond, &v) and v == 0) {
+            const text = if (msg.len >= 2) self.ast.slice(self.src, .{ .off = msg.off + 1, .len = msg.len - 2 }) else "";
+            self.fail(t.line, "static assertion failed: {s}", .{text});
+            return false;
+        }
+        return true;
+    }
+
     fn parseStmt(self: *Parser) u32 {
         const t = self.cur();
+        if (t.kind == .kw_static_assert) {
+            _ = self.parseStaticAssert();
+            if (self.failed) return NO_NODE;
+            return self.mk(.{ .kind = .block, .line = t.line });
+        }
         if (t.kind == .ident and self.pos + 1 < self.toks.len and self.toks[self.pos + 1].kind == .colon) {
             const name = self.bump();
             _ = self.bump(); // ':'
@@ -2386,6 +2475,28 @@ if (!self.expect(.lparen, "'(' for function pointer parameters")) return false;
                 }
                 const is_ptr = cdepth > 0 and !base.fptr;
                 if (!self.expect(.rparen, "')' after cast type")) return NO_NODE;
+                if (self.check(.lbrace)) {
+                    // C11 6.5.2.5: `(type){ initializer }` is a compound
+                    // literal — an unnamed object of that type whose value (or
+                    // address, for aggregates) the expression yields.
+                    if (is_ptr or base.fptr or base.is_float or base.is_void) {
+                        self.fail(t.line, "compound literal of this type is not supported", .{});
+                        return NO_NODE;
+                    }
+                    const init = self.parseInitializer();
+                    if (self.failed) return NO_NODE;
+                    return self.mk(.{
+                        .kind = .compound_lit,
+                        .line = t.line,
+                        .a = init,
+                        .ty_bits = base.bits,
+                        .ty_unsigned = base.unsigned,
+                        .ty_float = base.is_float,
+                        .struct_id = base.struct_id,
+                        .arr_dims = base.arr_dims,
+                        .arr_ndims = base.arr_ndims,
+                    });
+                }
                 const e = self.parseUnary();
                 if (self.failed) return NO_NODE;
                 if (base.is_struct and !is_ptr and !base.fptr) {
@@ -2491,7 +2602,7 @@ if (!self.expect(.lparen, "'(' for function pointer parameters")) return false;
         var base: u32 = undefined;
         if (self.check(.ident)) {
             const name = self.bump();
-            if (self.check(.lparen) and (std.mem.eql(u8, name.text, "va_start") or std.mem.eql(u8, name.text, "va_arg") or std.mem.eql(u8, name.text, "va_end"))) {
+            if (self.check(.lparen) and isVaBuiltin(name.text)) {
                 base = self.parseVaBuiltin(name) orelse return NO_NODE;
             } else if (self.accept(.lparen)) {
                 var first: u32 = NO_NODE;
@@ -2676,8 +2787,22 @@ if (!self.expect(.lparen, "'(' for function pointer parameters")) return false;
         return @as(i32, @as(i8, @bitCast(b)));
     }
 
+    /// `va_arg`/`__builtin_va_arg` (and the start/end pair) are compiler
+    /// intrinsics; the `__builtin_` spelling is what real `<stdarg.h>` shims
+    /// expand to, so both forms are accepted.
+    fn isVaBuiltin(text: []const u8) bool {
+        const nm = stripBuiltin(text);
+        return std.mem.eql(u8, nm, "va_start") or std.mem.eql(u8, nm, "va_arg") or std.mem.eql(u8, nm, "va_end");
+    }
+
+    fn stripBuiltin(text: []const u8) []const u8 {
+        const p = "__builtin_";
+        if (std.mem.startsWith(u8, text, p)) return text[p.len..];
+        return text;
+    }
+
     fn parseVaBuiltin(self: *Parser, name: Token) ?u32 {
-        const nm = name.text;
+        const nm = stripBuiltin(name.text);
         _ = self.bump(); // '('
         if (std.mem.eql(u8, nm, "va_arg")) {
             const ap = self.parseAssignExpr();
