@@ -120,6 +120,10 @@ const Fn = struct {
     modes: []u8,
     site: u32 = 0,
     changed: bool = false,
+    /// Store/load forwarding state (see retire): slots that a register
+    /// still holds, newest last.
+    recent: [4]Recent = [_]Recent{ .{}, .{}, .{}, .{} },
+    nrecent: u8 = 0,
 
     const Fix = struct {
         off: u32,
@@ -148,6 +152,70 @@ const Fn = struct {
         while (k < i.len) : (k += 1) {
             self.b.code.append(buf, @truncate(i.bits >> @intCast(8 * k))) catch unreachable;
         }
+        self.retire(i);
+    }
+
+    /// A value's slot is single-assignment, so a `sw r, slot` is still the
+    /// newest contents of that slot until `r` changes or control moves. Keep
+    /// the last few so the `sw; lw` pair the naive emitter produces collapses
+    /// to nothing (or to an `mv`).
+    ///
+    /// Frames are private to the function and slots never escape, so a store
+    /// through another pointer cannot touch them; only a call or a control
+    /// transfer ends the straight-line run, and `put` sees every instruction.
+    const Recent = struct {
+        off: i32 = -1,
+        reg: Reg = 0,
+    };
+
+    fn clearRecent(self: *Fn) void {
+        self.nrecent = 0;
+    }
+
+    fn forgetReg(self: *Fn, r: Reg) void {
+        var k: u8 = 0;
+        var m: u8 = 0;
+        while (k < self.nrecent) : (k += 1) {
+            const e = self.recent[k];
+            if (e.off >= 0 and e.reg == r) continue;
+            self.recent[m] = e;
+            m += 1;
+        }
+        self.nrecent = m;
+    }
+
+    fn remember(self: *Fn, off: i32, r: Reg) void {
+        self.forgetReg(r);
+        if (self.nrecent == self.recent.len) {
+            var k: u8 = 1;
+            while (k < self.recent.len) : (k += 1) self.recent[k - 1] = self.recent[k];
+            self.nrecent -= 1;
+        }
+        self.recent[self.nrecent] = .{ .off = off, .reg = r };
+        self.nrecent += 1;
+    }
+
+    /// Register written by `i`, if it writes one. Stores and branches have no
+    /// `rd`; compressed forms are conservatively treated as clobbering the
+    /// whole cache (they are rare here, and a wrong side lets a value live).
+    fn retire(self: *Fn, i: Inst) void {
+        if (self.nrecent == 0) return;
+        if (i.len == 2) {
+            self.clearRecent();
+            return;
+        }
+        if (i.len != 4) return;
+        const op = i.bits & 0x7f;
+        if (op == 0x23) return; // store: no rd, no control change
+        if (op == 0x63) { // branch: the fall-through may start a block
+            self.clearRecent();
+            return;
+        }
+        if (op == 0x6f or op == 0x67) { // jal, jalr: control leaves the run
+            self.clearRecent();
+            return;
+        }
+        self.forgetReg(@truncate((i.bits >> 7) & 0x1f));
     }
 
     fn putPair(self: *Fn, p: enc.Pair) void {
@@ -161,11 +229,21 @@ const Fn = struct {
 
     /// Load value `v` into `r`.
     fn load(self: *Fn, r: Reg, v: u32) void {
-        self.put(enc.lwTo(r, enc.sp, self.vOff(v)));
+        const off = self.vOff(v);
+        var k: u8 = 0;
+        while (k < self.nrecent) : (k += 1) {
+            const e = self.recent[k];
+            if (e.off != off) continue;
+            if (e.reg != r) self.put(enc.mv(r, e.reg));
+            return;
+        }
+        self.put(enc.lwTo(r, enc.sp, off));
     }
 
     fn store(self: *Fn, v: u32, r: Reg) void {
-        self.put(enc.swTo(r, enc.sp, self.vOff(v)));
+        const off = self.vOff(v);
+        self.put(enc.swTo(r, enc.sp, off));
+        self.remember(off, r);
     }
 
     /// Materialise a 32-bit constant in `r`.
@@ -207,6 +285,9 @@ const Fn = struct {
         if (blk >= self.labels.len) return NO_LABEL;
         if (self.labels[blk] == NO_LABEL) {
             self.labels[blk] = @intCast(self.pos());
+            // Another block starts here; a register that survived the
+            // fall-through into it belongs to this block only.
+            self.clearRecent();
         }
         return self.labels[blk];
     }

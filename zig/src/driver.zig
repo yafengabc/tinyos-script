@@ -110,7 +110,7 @@ pub fn compileInto(
         };
         var pp = pp_mod.Pp.init(ctx.io, ctx.arena, outbuf);
         pp.incdirs = ctx.incdirs;
-        pp.prelude = ctx.prelude;
+        pp.prelude = targetMacros(ctx);
         pp.ptr_bits = target_mod.ptr_bits;
         const src = pp.run(path) orelse return false;
 
@@ -143,6 +143,38 @@ pub fn compileInto(
     return true;
 }
 
+/// Builtin macros for the selected target, as a prelude ahead of the user's
+/// `-D` list.
+///
+/// Portable code branches on these: TinyOS sizes its tables with
+/// `#if defined(__riscv)` (12 KiB label tables on the board, 512 KiB on the
+/// host), so without them every rv32 build silently took the host path.
+/// clang defines this family for the same reason; the front end has no
+/// builtin table of its own, so the driver spells them out.
+fn targetMacros(ctx: Ctx) []const []const u8 {
+    const builtin: []const []const u8 = if (target_mod.ptr_bits == 32) &.{
+        "#define __riscv 1",
+        "#define __riscv_xlen 32",
+        "#define __riscv_float_abi_soft 1",
+        "#define __SIZEOF_POINTER__ 4",
+        "#define __SIZEOF_INT__ 4",
+        "#define __SIZEOF_LONG__ 4",
+        "#define __SIZEOF_LONG_LONG__ 8",
+        "#define __SIZEOF_SIZE_T__ 4",
+    } else &.{
+        "#define __SIZEOF_POINTER__ 8",
+        "#define __SIZEOF_INT__ 4",
+        "#define __SIZEOF_LONG__ 8",
+        "#define __SIZEOF_LONG_LONG__ 8",
+        "#define __SIZEOF_SIZE_T__ 8",
+    };
+    if (ctx.prelude.len == 0) return builtin;
+    const all = ctx.arena.alloc([]const u8, builtin.len + ctx.prelude.len) catch return builtin;
+    @memcpy(all[0..builtin.len], builtin);
+    @memcpy(all[builtin.len..], ctx.prelude);
+    return all;
+}
+
 /// Object/assembly mode: a translation unit does not need `main` (it may be a
 /// library part) and may reference symbols that another object defines.
 pub fn compileSource(ctx: Ctx, prog: *ir.Program, path: []const u8) bool {
@@ -165,7 +197,7 @@ pub fn compileText(
     var pp = pp_mod.Pp.init(ctx.io, ctx.arena, outbuf);
     pp.incdirs = ctx.incdirs;
     pp.ptr_bits = target_mod.ptr_bits;
-    pp.prelude = ctx.prelude;
+    pp.prelude = targetMacros(ctx);
     const src = pp.runText(name, text) orelse return false;
 
     var toks: []lexer.Token = &.{};
