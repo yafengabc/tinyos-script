@@ -7,6 +7,8 @@ const astm = @import("c/ast.zig");
 const parser_mod = @import("c/parser.zig");
 const lower_mod = @import("ir/lower.zig");
 const interp = @import("ir/interp.zig");
+const rv32enc = @import("backend/rv32/enc.zig");
+const elf32 = @import("obj/elf32.zig");
 
 var g_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
 var g_ast: astm.Ast = .{};
@@ -332,4 +334,13 @@ test "interpret qsort, bsearch, atexit and div struct builtins" {
     try std.testing.expectEqual(@as(i32, 0), try interp.run(&g_prog));
     const out = interp.out_buf[0..interp.out_len];
     try std.testing.expect(std.mem.indexOf(u8, out, "run-1\nrun-2\n") != null);
+}
+
+test "rv32 encoder module is reachable from the test root" {
+    // Encodings are checked inside the module itself; this only makes sure
+    // `zig build test` analyses it.
+    comptime {
+        _ = rv32enc;
+        _ = elf32;
+    }
 }
