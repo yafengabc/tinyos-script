@@ -22,6 +22,7 @@
 const std = @import("std");
 const ir = @import("../../ir/ir.zig");
 const enc = @import("enc.zig");
+const slots = @import("slots.zig");
 const elf32 = @import("../../obj/elf32.zig");
 
 const Inst = enc.Inst;
@@ -207,7 +208,9 @@ const Fn = struct {
     /// through another pointer cannot touch them; only a call or a control
     /// transfer ends the straight-line run, and `put` sees every instruction.
     const Recent = struct {
-        off: i32 = -1,
+        /// The value this register holds. Slots are shared between values, so
+        /// matching by offset alone would let one value serve another.
+        v: u32 = ir.NO_VAL,
         reg: Reg = 0,
     };
 
@@ -232,7 +235,7 @@ const Fn = struct {
         self.markTouched(v);
         const off = self.vOff(v);
         self.putRaw(enc.swTo(ACC, enc.sp, off));
-        self.remember(off, ACC);
+        self.remember(v, ACC);
     }
 
     fn putRaw(self: *Fn, i: Inst) void {
@@ -248,21 +251,21 @@ const Fn = struct {
         var m: u8 = 0;
         while (k < self.nrecent) : (k += 1) {
             const e = self.recent[k];
-            if (e.off >= 0 and e.reg == r) continue;
+            if (e.v != ir.NO_VAL and e.reg == r) continue;
             self.recent[m] = e;
             m += 1;
         }
         self.nrecent = m;
     }
 
-    fn remember(self: *Fn, off: i32, r: Reg) void {
+    fn remember(self: *Fn, v: u32, r: Reg) void {
         self.forgetReg(r);
         if (self.nrecent == self.recent.len) {
             var k: u8 = 1;
             while (k < self.recent.len) : (k += 1) self.recent[k - 1] = self.recent[k];
             self.nrecent -= 1;
         }
-        self.recent[self.nrecent] = .{ .off = off, .reg = r };
+        self.recent[self.nrecent] = .{ .v = v, .reg = r };
         self.nrecent += 1;
     }
 
@@ -329,7 +332,7 @@ const Fn = struct {
         var k: u8 = 0;
         while (k < self.nrecent) : (k += 1) {
             const e = self.recent[k];
-            if (e.off != off) continue;
+            if (e.v != v) continue;
             if (e.reg != r) self.put(enc.mv(r, e.reg));
             return;
         }
@@ -356,7 +359,7 @@ const Fn = struct {
         const off = self.vOff(v);
         self.markTouched(v);
         self.put(enc.swTo(r, enc.sp, off));
-        self.remember(off, r);
+        self.remember(v, r);
     }
 
     /// Materialise a 32-bit constant in `r`.
@@ -572,31 +575,61 @@ pub fn build(alloc: std.mem.Allocator, name: []const u8, prog: *const ir.Program
         const rem = alloc.alloc(u32, nv) catch return error.OutOfMemory;
         const touched = alloc.alloc(bool, nv) catch return error.OutOfMemory;
         const grow = alloc.alloc(bool, nv) catch return error.OutOfMemory;
-        const order = alloc.alloc(u32, nv) catch return error.OutOfMemory;
         const slot = alloc.alloc(u32, nv) catch return error.OutOfMemory;
-        // Only the values that actually reach memory get a slot; the rest all
-        // share one dummy slot past the real ones (see `layoutSlots`). Whether a
-        // value reaches memory depends on the layout, because the offsets feed
-        // the store/load forwarding, so iterate until the set stops growing —
-        // same convergence trick as the branch relaxation below.
-        var nslot: u32 = 0;
+        // First pass: an identity layout, only to learn which values reach
+        // memory at all. The rest never occupy a slot.
+        @memset(touched, false);
+        try countPass(&b, f, start, counts, &.{}, 0, touched);
+        // Colour the touched values into as few slots as possible, then verify
+        // the layout: a value may only start reaching memory because of the new
+        // offsets, and it needs a real slot of its own. The set only grows, so
+        // this converges — same trick as the branch relaxation below.
+        var plan = slots.build(alloc, f, touched) catch return error.OutOfMemory;
+        var nslot: u32 = plan.ncolors + 1; // + one dummy slot for "no slot"
+        applyPlan(slot, plan);
         var pass: u32 = 0;
-        while (pass < 4) : (pass += 1) {
+        while (pass < 3) : (pass += 1) {
             @memset(counts, 0);
-            const probe = if (pass == 0) touched else grow;
-            @memset(probe, false);
-            try countPass(&b, f, start, counts, if (pass == 0) &.{} else slot, if (pass == 0) 0 else nslot, probe);
-            if (pass != 0) {
-                var grew = false;
-                for (grow, 0..) |g, i| {
-                    if (g and !touched[i]) {
-                        touched[i] = true;
-                        grew = true;
-                    }
+            @memset(grow, false);
+            try countPass(&b, f, start, counts, slot, nslot, grow);
+            var grew = false;
+            for (grow, 0..) |g, i| {
+                if (g and !touched[i]) {
+                    touched[i] = true;
+                    grew = true;
                 }
-                if (!grew) break;
             }
-            nslot = layoutSlots(touched, counts, order, slot);
+            if (!grew) break;
+            plan = slots.build(alloc, f, touched) catch return error.OutOfMemory;
+            nslot = plan.ncolors + 1;
+            applyPlan(slot, plan);
+        }
+        // Order the colours by how often they are accessed: `c.lwsp`/`c.swsp`
+        // reach only the first 252 bytes of the frame, so the hottest slots go
+        // to the lowest offsets.
+        if (plan.ncolors > 0) {
+            const heat = alloc.alloc(u32, plan.ncolors) catch return error.OutOfMemory;
+            @memset(heat, 0);
+            for (counts, 0..) |c, v| {
+                const cid = plan.color[v];
+                if (cid < plan.ncolors) heat[cid] += c;
+            }
+            const ord = alloc.alloc(u32, plan.ncolors) catch return error.OutOfMemory;
+            for (ord, 0..) |*o, i| o.* = @intCast(i);
+            var k: u32 = 1;
+            while (k < plan.ncolors) : (k += 1) {
+                const c = ord[k];
+                const h = heat[c];
+                var j = k;
+                while (j > 0 and heat[ord[j - 1]] < h) : (j -= 1) ord[j] = ord[j - 1];
+                ord[j] = c;
+            }
+            const rank = alloc.alloc(u32, plan.ncolors) catch return error.OutOfMemory;
+            for (ord, 0..) |c, r| rank[c] = @intCast(r);
+            for (slot, 0..) |*s, v| {
+                const cid = plan.color[v];
+                s.* = if (cid < plan.ncolors) rank[cid] else plan.ncolors;
+            }
         }
 
         var round: u32 = 0;
@@ -625,29 +658,13 @@ fn countPass(b: *Builder, f: *const ir.Function, start: u32, counts: []u32, slot
     b.relocs.shrinkRetainingCapacity(relocs);
 }
 
-/// Slot numbers for one function: only the touched values get a real slot, and
-/// those are ordered by descending access count so the hottest ones sit in the
-/// low offsets `c.lwsp`/`c.swsp` can reach. Everything else — values that never
-/// reach memory — shares the dummy slot just past the last real one. Returns
-/// the number of slots the frame has to reserve.
-fn layoutSlots(touched: []const bool, counts: []const u32, order: []u32, slot: []u32) u32 {
-    var nused: u32 = 0;
-    for (touched, 0..) |tc, i| {
-        if (!tc) continue;
-        order[nused] = @intCast(i);
-        nused += 1;
+/// Turn a colouring into slot numbers: values without a colour all land on the
+/// dummy slot just past the last real one.
+fn applyPlan(slot: []u32, plan: slots.Plan) void {
+    for (slot, 0..) |*s, v| {
+        const c = if (v < plan.color.len) plan.color[v] else plan.ncolors;
+        s.* = if (c < plan.ncolors) c else plan.ncolors;
     }
-    var i: u32 = 1;
-    while (i < nused) : (i += 1) {
-        const v = order[i];
-        const c = counts[v];
-        var j = i;
-        while (j > 0 and counts[order[j - 1]] < c) : (j -= 1) order[j] = order[j - 1];
-        order[j] = v;
-    }
-    @memset(slot, nused);
-    for (order[0..nused], 0..) |v, r| slot[v] = @intCast(r);
-    return nused + 1;
 }
 
 fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8, rem: []u32, counting: bool, slot: []const u32, nslot: u32, touched: ?[]bool) BuildError!bool {
