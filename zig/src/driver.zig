@@ -23,6 +23,7 @@ const om = @import("obj/module.zig");
 const coff = @import("obj/coff.zig");
 const pe = @import("obj/pe.zig");
 const backend = @import("backend/mod.zig");
+const target_mod = @import("target.zig");
 
 /// Everything a pipeline stage needs to know about the invocation.
 pub const Ctx = struct {
@@ -34,6 +35,13 @@ pub const Ctx = struct {
         return backend.get(self.target);
     }
 };
+
+/// Pin the front-end widths to the selected target.  Called once, before any
+/// source is parsed: `CTy` sizes, struct layout and `ir.bits(.ptr)` are baked
+/// in at parse time, so this cannot change afterwards.
+pub fn setTargetWidths(t: backend.Target) void {
+    target_mod.ptr_bits = t.ptrBits();
+}
 
 const runtime_src = @embedFile("runtime/runtime.c");
 

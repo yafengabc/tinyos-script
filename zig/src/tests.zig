@@ -9,6 +9,7 @@ const lower_mod = @import("ir/lower.zig");
 const interp = @import("ir/interp.zig");
 const rv32enc = @import("backend/rv32/enc.zig");
 const elf32 = @import("obj/elf32.zig");
+const tg = @import("target.zig");
 
 var g_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
 var g_ast: astm.Ast = .{};
@@ -343,4 +344,14 @@ test "rv32 encoder module is reachable from the test root" {
         _ = rv32enc;
         _ = elf32;
     }
+}
+test "struct layout follows the target pointer width" {
+    tg.ptr_bits = 32;
+    defer tg.ptr_bits = 64;
+    try compile("struct S { char *p; int x; }; struct S g; int main(void) { return sizeof(struct S); }");
+    try std.testing.expectEqual(@as(u32, 8), g_ast.structs[0].size);
+
+    tg.ptr_bits = 64;
+    try compile("struct S { char *p; int x; }; struct S g; int main(void) { return sizeof(struct S); }");
+    try std.testing.expectEqual(@as(u32, 16), g_ast.structs[0].size);
 }

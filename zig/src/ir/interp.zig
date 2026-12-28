@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const ir = @import("ir.zig");
+const tg = @import("../target.zig");
 
 const MAX_FRAMES = 8192;
 const MEM_SIZE = 16 << 20; // initial flat memory; grows on demand for stack
@@ -66,7 +67,8 @@ fn bitsOf(t: ir.Type) u8 {
         .i8 => 8,
         .i16 => 16,
         .i32 => 32,
-        .i64, .ptr, .f64 => 64,
+        .i64, .f64 => 64,
+        .ptr => tg.ptr_bits,
         .f32 => 32,
         .void => 0,
     };

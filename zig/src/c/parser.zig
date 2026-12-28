@@ -3,6 +3,7 @@
 const std = @import("std");
 const lex = @import("lexer.zig");
 const astm = @import("ast.zig");
+const target = @import("../target.zig");
 
 const Token = lex.Token;
 const Node = astm.Node;
@@ -379,8 +380,8 @@ pub const Parser = struct {
         var es: u32 = undefined;
         var ea: u32 = undefined;
         if (is_ptr or base.fptr) {
-            es = 8;
-            ea = 8;
+            es = target.ptrBytes();
+            ea = target.ptrAlign();
         } else if (base.is_struct) {
             const sid = base.struct_id;
             if (sid == 0 or sid > self.ast.nstructs or !self.ast.structs[sid - 1].complete) return null;
@@ -652,7 +653,7 @@ if (!self.expect(.lparen, "'(' for function pointer parameters")) return false;
                     sd.ret_ptr = !ret_void and !t.fptr and t.ptr_depth > 0;
                     sd.ret_ptr_depth = if (ret_void or t.fptr) (if (t.fptr) t.ptr_depth else 0) else t.ptr_depth;
                     const sid = self.addSig(sd, line) orelse return null;
-                    t = .{ .bits = 64, .is_void = false, .is_func = true, .sig = sid };
+                    t = .{ .bits = target.ptr_bits, .is_void = false, .is_func = true, .sig = sid };
                 },
             }
         }
@@ -893,7 +894,7 @@ if (!self.expect(.lparen, "'(' for function pointer parameters")) return false;
                                     .name = dname,
                                     .is_static = base.is_static,
                                     .ret_void = false,
-                                    .ret_bits = 64,
+                                    .ret_bits = target.ptr_bits,
                                     .ret_ptr_depth = osd.ret_ptr_depth,
                                     .ret_fptr = true,
                                     .ret_sig = osd.ret_sig,
@@ -1019,7 +1020,7 @@ if (!self.expect(.lparen, "'(' for function pointer parameters")) return false;
                 }
                 self.ast.typedefs[self.ast.ntypedefs] = .{
                     .name = fpd.name,
-                    .bits = 64,
+                    .bits = target.ptr_bits,
                     .unsigned = false,
                     .is_float = false,
                     .is_struct = false,
@@ -1102,7 +1103,7 @@ if (!self.expect(.lparen, "'(' for function pointer parameters")) return false;
             }
             self.ast.typedefs[self.ast.ntypedefs] = .{
                 .name = nstr,
-                .bits = if (base.fptr) 64 else base.bits,
+                .bits = if (base.fptr) target.ptr_bits else base.bits,
                 .unsigned = base.unsigned,
                 .is_float = base.is_float,
                 .is_struct = base.is_struct,
@@ -1380,7 +1381,7 @@ if (!self.expect(.lparen, "'(' for function pointer parameters")) return false;
                 }
                 sd.fields[sd.nfields] = .{
                     .name = fstr,
-                    .ty_bits = if (is_fptr) 64 else if (base.is_struct) 0 else base.bits,
+                    .ty_bits = if (is_fptr) target.ptr_bits else if (base.is_struct) 0 else base.bits,
                     .ty_unsigned = if (is_fptr) false else base.unsigned,
                     .ty_float = if (is_fptr) false else base.is_float,
                     .struct_id = if (is_fptr) 0 else base.struct_id,
@@ -1524,7 +1525,7 @@ if (!self.expect(.lparen, "'(' for function pointer parameters")) return false;
                     fd.params[fd.nparams] = if (pname_tok) |p| self.strOf(p) else .{};
                     fd.param_ptr[fd.nparams] = if (p_fptr) p_f_extra > 0 else pptr;
                     fd.param_depth[fd.nparams] = if (p_fptr) p_f_extra else p_arr_depth;
-                    fd.param_bits[fd.nparams] = if (p_fptr) 64 else pb.bits;
+                    fd.param_bits[fd.nparams] = if (p_fptr) target.ptr_bits else pb.bits;
                     fd.param_unsigned[fd.nparams] = if (p_fptr) false else pb.unsigned;
                     fd.param_float[fd.nparams] = if (p_fptr) false else pb.is_float;
                     fd.param_struct[fd.nparams] = if (p_fptr) 0 else pb.struct_id;
@@ -2071,7 +2072,7 @@ if (!self.expect(.lparen, "'(' for function pointer parameters")) return false;
                 .arr_dims = adims,
                 .arr_ndims = andims,
                 .ptr_to_arr = ptr_to_arr,
-                .ty_bits = if (is_fptr) 64 else base.bits,
+                .ty_bits = if (is_fptr) target.ptr_bits else base.bits,
                 .ty_unsigned = if (is_fptr) false else base.unsigned,
                 .ty_float = if (is_fptr) false else base.is_float,
                 .struct_id = if (is_fptr) 0 else base.struct_id,
@@ -2397,7 +2398,7 @@ if (!self.expect(.lparen, "'(' for function pointer parameters")) return false;
                     .a = e,
                     .is_ptr = is_ptr,
                     .ptr_depth = cdepth,
-                    .ty_bits = if (base.fptr) 64 else base.bits,
+                    .ty_bits = if (base.fptr) target.ptr_bits else base.bits,
                     .ty_unsigned = if (base.fptr) false else base.unsigned,
                     .ty_float = if (base.fptr) false else base.is_float,
                     .struct_id = if (base.fptr) 0 else base.struct_id,
@@ -2716,7 +2717,7 @@ if (!self.expect(.lparen, "'(' for function pointer parameters")) return false;
                 .kind = .va_arg,
                 .line = name.line,
                 .a = ap,
-                .ty_bits = if (tb.fptr) 64 else tb.bits,
+                .ty_bits = if (tb.fptr) target.ptr_bits else tb.bits,
                 .ty_unsigned = tb.unsigned,
                 .ty_float = tb.is_float and !tb.fptr,
                 .struct_id = if (is_ptr) tb.struct_id else if (tb.fptr) 0 else tb.struct_id,

@@ -8,6 +8,7 @@ const std = @import("std");
 const pool = @import("../util/pool.zig");
 const astm = @import("../c/ast.zig");
 const ir = @import("ir.zig");
+const tg = @import("../target.zig");
 
 const Node = astm.Node;
 const NO_NODE = astm.NO_NODE;
@@ -45,6 +46,9 @@ const BOOL = CTy{ .bits = 1, .signed = false };
 const F32 = CTy{ .bits = 32, .signed = true, .float_ = true };
 const F64 = CTy{ .bits = 64, .signed = true, .float_ = true };
 
+fn ptrdiffCty() CTy {
+    return .{ .bits = tg.ptr_bits, .signed = true };
+}
 fn ctyOf(bits: u8, unsigned: bool, is_float: bool) CTy {
     if (is_float) return .{ .bits = bits, .signed = true, .float_ = true };
     return .{ .bits = bits, .signed = !unsigned };
@@ -98,7 +102,7 @@ fn defaultCty(ty: ir.Type) CTy {
         .i16 => .{ .bits = 16 },
         .i32 => INT,
         .i64 => .{ .bits = 64 },
-        .ptr => .{ .bits = 64, .signed = false, .ptr = true, .ptr_depth = 1, .elem_bits = 32, .elem_signed = true, .elem_size = 4 },
+        .ptr => .{ .bits = tg.ptr_bits, .signed = false, .ptr = true, .ptr_depth = 1, .elem_bits = 32, .elem_signed = true, .elem_size = 4 },
         .f32 => F32,
         .f64 => F64,
     };
@@ -1698,7 +1702,7 @@ pub const Lower = struct {
     }
 
     fn ptrCty(self: *Lower, elem: CTy) CTy {
-        var p = CTy{ .bits = 64, .signed = false, .ptr = true };
+        var p = CTy{ .bits = tg.ptr_bits, .signed = false, .ptr = true };
         const base = if (elem.arr_ndims > 0) blk: {
             var b = arrElem(elem);
             b.arr_ndims = 0;
@@ -1773,13 +1777,13 @@ pub const Lower = struct {
         else if (t.elem_float) .{ .bits = t.elem_bits, .signed = true, .float_ = true }
         else .{ .bits = t.elem_bits, .signed = t.elem_signed };
         if (t.elem_fptr and t.ptr_depth == 1) {
-            return .{ .bits = 64, .signed = false, .ptr = true, .fptr = true, .sig = t.elem_sig };
+            return .{ .bits = tg.ptr_bits, .signed = false, .ptr = true, .fptr = true, .sig = t.elem_sig };
         }
         if (t.elem_arr_ndims > 0) {
             return self.ctyFromDims(base, t.elem_arr_dims, t.elem_arr_ndims);
         }
         if (t.ptr_depth > 1) {
-            var e = CTy{ .bits = 64, .signed = false, .ptr = true, .ptr_depth = t.ptr_depth - 1, .elem_fptr = t.elem_fptr, .elem_sig = t.elem_sig };
+            var e = CTy{ .bits = tg.ptr_bits, .signed = false, .ptr = true, .ptr_depth = t.ptr_depth - 1, .elem_fptr = t.elem_fptr, .elem_sig = t.elem_sig };
             e.elem_bits = t.elem_bits;
             e.elem_signed = t.elem_signed;
             e.elem_float = t.elem_float;
@@ -1871,17 +1875,17 @@ pub const Lower = struct {
                         break;
                     }
                 }
-                if (ok) return .{ .bits = 64, .signed = false, .ptr = true, .fptr = true, .sig = @intCast(i + 1) };
+                if (ok) return .{ .bits = tg.ptr_bits, .signed = false, .ptr = true, .fptr = true, .sig = @intCast(i + 1) };
             }
         }
         if (self.nsigs >= 60000 or !pool.ensure(GSig, self.prog.alloc, &self.sigs, self.nsigs, @as(usize, self.nsigs) + 1)) {
             self.fail(0, "too many function signatures (limit {d})", .{60000});
-            return .{ .bits = 64, .signed = false, .ptr = true, .fptr = true, .sig = 0 };
+            return .{ .bits = tg.ptr_bits, .signed = false, .ptr = true, .fptr = true, .sig = 0 };
         }
         const idx = self.nsigs;
         self.sigs[idx] = .{ .ret = ret, .nparams = nparams, .variadic = variadic, .params = params };
         self.nsigs += 1;
-        return .{ .bits = 64, .signed = false, .ptr = true, .fptr = true, .sig = @intCast(idx + 1) };
+        return .{ .bits = tg.ptr_bits, .signed = false, .ptr = true, .fptr = true, .sig = @intCast(idx + 1) };
     }
 
     fn fieldCty(self: *Lower, f: astm.FieldDef) CTy {
@@ -2593,7 +2597,7 @@ pub const Lower = struct {
                         const db = if (tb.arr_ndims > 0) self.decayCty(tb) else tb;
                         if (da.ptr and !db.ptr) return da;
                         if (db.ptr and !da.ptr and op == .add) return db;
-                        if (da.ptr and db.ptr and op == .sub) return .{ .bits = 64, .signed = true };
+                        if (da.ptr and db.ptr and op == .sub) return ptrdiffCty();
                     },
                     else => {},
                 }
@@ -3225,7 +3229,7 @@ pub const Lower = struct {
                                     self.fail(n.line, "pointer difference on void pointer", .{});
                                     return ir.NO_VAL;
                                 }
-                                return self.emitValT(.{ .op = .psub, .a = a, .b = b, .imm = ta.elem_size }, .i64, .{ .bits = 64, .signed = true });
+                                return self.emitValT(.{ .op = .psub, .a = a, .b = b, .imm = ta.elem_size }, if (tg.ptr_bits == 32) .i32 else .i64, ptrdiffCty());
                             }
                             if (ta.ptr) {
                                 if (self.isVoidPtr(ta)) {

@@ -288,6 +288,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const dctx = driver.Ctx{ .io = io, .arena = arena, .target = target };
+    driver.setTargetWidths(target);
 
     if (do_pp) {
         for (sources[0..nsrc]) |path| {

@@ -5,6 +5,7 @@
 //! a future mem2reg pass promotes them to SSA block params.
 const std = @import("std");
 const pool = @import("../util/pool.zig");
+const target = @import("../target.zig");
 
 
 pub const NO_VAL: u32 = 0xffffffff;
@@ -40,7 +41,7 @@ pub fn bits(t: Type) u8 {
         .i16 => 16,
         .i32 => 32,
         .i64 => 64,
-        .ptr => 64, // host prototype assumes 64-bit pointers for dumping
+        .ptr => target.ptr_bits,
         .f32 => 32,
         .f64 => 64,
         .void => 0,
