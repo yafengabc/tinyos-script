@@ -21,6 +21,7 @@ const memfwd = @import("ir/pass/memfwd.zig");
 const thread = @import("ir/pass/thread.zig");
 const reassoc = @import("ir/pass/reassoc.zig");
 const licm = @import("ir/pass/licm.zig");
+const mem2reg = @import("ir/pass/mem2reg.zig");
 const fmtfold = @import("ir/pass/fmtfold.zig");
 const om = @import("obj/module.zig");
 const coff = @import("obj/coff.zig");
@@ -248,6 +249,10 @@ fn runPasses(prog: *ir.Program) void {
         }
     }
     if (!licm.disabled) for (prog.funcs[0..prog.nfuncs]) |*f| licm.run(f);
+    // Last, so every slot-based pass above still sees plain load/store locals
+    // and only codegen has to understand phis. rv32 only for now: the x86
+    // backend's local/register passes are built on the slot model.
+    if (target_mod.ptr_bits == 32 and !mem2reg.disabled) for (prog.funcs[0..prog.nfuncs]) |*f| mem2reg.run(f);
     if (!fmtfold.disabled) fmtfold.run(prog);
 }
 

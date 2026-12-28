@@ -14,6 +14,8 @@ pub const RunError = error{ DivByZero, Overflow, StackOverflow, BadIr, Trap, Out
 const Frame = struct {
     fn_idx: u32 = 0,
     ip: u32 = ir.NO_INST,
+    blk: u32 = ir.NO_BLOCK,
+    prev: u32 = ir.NO_BLOCK,
     waiting_dst: u32 = ir.NO_VAL,
     membase: u32 = 0,
     va_base: u32 = 0,
@@ -310,6 +312,8 @@ fn interpCallSync(prog: *const ir.Program, fn_raw: i64, args: []const i64) RunEr
         if (k < ir.MAX_ARGS) nf.args[k] = a;
     }
     nf.ip = cf.blocks[0].first;
+    nf.blk = 0;
+    nf.prev = ir.NO_BLOCK;
     depth = saved_depth + 1;
     const entry_exit = g_exit_req;
     while (depth > saved_depth and g_exit_req == entry_exit) {
@@ -1575,6 +1579,7 @@ pub fn run(prog: *const ir.Program) RunError!i32 {
         g_frames[0].args[1] = @intCast(abase);
     }
     g_frames[0].ip = ef.blocks[0].first;
+    g_frames[0].blk = 0;
     steps = 0;
 
     var main_ret: i32 = 0;
@@ -1593,6 +1598,29 @@ pub fn run(prog: *const ir.Program) RunError!i32 {
     if (g_exit_req) return g_exit_code;
     return main_ret;
 }
+/// Position of `pred` in `succ`'s predecessor list, counted the way
+/// `dom.build` fills `Cfg.preds` (ascending block index). `phi` inputs are
+/// stored in that order.
+fn predIndex(f: *const ir.Function, pred: u32, succ: u32) u8 {
+    if (pred == ir.NO_BLOCK or succ == ir.NO_BLOCK or succ >= f.nblocks) return 0;
+    var idx: u8 = 0;
+    var b: u32 = 0;
+    while (b < f.nblocks) : (b += 1) {
+        const last = f.blocks[b].last;
+        if (last == ir.NO_INST) continue;
+        const ins = f.insts[last];
+        const is_pred = switch (ins.op) {
+            .br => ins.target == succ,
+            .brcond => ins.target == succ or ins.target2 == succ,
+            else => false,
+        };
+        if (!is_pred) continue;
+        if (b == pred) return idx;
+        idx += 1;
+    }
+    return idx;
+}
+
 fn interpStep(prog: *const ir.Program) RunError!?i32 {
     const frame = &g_frames[depth - 1];
     const f = &prog.funcs[frame.fn_idx];
@@ -1948,6 +1976,14 @@ fn interpStep(prog: *const ir.Program) RunError!?i32 {
             }
             frame.ip = ins.next;
         },
+        .phi => {
+            const idx = predIndex(f, frame.prev, frame.blk);
+            // A dead phi can carry an absent input; it is never read, so a
+            // zero is fine and keeps the interpreter from indexing garbage.
+            const arg = if (idx < ins.nargs) ins.args[idx] else ir.NO_VAL;
+            frame.vals[ins.dst] = if (arg < frame.vals.len) frame.vals[arg] else 0;
+            frame.ip = ins.next;
+        },
         .alloca => {
             if (ins.imm < 0 or ins.imm > 100000000) return error.BadIr;
             const slot: u32 = @intCast(ins.imm);
@@ -1964,10 +2000,14 @@ fn interpStep(prog: *const ir.Program) RunError!?i32 {
             frame.ip = ins.next;
         },
         .br => {
+            frame.prev = frame.blk;
+            frame.blk = ins.target;
             frame.ip = f.blocks[ins.target].first;
         },
         .brcond => {
             const tgt = if ((frame.vals[ins.a] & 1) != 0) ins.target else ins.target2;
+            frame.prev = frame.blk;
+            frame.blk = tgt;
             frame.ip = f.blocks[tgt].first;
         },
         .ret => {
@@ -2009,6 +2049,8 @@ fn interpStep(prog: *const ir.Program) RunError!?i32 {
                 }
             }
             nf.ip = cf.blocks[0].first;
+    nf.blk = 0;
+    nf.prev = ir.NO_BLOCK;
             depth += 1;
         },
         .call_ind => {
@@ -2045,6 +2087,8 @@ fn interpStep(prog: *const ir.Program) RunError!?i32 {
                 }
             }
             nf.ip = cf.blocks[0].first;
+    nf.blk = 0;
+    nf.prev = ir.NO_BLOCK;
             depth += 1;
         },
         .printf => {

@@ -70,6 +70,7 @@ pub const Op = enum(u8) {
     sge, // operands i32, result i1
     zext, // i1 -> i32
     alloca, // dst: ptr to one local slot
+    phi, // dst = args[edge]: one input per predecessor, in predecessor order
     load, // dst = [a], ty = loaded type
     store, // [a] = b, ty = stored type
     br, // goto target
@@ -480,6 +481,7 @@ pub fn opName(op: Op) []const u8 {
         .sge => "sge",
         .zext => "zext",
         .alloca => "alloca",
+        .phi => "phi",
         .load => "load",
         .store => "store",
         .br => "br",
@@ -628,6 +630,10 @@ pub fn dump(prog: *const Program, buf: []u8) []const u8 {
                             w.print("%{d}", .{ins.args[k]});
                         }
                         w.print(")", .{});
+                    },
+                    .phi => {
+                        var k: u8 = 0;
+                        while (k < ins.nargs) : (k += 1) w.print(" %{d}", .{ins.args[k]});
                     },
                     .neg, .not, .bnot, .zext, .alloca, .ret, .fneg, .fabs, .fsqrt, .ffloor, .fceil, .sitofp, .uitofp, .fptosi, .fptoui, .fpext, .fptrunc => {
                         if (ins.a != NO_VAL) w.print(" %{d}", .{ins.a});

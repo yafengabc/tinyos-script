@@ -24,6 +24,7 @@ const interp = @import("ir/interp.zig");
 const x64 = @import("backend/x86/codegen.zig");
 const peep = @import("backend/x86/peep.zig");
 const licm = @import("ir/pass/licm.zig");
+const mem2reg = @import("ir/pass/mem2reg.zig");
 const reassoc = @import("ir/pass/reassoc.zig");
 const fwd = @import("ir/pass/fwd.zig");
 const cse = @import("ir/pass/cse.zig");
@@ -195,6 +196,13 @@ pub fn main(init: std.process.Init) !void {
             x64.no_gbase = false;
         } else if (std.mem.eql(u8, a, "--no-licm")) {
             licm.disabled = true;
+        } else if (std.mem.eql(u8, a, "--no-mem2reg")) {
+            mem2reg.disabled = true;
+        } else if (std.mem.eql(u8, a, "--mem2reg-full")) {
+            // Full SSA promotion: phis plus critical-edge splitting. It is off
+            // by default because the rv32 allocator still spills phi values
+            // into fresh slots, which costs more than the loads it removes.
+            mem2reg.local_only = false;
         } else if (std.mem.eql(u8, a, "--no-reassoc")) {
             reassoc.disabled = true;
         } else if (std.mem.eql(u8, a, "--no-layout")) {

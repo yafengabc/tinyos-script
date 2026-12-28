@@ -543,6 +543,47 @@ const Fn = struct {
         }
     }
 
+    /// Write the successor phi's input for this edge right before the block
+    /// jumps. mem2reg splits every critical edge a phi needs, so a successor
+    /// with phis is reached from here by exactly one edge and the write cannot
+    /// leak into another destination.
+    fn edgeCopies(self: *Fn, blk: u32) void {
+        const f = self.f;
+        const last = f.blocks[blk].last;
+        if (last == ir.NO_INST) return;
+        const t = f.insts[last];
+        var succs: [2]u32 = .{ ir.NO_BLOCK, ir.NO_BLOCK };
+        var n: usize = 0;
+        switch (t.op) {
+            .br => {
+                succs[0] = t.target;
+                n = 1;
+            },
+            .brcond => {
+                succs[0] = t.target;
+                succs[1] = t.target2;
+                n = 2;
+            },
+            else => return,
+        }
+        var wrote = false;
+        for (succs[0..n]) |sc| {
+            if (sc == ir.NO_BLOCK or sc >= f.nblocks) continue;
+            var it = f.blocks[sc].first;
+            while (it != ir.NO_INST and f.insts[it].op == .phi) {
+                const p = f.insts[it];
+                const idx = predIndex(f, blk, sc);
+                if (idx < p.nargs and p.args[idx] != ir.NO_VAL) {
+                    const r = self.readReg(p.args[idx], enc.t3);
+                    self.store(p.dst, r);
+                    wrote = true;
+                }
+                it = f.insts[it].next;
+            }
+        }
+        if (wrote) self.flushAcc();
+    }
+
     fn swSp(self: *Fn, r: Reg, off: i32) void {
         if (off >= -2048 and off <= 2047) {
             self.put(enc.swTo(r, enc.sp, off));
@@ -979,6 +1020,7 @@ fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8, rem: []u32, countin
         var ii = f.blocks[bi].first;
         while (ii != ir.NO_INST) {
             const ins = f.insts[ii];
+            if (ins.op == .br or ins.op == .brcond) fn_.edgeCopies(bi);
             try emitInst(&fn_, ins);
             ii = ins.next;
         }
@@ -990,6 +1032,27 @@ fn emitFunc(b: *Builder, f: *const ir.Function, modes: []u8, rem: []u32, countin
 
     try fn_.resolve();
     return fn_.changed;
+}
+
+/// Position of `pred` in `succ`'s predecessor list, ascending block index:
+/// the order `dom.build` and the `phi` inputs use.
+fn predIndex(f: *const ir.Function, pred: u32, succ: u32) u8 {
+    var idx: u8 = 0;
+    var b: u32 = 0;
+    while (b < f.nblocks) : (b += 1) {
+        const last = f.blocks[b].last;
+        if (last == ir.NO_INST) continue;
+        const t = f.insts[last];
+        const hit = switch (t.op) {
+            .br => t.target == succ,
+            .brcond => t.target == succ or t.target2 == succ,
+            else => false,
+        };
+        if (!hit) continue;
+        if (b == pred) return idx;
+        idx += 1;
+    }
+    return idx;
 }
 
 fn endsWithRet(f: *const ir.Function) bool {
@@ -1182,6 +1245,10 @@ fn emitInst(fn_: *Fn, ins: ir.Inst) BuildError!void {
         return b.fail("{s} of type i64 is not supported yet (in function {s})", .{ @tagName(ins.op), fn_.f.name });
     }
     switch (ins.op) {
+        .phi => {
+            // Nothing to emit: the value already sits in its home or slot,
+            // written by the predecessor edges (`edgeCopies`).
+        },
         .iconst => {
             if (ins.ty == .i64) return b.fail("iconst i64 is not supported yet", .{});
             // No slot, no instruction: load rebuilds it where it is used.

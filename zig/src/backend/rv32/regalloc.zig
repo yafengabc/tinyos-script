@@ -105,6 +105,27 @@ fn noteRead(
     WS.set(use_blk[@as(usize, v) * words ..][0..words], blk);
 }
 
+/// `k`-th predecessor of `succ`, counted by ascending block index (the order
+/// `dom.build` and therefore the `phi` inputs use).
+fn predAt(f: *const ir.Function, succ: u32, k: u32) u32 {
+    var idx: u32 = 0;
+    var b: u32 = 0;
+    while (b < f.nblocks) : (b += 1) {
+        const last = f.blocks[b].last;
+        if (last == ir.NO_INST) continue;
+        const t = f.insts[last];
+        const hit = switch (t.op) {
+            .br => t.target == succ,
+            .brcond => t.target == succ or t.target2 == succ,
+            else => false,
+        };
+        if (!hit) continue;
+        if (idx == k) return b;
+        idx += 1;
+    }
+    return ir.NO_BLOCK;
+}
+
 pub fn build(alloc: std.mem.Allocator, f: *const ir.Function) !Plan {
     const nv: u32 = if (f.nvals == 0) 1 else f.nvals;
     const home = try alloc.alloc(u8, nv);
@@ -209,6 +230,23 @@ pub fn build(alloc: std.mem.Allocator, f: *const ir.Function) !Plan {
         }
     }
 
+    // Position of each block's last instruction: a `phi` input is consumed at
+    // the end of its predecessor, not where the phi itself sits.
+    const bend = try alloc.alloc(u32, nb);
+    defer alloc.free(bend);
+    @memset(bend, 0);
+    {
+        var p2: u32 = 0;
+        var b2: u32 = 0;
+        while (b2 < nb) : (b2 += 1) {
+            var ii2 = f.blocks[b2].first;
+            while (ii2 != ir.NO_INST and ii2 < f.ninst) : (ii2 = f.insts[ii2].next) {
+                p2 += 1;
+                bend[b2] = p2;
+            }
+        }
+    }
+
     var pos: u32 = 0;
     var bi: u32 = 0;
     while (bi < nb) : (bi += 1) {
@@ -217,6 +255,35 @@ pub fn build(alloc: std.mem.Allocator, f: *const ir.Function) !Plan {
         while (ii != ir.NO_INST and ii < f.ninst) {
             const ins = f.insts[ii];
             pos += 1;
+            if (ins.op == .phi) {
+                // Inputs are read at the end of their predecessor; the result is
+                // live from the earliest of those writes to the latest (the back
+                // edge included), so the range stays a plain interval.
+                var kmin: u32 = NO_POS;
+                var kminb: u32 = ir.NO_BLOCK;
+                var kmax: u32 = 0;
+                var pk: u32 = 0;
+                while (pk < ins.nargs) : (pk += 1) {
+                    const p = predAt(f, bi, pk);
+                    if (p == ir.NO_BLOCK) continue;
+                    noteRead(ins.args[pk], nv, bend[p], p, end_pos, nuse, min_blk, use_blk, words);
+                    if (bend[p] < kmin) {
+                        kmin = bend[p];
+                        kminb = p;
+                    }
+                    if (bend[p] > kmax) kmax = bend[p];
+                }
+                if (ins.dst != ir.NO_VAL and ins.dst < nv) {
+                    if (kmin != NO_POS and def_pos[ins.dst] == NO_POS) {
+                        def_pos[ins.dst] = kmin;
+                        def_blk[ins.dst] = kminb;
+                        def_op[ins.dst] = @intFromEnum(ins.op);
+                    }
+                    if (kmax > end_pos[ins.dst]) end_pos[ins.dst] = kmax;
+                }
+                ii = ins.next;
+                continue;
+            }
             if (ins.dst != ir.NO_VAL and ins.dst < nv and def_pos[ins.dst] == NO_POS) {
                 def_pos[ins.dst] = pos;
                 def_blk[ins.dst] = bi;
@@ -250,11 +317,19 @@ pub fn build(alloc: std.mem.Allocator, f: *const ir.Function) !Plan {
         var ii = f.blocks[bi].first;
         while (ii != ir.NO_INST and ii < f.ninst) {
             const ins = f.insts[ii];
+            if (ins.op == .phi) {
+                ii = ins.next;
+                continue;
+            }
             const vs = [_]u32{ ins.a, ins.b };
             for (vs) |v0| {
                 if (v0 == ir.NO_VAL or v0 >= nv) continue;
                 const d = def_blk[v0];
                 if (d == ir.NO_BLOCK or !read_loop) continue;
+                // A phi redefines its value at the end of *every* predecessor,
+                // the back edge included, so it is written inside the cycle and
+                // never wraps; its interval already covers all of those writes.
+                if (def_op[v0] == @intFromEnum(ir.Op.phi)) continue;
                 // Define and use inside the same cycle is one iteration's worth
                 // of live range (`min_blk < def_blk` catches the header reads),
                 // so only an outside definition wraps.
@@ -268,6 +343,7 @@ pub fn build(alloc: std.mem.Allocator, f: *const ir.Function) !Plan {
                 if (v0 == ir.NO_VAL or v0 >= nv) continue;
                 const d = def_blk[v0];
                 if (d == ir.NO_BLOCK or !read_loop) continue;
+                if (def_op[v0] == @intFromEnum(ir.Op.phi)) continue;
                 if (WS.get(reach[@as(usize, bi) * words ..][0..words], d) and
                     WS.get(reach[@as(usize, d) * words ..][0..words], bi)) continue;
                 wrap[v0] = true;
